@@ -8,6 +8,144 @@ Rebuild from the tagged commit with `./scripts/build-enclave.sh` and confirm you
 get the identical `PCR0`. If it matches, the running enclave is provably built
 from this source.
 
+## v0.88.0 (2026-11-26) — Abliteration AI serves /v1/messages; `thinking` on chat is forwarded, not refused (horse-power #1407 / #512)
+
+- `/v1/messages` for `abliteration/*` models is served by Abliteration AI first, through the chat translation Venice already had, with Venice behind it. Until this, the relay skipped it as `endpoint_not_served_direct` and Venice served every such turn. On that endpoint too, a safety refusal is not sent on to the next upstream, and a response is read to its end (bounded) when the client leaves.
+- `thinking` on chat completions is accepted for `abliteration/*` and `venice/*` rows instead of refused. Abliteration AI receives it in the shapes it takes (a boolean, or `{type: enabled|disabled}`; a budget is removed, `adaptive` sends nothing); Venice rows drop it.
+- Built on v0.87.0 (`54aa2e6`) with #512 alone.
+
+| | |
+|---|---|
+| PCR0 | `1683d9a02eef73663cf5e3c2cb596fb42b69c06c569e96c3fbb193e6e73d4306f799bdf50de5a5389afbc0e8bc317e80` |
+| PCR1 | `4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493` (unchanged) |
+| PCR2 | `055078fda6be88ab1b4369574d94238b4d26dbc75597f932a13d3ac0f27c88bf6788ead1c2bd5aca220ebd322da0e83f` |
+| Source | `e3f4459` |
+| Build | run 45824458563 |
+| Cutover | run 45828230527; fleet refresh 45828482608, Successful (13:22Z–13:53Z) |
+| Previous | `14deda0d…` (v0.87.0: ran on the fleet 11:46Z–13:22Z, superseded before it was published as current) and `781444c01d9b8f8ac28d5aa11bb4d0fbbc1dfd9d543a37f9bcc5221ed6c42866bf35d7d543424d2633cf13621ceded75` (v0.86.0) pruned |
+
+## v0.87.0 (2026-11-26) — Error reports say why a direct-only model refused a request (#510)
+
+- A direct-only refusal's error report (`model_rejected` for a 400, `upstream_unreachable` otherwise) carries `reason`, a closed token (`UNMAPPABLE_FIELD`, `CONTENT_POLICY`, `UPSTREAM_RATE_LIMITED`, ...), and `field`, the name of the request field it was about when the skip names one. Content-free; the refusal the caller receives is unchanged.
+- Built on v0.86.0 (`cc2a083`) with #510 alone.
+
+| | |
+|---|---|
+| PCR0 | `14deda0d1417c2c88b1f59886866e8af61f9b9a872390fa9fbef2d55c60090ea44bb4046ceac1e458432055af19f1b16` |
+| PCR1 | `4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493` (unchanged) |
+| PCR2 | `936160c2f8e4fb3f252233a59e0b71dc5e00e0559734f4bb5490bb22f2186ad7b992360137ec64167f7f2cb6e21ebc10` |
+| Source | `54aa2e6` |
+| Build | run 45804038246 |
+| Cutover | run 45808678127; fleet refresh 45808916915, Successful (11:15Z–11:46Z) |
+| Previous | `781444c0…` (v0.86.0) |
+
+## v0.86.0 (2026-11-25) — Abliteration AI web search; an aborted Abliteration AI turn is read to its end (horse-power #1399 / #507)
+
+- Web search on `abliteration/*` models is served by Abliteration AI itself: the `web` plugin or the web-search server tool is sent as `web_search_options`, and the searches the provider reports (`usage.server_tool_use.web_search_requests`) ride the settle as `web_search_calls`. A `web` plugin with `enabled: false` asks for no search. A fallback turn is still searched by Venice.
+- When the client disconnects from an Abliteration AI response, the enclave no longer cancels the upstream: it reads the response to its end (at most 10 minutes), writes nothing, and settles the usage the provider reports. Measured on 2026-11-25, this provider bills a request in full once accepted, whatever happens to the connection. Every other upstream is cancelled as before.
+- Built on v0.85.0 (`b7e2516`) with #507 alone.
+
+| | |
+|---|---|
+| PCR0 | `781444c01d9b8f8ac28d5aa11bb4d0fbbc1dfd9d543a37f9bcc5221ed6c42866bf35d7d543424d2633cf13621ceded75` |
+| PCR1 | `4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493` (unchanged) |
+| PCR2 | `86fa247811bff3b8c9d011f64d9e42becb1ef1e102886866f555be8d4f2d29503b5de648123cc425e5acff120dafaea5` |
+| Source | `cc2a083` |
+| Build | run 45663246444 |
+| Cutover | run 45669426534; fleet refresh 45669705430, Successful (17:54Z–18:18Z) |
+| Previous | `26642a58f15f7fcc63ac33ffe8989c338ecd9e36e45ef802bbd6218ffc4dca5d2a9cee5d928cb9f80cc2f9b3a75ff07a` (v0.85.0) pruned |
+
+## v0.85.0 (2026-11-24) — Azure OpenAI as a direct upstream for openai/ models (horse-power #1384 / #504)
+
+- New provider `azure`: GPT models deployed on the Foundry resource are reached over the Responses API at `/openai/v1/responses`, using the existing Foundry tunnel and key. No new host, key or boot change.
+- The `openai/` family is served on the Foundry host only by an `azure` candidate, and an `azure` candidate's upstream model must be an OpenAI model id.
+- Built on v0.84.0 (`40e086e`) with #504 alone.
+
+| | |
+|---|---|
+| PCR0 | `26642a58f15f7fcc63ac33ffe8989c338ecd9e36e45ef802bbd6218ffc4dca5d2a9cee5d928cb9f80cc2f9b3a75ff07a` |
+| PCR1 | `4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493` (unchanged) |
+| PCR2 | `8c8895ea468828bcd88349f1a8597bff3f8685a40f5a812982de292e7a0b9a3a27a6825c1d9670860bf6f41e79b43a37` |
+| Source | `b7e2516` |
+| Build | run 45431899769 |
+| Cutover | run 45465516766; fleet refresh 45465971509, Successful (19:10Z–19:32Z) |
+| Previous | `b3044673…` (v0.84.0: ran on the fleet 2026-11-23 22:01Z – 2026-11-24 19:10Z, superseded before it was published as current), `111b3934…` (v0.83.0), `a0a432e8…` (v0.82.0) and `28a66aa9…` (accepted only, #493) pruned |
+
+## v0.84.0 (2026-11-23) — Vertex per-end-user safety label (horse-power #1376 / #501)
+
+- Direct Vertex chat requests carry `labels.safety_identifier`: the same per-end-user identifier sent to OpenAI, cut to Vertex's 63-character limit. Vertex candidates only; nothing is sent without the identifier secret.
+- Built on v0.83.0 (`3770114`) with #501 alone.
+
+| | |
+|---|---|
+| PCR0 | `b30446735a947c0dafac894598f19512a968a25834bdc29bed32bbd55d8c655f13a1d1e205a0402860f7b915b342633e` |
+| PCR1 | `4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493` (unchanged) |
+| PCR2 | `5a020580e6a4a59f139f9f396753ea6656190c908e3e6f24e36d74c0c74d4d174418db3580db6230c6d8aa5c6717ebe9` |
+| Source | `40e086e` |
+| Build | run 45269132095 |
+| Cutover | run 45270109503; fleet refresh 45270651625, Successful (21:39Z–22:01Z) |
+| Previous | `111b3934…` (v0.83.0: ran on the fleet 20:27Z–21:39Z, superseded before it was published as current), `a0a432e8…` (v0.82.0) and `28a66aa9…` (accepted only, #493) pruned |
+
+## v0.83.0 (2026-11-23) — Abliteration AI as a direct upstream; a system entry in messages[] for venice/* (#496/#498, #493)
+
+- Abliteration AI (`api.abliteration.ai`) is a direct upstream: provider binding, key (`/ppq-enclave/abliteration-key`), tunnel on vsock 9462, and exact-id bindings for `abliteration/abliterated-model`, `-large-flash` and `-large-v2`. The two older `venice/abliteration-abliterated-model-large-*` ids are still accepted. For the two models Venice also hosts, Abliteration AI is tried first and Venice is the fallback.
+- A failed 4xx from this provider is read to tell its safety filter (a 400 to the caller, never retried on Venice) from a permission or account error. Every direct-only 400 refusal now reports `model_rejected` as terminal, so the authorize hold is released.
+- The model's own request rules (`min_p`, `logit_bias`, sampling ranges, a `tool_choice` with no tools, 4 images per request, one token limit) apply on the Venice route to the two hosted models as well, since Venice passes those requests on (#498).
+- Also the first published image with #493: `/v1/messages` translates a system entry in `messages[]` for `venice/*`. Its own image, `28a66aa9` (src `928fcb0`), ran on the fleet from the morning of 2026-11-23 as an accepted measurement and was never made current.
+
+| | |
+|---|---|
+| PCR0 | `111b3934ba64a6ef1272773f2e37a0947b39d259d8847fef9ef1906d361f6c41ff8d4fd3f7b8f01254f9d81acd6e6bcf` |
+| PCR1 | `4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493` (unchanged) |
+| PCR2 | `d25f245f303b302444b0e138232b4bd8aaa0ef98ca358fc079d72def7fab51318982d45eb2d65287d34a5c9ab11301d1` |
+| Source | `3770114` |
+| Build | run 45251142405 |
+| Cutover | run 45253646748; fleet refresh 45253934078, Successful (19:55Z–20:27Z) |
+| Previous | `a0a432e86c645fbdf81d351d0b25ae47e9de6d988cf7094c5df8210a1cd9c7c9aa5a80c658d6f224d26f5ad11813b447` (v0.82.0) and `28a66aa97f4fa83d8ab9a8cf2d5bc7d8faa1a0a48d66eef281dad4b582d53e72d0c8df66a9b9b0fdce23c4420f490742` (accepted only, #493) pruned. `78775484…` (#496 alone) was pre-accepted in #497 and removed in #499 without ever being deployed |
+
+## v0.82.0 (2026-11-20) — OpenAI safety identifier on aliases, the Auto Router and fallbacks (horse-power #922/#490)
+
+- `mayReachOpenAi` decides where the per-end-user identifier is attached: `openai/*` (not gpt-oss), `~openai/*`, `openrouter/auto*`, and any `models[]` or `fallbacks[]` entry matching those. Chat sends `user`, Responses `safety_identifier`, and `/v1/messages` now sends `metadata.user_id` and drops a caller's top-level `user` / `safety_identifier`. Before this, alias and Auto Router requests went out unidentified.
+
+| | |
+|---|---|
+| PCR0 | `a0a432e86c645fbdf81d351d0b25ae47e9de6d988cf7094c5df8210a1cd9c7c9aa5a80c658d6f224d26f5ad11813b447` |
+| PCR1 | `4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493` (unchanged) |
+| PCR2 | `71316d65f9c7d5d741a739e035519b258976b70977c8961b339f7bba369aa83758a4815a98ca840d0fb64e1bc899663f` |
+| Source | `9d932a0` |
+| Build | run 44730632577 |
+| Cutover | run 44733855245; fleet refresh 44734091099, instance refresh Successful (12:23Z–12:44Z) |
+| Previous | `a254db15e83b4587a8c4f1944a1227f3e81f4d8ed68d17703bcf89dc098d450dd60354e315eaf0074b4dd025dd1fa9e0` (v0.81.0) pruned |
+
+## v0.81.0 (2026-11-19) — reasoning off on rows hp marks `reasoning_off` (horse-power #1343/#484)
+
+- `candidateToRow` copies a literal `reasoning_off: true` from an `/enclave/authorize` candidate to `row.reasoningOff`. On such a row a bare `reasoning: {enabled: false}` projects as `reasoning_effort: 'none'` instead of bailing to OpenRouter. Combined with an effort or budget, or on a row without the flag, it still bails.
+
+| | |
+|---|---|
+| PCR0 | `a254db15e83b4587a8c4f1944a1227f3e81f4d8ed68d17703bcf89dc098d450dd60354e315eaf0074b4dd025dd1fa9e0` |
+| PCR1 | `4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493` (unchanged) |
+| PCR2 | `df313de33230895dd6e6b7a219c44c706eba19d3b7067c69c28d1b96657fe54d4c1ac41748fbfaff34c6d9878f4e0a02` |
+| Source | `0cdbaca` |
+| Build | run 44503336287 |
+| Cutover | run 44505666929; fleet refresh 44506234681, instance refresh Successful (started 10:38Z) |
+| Previous | `f368eaed6c5feca0acc0f0e8a8d3ab5791e396e2d2602629cb280aa9f590987bf722add9a216dec292cea5bea100dd54` (v0.80.0) pruned |
+
+## v0.80.0 (2026-11-18) — Venice on /v1/messages by translation (#480/#481)
+
+- The Messages relay serves a `venice/*` candidate direct by translating to Venice's chat wire (`chatMessages.mjs`): the projected Messages body becomes a chat payload that runs the chat route's own gate, projection and Venice shaping (now one shared `buildChatDirectBody`), and the chat SSE / JSON answer comes back as Anthropic SSE / Message with usage in the additive convention. Before this every `venice/*` request on `/v1/messages` was refused ("not available on this endpoint"). Web search on these models stays refused on this endpoint.
+- `venice` joins the trace's route providers (its chat-route traces carried no `route.chosen`).
+
+| | |
+|---|---|
+| PCR0 | `f368eaed6c5feca0acc0f0e8a8d3ab5791e396e2d2602629cb280aa9f590987bf722add9a216dec292cea5bea100dd54` |
+| PCR1 | `4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493` (unchanged) |
+| PCR2 | `aa53541489e05cdbc7fc16bb5ca35582b25f8e6ab0edee35959523ecc9963fe7d88e299f7b7361e8a354f06c983c62ba` |
+| Source | `cd7bf8a` |
+| Build | run 44367452164 |
+| Cutover | run 44370569241; fleet refresh 44370904898, instance refresh Successful (started 18:40Z) |
+| Previous | `07cb03ca95c9c68e878e8946c991b9838d1f3f91ffd5d564bba3a00cde5a5bfc363c797fe857b72849d1aca77cc069a5` (v0.79.0) pruned |
+
 ## v0.79.0 (2026-11-16) — Anthropic first-party direct on /v1/messages (#450/#472)
 
 - The Messages relay tries an Anthropic first-party candidate before OpenRouter: the candidate's own `/v1/messages`, the projected body as is, `x-api-key` with the caller's `anthropic-version` (the pinned default only when none was sent), and Anthropic's dated model echo rewritten to the public slug. OpenRouter stays the fallback.

@@ -23,8 +23,10 @@ import { loadTokenizer, measureInput, TOKENIZE_SLICE_CHARS } from './inputEstima
 import { ERROR_CODES } from './errorReport.mjs';
 import { projectAllowedFields } from './eligibility.mjs';
 import { messagesToResponsesRequest, ResponsesToMessagesSse, ResponsesJsonToMessages } from './responsesMessages.mjs';
+import { messagesToChatRequest, ChatToMessagesSse, ChatJsonToMessages } from './chatMessages.mjs';
+import { buildMessagesChatBody, MESSAGES_CHAT_TRANSLATED_PROVIDERS } from './upstreams.mjs';
 import { directResponseRewriter, ModelKeyRewriter } from './rebrand.mjs';
-import { computeSafetyIdentifier } from './routing.mjs';
+import { computeSafetyIdentifier, mayReachOpenAi } from './routing.mjs';
 import { providerName } from './providerName.mjs';
 
 /** Where the client posts, and where OpenRouter serves it. */
@@ -345,6 +347,8 @@ export class MessagesUsageExtractor {
     this.terminal = null;
     this.errorMessage = undefined;
     this.sawStart = false;
+    /** The first model the stream named, for the receipt. */
+    this.firstServedModel = undefined;
   }
 
   /** The last `data:` payload on a line, parsed; null for anything else. */
@@ -369,7 +373,10 @@ export class MessagesUsageExtractor {
       case 'message_start': {
         const message = isPlainRecord(event.message) ? event.message : {};
         this.sawStart = true;
-        if (typeof message.model === 'string') this.result.servedModel = message.model;
+        if (typeof message.model === 'string') {
+          this.result.servedModel = message.model;
+          this.firstServedModel ??= message.model;
+        }
         if (typeof message.id === 'string' && message.id.startsWith('gen-')) this.result.generationId = message.id;
         this.#noteProvider(providerOf(message) ?? providerOf(event));
         // message_start's output_tokens is a placeholder (Anthropic sends 1);
@@ -613,6 +620,26 @@ export function applyMessagesCap(body, cap) {
 }
 
 /**
+ * Per-end-user identity (issue #657) on a body that may reach OpenAI
+ * (mayReachOpenAi): `metadata.user_id`, the Messages field OpenRouter carries
+ * to OpenAI (horse-power #922). Ours overrides the caller's user_id (and drops a
+ * top-level user / safety_identifier); their other metadata keys stay. A null
+ * `metadata` counts as absent; any other non-object is left for the upstream to
+ * reject. No-op without the secret.
+ */
+export function applyMessagesSafetyIdentifier(body, creditId, secret) {
+  if (!mayReachOpenAi(body)) return;
+  const identifier = computeSafetyIdentifier(creditId, secret);
+  if (identifier === null) return;
+  // OpenRouter also reads a top-level `user` here; a caller's must not win.
+  delete body.user;
+  delete body.safety_identifier;
+  const meta = body.metadata;
+  if (meta != null && (typeof meta !== 'object' || Array.isArray(meta))) return;
+  body.metadata = { ...(meta ?? {}), user_id: identifier };
+}
+
+/**
  * What server.mjs's dialect relay needs to serve this dialect (#275, #280):
  * every dialect-specific decision in one object, so the relay itself holds
  * only what needs the tunnels, EHBP, hp and the settle queue.
@@ -632,8 +659,7 @@ export const MESSAGES_DIALECT = Object.freeze({
   measure: measureMessagesInput,
   requestedMaxTokens: (body) => body.max_tokens,
   applyCap: applyMessagesCap,
-  // The Messages API has no per-end-user identity field.
-  applyIdentity: () => {},
+  applyIdentity: applyMessagesSafetyIdentifier,
   UsageExtractor: MessagesUsageExtractor,
   OutputCounter: MessagesOutputCounter,
   usageOf: messagesUsage,
@@ -671,26 +697,48 @@ export const MESSAGES_DIALECT = Object.freeze({
   // headers riding through; only the credential shape differs (server.mjs).
   // Before this every Claude request on the relay went to OpenRouter while
   // hp offered the candidate.
-  directProviders: new Set(['fireworks', 'openai', 'anthropic']),
+  // #480: Venice speaks only the chat wire, and its `venice/*` models have no
+  // OpenRouter twin, so without a relay here every one of them was refused
+  // on this endpoint ("not available on this endpoint") — Claude Code could
+  // not use them at all. Served by TRANSLATION (chatMessages.mjs): the
+  // projected Messages body becomes a chat payload that then runs the chat
+  // path's own Venice gate, projection and shaping (buildMessagesChatBody), and
+  // the chat SSE / JSON comes back as Anthropic's.
+  // Abliteration AI is served the same way (MESSAGES_CHAT_TRANSLATED_PROVIDERS):
+  // the chat wire is the one this enclave speaks to it, and until it was
+  // listed here a Messages request for an `abliteration/*` model never tried
+  // it and went to Venice.
+  directProviders: new Set(['fireworks', 'openai', 'azure', 'anthropic', 'venice', 'abliteration']),
   // The gate and projection this dialect's direct attempt uses (the relay is
   // dialect-generic since horse-power #1156): the shared chat/messages gate
   // under its /messages rules, then the Messages allowlist projection — sent
   // as is to a native speaker (Fireworks), translated for OpenAI.
   directGatePath: '/messages',
-  directProject: (body, row, { creditId, safetySecret } = {}) => {
+  directProject: (body, row, { creditId, safetySecret, candidate } = {}) => {
     const projected = projectAllowedFields(body, row, '/messages');
-    if (row.provider !== 'openai') return { body: projected };
+    if (MESSAGES_CHAT_TRANSLATED_PROVIDERS.has(row.provider)) {
+      const chat = messagesToChatRequest(projected);
+      if (chat.skip) return chat;
+      // The translation drops `thinking` (no portable chat knob). Abliteration
+      // AI has one: the chat path reduces the caller's object to the shapes it
+      // takes (upstreams.mjs abliterationThinking), so it rides along for
+      // that provider and `type: "disabled"` is honoured here as on chat.
+      if (row.provider === 'abliteration' && projected.thinking !== undefined) {
+        chat.payload.thinking = projected.thinking;
+      }
+      return buildMessagesChatBody(chat.payload, candidate);
+    }
+    // Azure OpenAI (ppq-foundry) is the same Responses translation.
+    if (row.provider !== 'openai' && row.provider !== 'azure') return { body: projected };
     const translated = messagesToResponsesRequest(projected);
     if (translated.skip) return translated;
     // A `-pro` row (horse-power #1156): the row's reasoning mode on the wire.
     if (row.reasoningMode) {
       translated.body.reasoning = { ...(translated.body.reasoning ?? {}), mode: row.reasoningMode };
     }
-    // Per-end-user attribution (issue #657): hp sends none on this dialect
-    // to OpenRouter (no field survives its translation layer); direct, the
-    // Responses parameter exists, so OURS rides — never the caller's
-    // metadata.user_id, which the translation dropped. No-op without the
-    // secret.
+    // Per-end-user attribution (issue #657): the Responses parameter, OURS —
+    // never the caller's metadata.user_id, which the translation dropped.
+    // No-op without the secret.
     const identifier = computeSafetyIdentifier(creditId, safetySecret);
     if (identifier !== null) translated.body.safety_identifier = identifier;
     return translated;
@@ -704,11 +752,15 @@ export const MESSAGES_DIALECT = Object.freeze({
   // and an Anthropic candidate's path IS /v1/messages (hp names it so on
   // both dialects).
   directPathFor: (chatPath, provider) => {
-    if (provider === 'openai') {
+    if (provider === 'openai' || provider === 'azure') {
       return typeof chatPath === 'string' && /\/responses$/.test(chatPath) ? chatPath : null;
     }
     if (provider === 'anthropic') {
       return typeof chatPath === 'string' && /\/v1\/messages$/.test(chatPath) ? chatPath : null;
+    }
+    // Translated to the chat wire: the candidate's own chat path.
+    if (MESSAGES_CHAT_TRANSLATED_PROVIDERS.has(provider)) {
+      return typeof chatPath === 'string' && /\/chat\/completions$/.test(chatPath) ? chatPath : null;
     }
     return typeof chatPath === 'string' && /\/chat\/completions$/.test(chatPath)
       ? chatPath.replace(/\/chat\/completions$/, '/messages')
@@ -716,18 +768,30 @@ export const MESSAGES_DIALECT = Object.freeze({
   },
   // The answer-side translation for a candidate that does not speak this
   // dialect: null for a native speaker (its frames go through verbatim).
-  directTranslator: (candidate, { stream = true } = {}) =>
-    candidate.provider === 'openai'
-      ? stream
+  directTranslator: (candidate, { stream = true } = {}) => {
+    if (candidate.provider === 'openai' || candidate.provider === 'azure') {
+      return stream
         ? new ResponsesToMessagesSse({ upstreamModel: candidate.upstream_model })
-        : new ResponsesJsonToMessages({ upstreamModel: candidate.upstream_model })
-      : null,
+        : new ResponsesJsonToMessages({ upstreamModel: candidate.upstream_model });
+    }
+    if (MESSAGES_CHAT_TRANSLATED_PROVIDERS.has(candidate.provider)) {
+      return stream
+        ? new ChatToMessagesSse({ upstreamModel: candidate.upstream_model })
+        : new ChatJsonToMessages({ upstreamModel: candidate.upstream_model });
+    }
+    return null;
+  },
   // The translated message_start carries OpenAI's dated snapshot echo, and
   // Anthropic answers an undated request with its dated snapshot too
   // (`claude-opus-5-5-20260921`); the key rewriter maps either to the public
   // slug (the literal one for Fireworks).
+  // Venice's echo is rewritten on the `model` key only, so generated text that
+  // happens to name the upstream id is left alone.
   directRewriter: (chosen) =>
-    chosen.provider === 'openai' || chosen.provider === 'anthropic'
+    chosen.provider === 'openai' ||
+    chosen.provider === 'azure' ||
+    chosen.provider === 'anthropic' ||
+    MESSAGES_CHAT_TRANSLATED_PROVIDERS.has(chosen.provider)
       ? new ModelKeyRewriter(chosen.upstreamModel, chosen.orSlug)
       : directResponseRewriter(chosen.upstreamModel, chosen.orSlug),
 });

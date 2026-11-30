@@ -83,7 +83,8 @@ import { loadTokenizer, measureInput } from './inputEstimate.mjs';
 import { OutputCounter, OVERFLOW_CHARS_PER_TOKEN } from './outputCount.mjs';
 import { ReasoningMirror, REASONING_MIRROR_PROVIDERS } from './reasoningMirror.mjs';
 import { VeniceCitationTranslator } from './veniceCitations.mjs';
-import { classifyDirectOnlyRefusal, directOnlyFor, directOnlyNamespaceFor } from './directOnly.mjs';
+import { classifyDirectOnlyRefusal, directOnlyRefusalReason, directOnlyFor, directOnlyNamespaceFor, directOnlyProviders } from './directOnly.mjs';
+import { abliterationFailureKind, readFailureBody, shouldClassifyFailureBody } from './directFailureBody.mjs';
 import {
   DECISIONS_COST_SOURCE,
   DECISIONS_UPSTREAM_PATH,
@@ -148,6 +149,7 @@ import {
   candidateToRow,
   computeSessionAffinity,
   createTunnelFetch,
+  ABLITERATION_HOST,
   FOUNDRY_HOST,
   OPENAI_HOST,
   isOpenRouter,
@@ -336,6 +338,8 @@ const UPSTREAM_PORTS = {
   // ElevenLabs over their own tunnels; Voxtral rides Tinfoil's above.
   [DEEPGRAM_HOST]: Number(process.env.DEEPGRAM_PORT || 0),
   [ELEVENLABS_HOST]: Number(process.env.ELEVENLABS_PORT || 0),
+  // Abliteration AI direct (horse-power #1371).
+  [ABLITERATION_HOST]: Number(process.env.ABLITERATION_PORT || 0),
   // Legacy provider-name fallback (pre-host-keyed hp payloads).
   openrouter: cfg.orPort,
   fireworks: Number(process.env.FIREWORKS_PORT || 0),
@@ -352,6 +356,7 @@ const UPSTREAM_KEYS = {
   openai: process.env.OPENAI_API_KEY || '',
   deepgram: process.env.DEEPGRAM_API_KEY || '',
   elevenlabs: process.env.ELEVENLABS_API_KEY || '',
+  abliteration: process.env.ABLITERATION_API_KEY || '',
 };
 // Tinfoil's attestation service, a control-plane tunnel: one bundle fetch per
 // attestation TTL (or per router key rotation), never per request.
@@ -611,6 +616,34 @@ const DIRECT_ONLY_RETRY_AFTER_SECONDS = 5;
  */
 export const RETRIED_UPSTREAM_STATUSES = Object.freeze([429, 503]);
 /** The pause before that retry when the upstream names none. */
+/**
+ * Upstreams that bill a request IN FULL once they have accepted it, whether
+ * or not anyone is still reading: cancelling the socket stops nothing.
+ * Measured on Abliteration AI, 2026-11-25, on a key with no other traffic:
+ * a stream closed at its first chunk (under a second in), one closed when the
+ * search started, one closed mid-answer and a non-streaming request closed
+ * before its headers were each billed the whole generation (1,000 to 2,500
+ * output tokens the client never read), the search results as prompt tokens,
+ * and every search the turn ran.
+ *
+ * For these the enclave does not cancel when the client leaves. It keeps
+ * reading, writes nothing, and settles from the usage the provider reports,
+ * which is what PPQ is charged. Cancelling would settle a local count that
+ * cannot see the searches, the search results or the rest of the output.
+ * Every other upstream is cancelled and settled from what was delivered, as
+ * before (see onClientGone).
+ */
+export const ABORT_DRAIN_PROVIDERS = new Set(['abliteration']);
+/**
+ * How long such a response is read after the client left before it is
+ * cancelled after all and settled from the local count. Long enough for a
+ * large answer to finish; bounded so a stalled upstream cannot hold a tunnel
+ * worker for good.
+ */
+export const ABORT_DRAIN_MS = (() => {
+  const n = Number(process.env.ABORT_DRAIN_MS);
+  return Number.isFinite(n) && n > 0 ? n : 10 * 60_000;
+})();
 export const UPSTREAM_RETRY_DELAY_MS = 500;
 /** The longest the upstream's Retry-After is honoured; past this the answer is passed through. */
 export const UPSTREAM_RETRY_MAX_DELAY_MS = 2_000;
@@ -1080,6 +1113,19 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
   // headers come (abortableUpRes takes over once the pipeline is wired).
   let pendingUpReq = null;
   let onClientGone = null;
+  // The provider of the upstream attempt in flight or chosen, and whether its
+  // response is being read to the end for a client that left
+  // (ABORT_DRAIN_PROVIDERS).
+  let inFlightProvider = null;
+  let abortDraining = false;
+  let abortDrainTimer = null;
+  const cancelUpstream = () => {
+    if (abortableUpRes) abortableUpRes.destroy(new Error('client aborted; upstream cancelled'));
+    else if (pendingUpReq) {
+      log('client gone: upstream request cancelled before its headers');
+      pendingUpReq.destroy(new Error('client aborted; upstream cancelled'));
+    }
+  };
   // Set once a redacted answer could not be restored (failRestore): the enclave
   // cut the client off itself, so the close that follows is not a client
   // abort; the upstream is still drained and settled, and nothing more is written.
@@ -1089,10 +1135,15 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
     clientGone = true;
     traceRec.setStreamEnd('client_abort');
     finalize(ERROR_CODES.CLIENT_ABORT);
-    if (abortableUpRes) abortableUpRes.destroy(new Error('client aborted; upstream cancelled'));
-    else if (pendingUpReq) {
-      log('client gone: upstream request cancelled before its headers');
-      pendingUpReq.destroy(new Error('client aborted; upstream cancelled'));
+    if (ABORT_DRAIN_PROVIDERS.has(inFlightProvider)) {
+      // This upstream bills the whole request whatever we do now: read it to
+      // the end for the usage it reports, and cancel only if that never comes.
+      log(`client gone: reading the ${inFlightProvider} response to its end for the usage`);
+      abortDraining = true;
+      abortDrainTimer = setTimeout(cancelUpstream, ABORT_DRAIN_MS);
+      abortDrainTimer.unref?.();
+    } else {
+      cancelUpstream();
     }
     if (onClientGone) onClientGone();
   });
@@ -1701,6 +1752,14 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
   // OpenRouter, and any other direct candidate is skipped rather than allowed
   // to serve a product it is not.
   const directOnly = directOnlyNamespaceFor(model) || directOnlyFor(clientModel, auth.direct_only);
+  // The upstreams that may serve it, in the order tried: one for most, two
+  // for the Abliteration AI models Venice also hosts (directOnly.mjs).
+  const directOnlyList = directOnlyProviders(directOnly);
+  // Set when a direct-only model's upstream refused the caller's CONTENT (its
+  // safety filter; directFailureBody.mjs). The same content is not sent to the
+  // next upstream to get around the refusal: every later candidate is skipped
+  // and the terminal answers for the refusal.
+  let contentRefused = false;
   for (let i = 0; i < candidates.length; i++) {
     const cand = candidates[i];
     const terminal = i === candidates.length - 1;
@@ -1722,23 +1781,53 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
         // refusal nobody is waiting for (CodeRabbit, hp #1220).
         if (clientGone) return abandonBeforeUpstream(lastFailure?.provider, lastFailure?.status, skippedCandidates, failedCandidates);
         const refusedModel = clientModel || model;
-        const own = candidates.find((c) => c.provider === directOnly.provider);
+        const own = candidates.find((c) => directOnlyList.includes(c.provider));
+        // Reported under the last of its upstreams that actually failed,
+        // else the one it is sourced from.
+        const reportedFailure = [...failedCandidates].reverse().find((f) => directOnlyList.includes(f.provider));
         const refusal = classifyDirectOnlyRefusal({
           model: refusedModel,
-          provider: directOnly.provider,
+          providers: directOnlyList,
+          skipped: skippedCandidates,
+          failed: failedCandidates,
+          supportsImages: own?.supports_image_input === true,
+        });
+        // Why, for the report only (never sent to the caller).
+        const refusalWhy = directOnlyRefusalReason({
+          providers: directOnlyList,
           skipped: skippedCandidates,
           failed: failedCandidates,
           supportsImages: own?.supports_image_input === true,
         });
         log(`direct-only refusal: ${refusal.code} (${refusal.status})`);
         traceRec.setRoute({ skipped: skippedCandidates, failed: failedCandidates });
-        // A 400 is the caller's request, not a fault: counted, not reported.
-        // Anything else means the one upstream that could serve this did not.
-        // Either way the detector has already been paid for: a 400 still
-        // adds its calls and tokens to the /health unbilled totals.
+        // A 400 is the caller's request, not a fault; anything else means
+        // the one upstream that could serve this did not. Either way the
+        // detector has already been paid for: a 400 still adds its calls and
+        // tokens to the /health unbilled totals.
         const code = refusal.status === 400 ? ERROR_CODES.MODEL_REJECTED : ERROR_CODES.UPSTREAM_UNREACHABLE;
         if (refusal.status === 400) {
-          piiUnbilled();
+          // Authorized, so hp holds a balance reservation (horse-power #1046)
+          // that only this request's settle or terminal report releases. No
+          // settle follows a refusal, so say it ended: as `model_rejected`,
+          // the code the other post-authorize 400s use, which is not an
+          // upstream failure. Without it the reservation sat until its TTL
+          // and could refuse a later request the account can afford
+          // (CodeRabbit on #496).
+          reportEnclaveError(ERROR_CODES.MODEL_REJECTED, {
+            request_id: requestId,
+            settle_id: settleId,
+            terminal: true,
+            ...piiUnbilled(),
+            credit_id: billedCreditId,
+            api_key_id: billedApiKeyId,
+            model: reportableModel,
+            upstream_status: 400,
+            reason: refusalWhy.reason,
+            field: refusalWhy.field,
+            query_source: querySource,
+            trace: traceOf(traceRec),
+          });
         } else {
           reportEnclaveError(ERROR_CODES.UPSTREAM_UNREACHABLE, {
             request_id: requestId,
@@ -1748,8 +1837,10 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
             credit_id: billedCreditId,
             api_key_id: billedApiKeyId,
             model: reportableModel,
-            provider: directOnly.provider,
-            upstream_status: failedCandidates.find((f) => f.provider === directOnly.provider)?.status ?? 0,
+            provider: reportedFailure?.provider ?? directOnly.provider,
+            upstream_status: reportedFailure?.status ?? 0,
+            reason: refusalWhy.reason,
+            field: refusalWhy.field,
             query_source: querySource,
             trace: traceOf(traceRec),
           });
@@ -1768,9 +1859,14 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
       // sent the OpenRouter key to Venice and settled as Fireworks (Oct 17-19
       // security reports: bgsparsiti finding 2, bronzeee F2). Same posture as
       // the family check below: SKIPPED and reported, never fatal.
-      if (directOnly && cand.provider !== directOnly.provider) {
-        log(`direct ${candidateLabel(cand.provider)} skipped: not the direct-only provider (${directOnly.provider})`);
+      if (directOnly && !directOnlyList.includes(cand.provider)) {
+        log(`direct ${candidateLabel(cand.provider)} skipped: not the direct-only provider (${directOnlyList.join(',')})`);
         skippedCandidates.push({ provider: cand.provider, reason: 'not_the_direct_only_provider' });
+        continue;
+      }
+      if (contentRefused) {
+        log(`direct ${candidateLabel(cand.provider)} skipped: an earlier upstream refused this content`);
+        skippedCandidates.push({ provider: cand.provider, reason: 'content_refused_upstream' });
         continue;
       }
       const pbind = checkProviderBinding(cand);
@@ -1856,6 +1952,9 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
                   cand.key_ref === 'vertex'
                     ? { ...UPSTREAM_KEYS, vertex: (await vertexMinter.getToken()) || undefined }
                     : UPSTREAM_KEYS,
+                // Vertex's per-end-user safety label (hp #1376).
+                creditId: billedCreditId,
+                safetySecret: cfg.safetySecret,
               });
       if (built.skip) {
         log(`direct ${cand.provider} skipped: ${built.skip}${built.offendingField ? ' ' + built.offendingField : ''}`);
@@ -1887,7 +1986,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
       // `resolved_model` in the same answer as the candidates, so a check on
       // the resolved id alone constrains nothing hp wants to do; the client's
       // string is the one id it did not write (upstreamBinding.mjs).
-      const bind = checkBindings([clientModel, model], spec.opts?.servername);
+      const bind = checkBindings([clientModel, model], spec.opts?.servername, cand.provider);
       if (!bind.allowed) {
         log(
           `direct ${cand.provider} REFUSED: ${BINDING_VIOLATION} ` +
@@ -1925,6 +2024,8 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
     // hung up during authorize; either way the prompt must not reach a
     // provider that will bill for it.
     if (clientGone) return abandonBeforeUpstream(cand.provider, undefined, skippedCandidates, failedCandidates);
+    // Who is about to be asked, for the close handler (ABORT_DRAIN_PROVIDERS).
+    inFlightProvider = cand.provider;
     // The request leaves for an upstream: the origin of time-to-first-token.
     // Only here, after every skip above, so a candidate passed over before
     // sending never sets it; first-write-wins, so the next candidate or the
@@ -1995,10 +2096,26 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
       traceRec.mark('upstreamHeaders');
       break;
     }
-    if (attempt.res) drain(attempt.res); // discard the failed direct response body
+    // The failed direct response body is discarded unread, with one
+    // exception: a provider whose status does not say whether the caller's
+    // content or our account was refused (directFailureBody.mjs). There the
+    // error envelope is read, bounded and timed, and reduced to a `kind`; the
+    // trace and the receipt copy only provider and status, so it goes no
+    // further than the refusal below.
+    let failureKind;
+    if (attempt.res && shouldClassifyFailureBody(cand.provider, attempt.statusCode)) {
+      failureKind = abliterationFailureKind(attempt.statusCode, await readFailureBody(attempt.res));
+    } else if (attempt.res) {
+      drain(attempt.res);
+    }
     log(`upstream ${cand.provider} failed: ${attempt.statusCode || attempt.error?.message || 'unknown'}`);
     lastFailure = { provider: cand.provider, status: attempt.statusCode };
-    failedCandidates.push({ provider: cand.provider, status: attempt.statusCode });
+    failedCandidates.push({
+      provider: cand.provider,
+      status: attempt.statusCode,
+      ...(failureKind ? { kind: failureKind } : {}),
+    });
+    if (failureKind === 'content_policy') contentRefused = true;
     if (terminal) {
       // Carries WHICH upstream died and with what status — the thing the client
       // cannot see (it only ever gets `enclave returned HTTP 502`) and the
@@ -2159,6 +2276,8 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
   const clientStatus = () => (accountErrorServed ? PROVIDER_ACCOUNT_ERROR_STATUS : chosen.statusCode);
   const writeOut = (buf, { count = true } = {}) => {
     if (!buf || buf.length === 0 || restoreFailed) return;
+    // Nobody is reading: the response is only being drained for its usage.
+    if (abortDraining) return;
     if (!headCommitted) commitHead(clientStatus());
     // Plaintext length on purpose, before any EHBP framing: the number support
     // wants is the size of the answer, and it must mean the same thing for a
@@ -2613,6 +2732,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
     // A throw from here on is not the request's final word: it is settling.
     ctx.settleStarted = true;
     stopKeepalive();
+    if (abortDrainTimer) clearTimeout(abortDrainTimer);
     if (settled) return;
     settled = true;
     traceRec.mark('end');
@@ -2726,8 +2846,15 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
       // Searches a direct provider actually RAN, counted from the citations it
       // returned (veniceCitations.mjs) — not the mode that was requested.
       // Venice charges a flat amount per search; hp prices it from this count.
+      // Abliteration AI reports its own count in the usage frame (cost.mjs
+      // `webSearchRequests`); a response with no usage frame reports none,
+      // and the searches of that turn are not billed.
       // Absent for every route that does not bill searches this way.
-      web_search_calls: veniceCitations ? veniceCitations.searches : undefined,
+      web_search_calls: veniceCitations
+        ? veniceCitations.searches
+        : chosenDirect && chosen.spec.provider === 'abliteration'
+          ? (usage?.webSearchRequests ?? 0)
+          : undefined,
       // The web-search fee's two inputs (horse-power #1088; Oct 17-19 security
       // reports, hel's paid-fee finding, Matt's item 9), OpenRouter rows only:
       // a direct provider prices its own searches (web_search_calls above) and
@@ -3013,7 +3140,10 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
     settleNow();
   });
   if (abortedBeforeWired) {
-    abortableUpRes.destroy(new Error('client aborted; upstream cancelled'));
+    // Unless this response is being read to its end for the usage
+    // (ABORT_DRAIN_PROVIDERS): then the close handler armed the bound, and it
+    // cancels this response if the usage never comes.
+    if (!abortDraining) abortableUpRes.destroy(new Error('client aborted; upstream cancelled'));
     onClientGone();
   }
 }
@@ -4348,7 +4478,7 @@ function dialectMessageOf(body, fallback) {
 async function relayDialectRequest(req, res, finalize, ctx, d) {
   // Bounded once for every egress (trace.mjs resolveRequestId): the caller's
   // id only in the accepted shape, else one minted here.
-  const { requestId } = resolveRequestId(req.headers['x-request-id']);
+  const { requestId, fromClient: requestIdFromClient } = resolveRequestId(req.headers['x-request-id']);
   const settleId = randomUUID();
   ctx.requestId = requestId;
   ctx.settleId = settleId;
@@ -4458,11 +4588,37 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
   // that could not be restored, or a line past the pump's cap. The enclave cut
   // the client off itself, so the close that follows is not a client abort.
   let restoreFailed = false;
+  // The direct provider whose attempt is in flight or was chosen, and whether
+  // its answer is being read to the end for a client that left: an upstream
+  // in ABORT_DRAIN_PROVIDERS bills the whole request whatever we do, so it is
+  // read for the usage it reports and cancelled only if that never comes
+  // (the chat handler's rule, same bound).
+  let relayInFlightProvider = null;
+  let abortDraining = false;
+  let abortDrainTimer = null;
+  // The direct request in flight before its headers, so the bound below can
+  // cancel it too: the relay sets no time-to-headers limit, and without this
+  // a request whose headers never came would be waited on with nobody
+  // reading (CodeRabbit on #512). `abortDrainExpired` cancels a response that
+  // arrives after the bound has passed.
+  let relayPendingReq = null;
+  let abortDrainExpired = false;
   res.on('close', () => {
     if (settled || res.writableFinished || restoreFailed) return;
     clientGone = true;
     traceRec.setStreamEnd('client_abort');
     finalize(ERROR_CODES.CLIENT_ABORT);
+    if (ABORT_DRAIN_PROVIDERS.has(relayInFlightProvider)) {
+      log(`client gone: reading the ${relayInFlightProvider} response to its end for the usage`);
+      abortDraining = true;
+      abortDrainTimer = setTimeout(() => {
+        abortDrainExpired = true;
+        if (upRes && !upRes.destroyed) upRes.destroy(new Error('client aborted; upstream cancelled'));
+        else if (relayPendingReq) relayPendingReq.destroy(new Error('client aborted; upstream cancelled'));
+      }, ABORT_DRAIN_MS);
+      abortDrainTimer.unref?.();
+      return;
+    }
     if (upRes) upRes.destroy(new Error('client aborted; upstream cancelled'));
   });
 
@@ -4736,8 +4892,13 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
   const skippedCandidates = [];
   const failedCandidates = [];
   let chosenDirect = null;
+  // The model id put on the OpenRouter wire, for the receipt (#517).
+  let orWireModel = null;
   let attempt = null;
   let servingProvider = 'openrouter';
+  // An upstream's safety filter refused this content: no later candidate is
+  // asked (the chat loop's `contentRefused`).
+  let relayContentRefused = false;
   // The client went away before anything was sent: nothing to answer and
   // nothing settles; the terminal client_abort report is the one trace the
   // request leaves and releases hp's hold (horse-power #1046). The chat
@@ -4774,6 +4935,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
   // allowed to serve a product it is not (the declaration is exclusive, not
   // merely a preference). Judged on the caller's id and hp's resolution alike.
   const relayDirectOnly = directOnlyNamespaceFor(model) || directOnlyFor(clientModel, auth.direct_only);
+  const relayDirectOnlyList = directOnlyProviders(relayDirectOnly);
   // The answer-side translation of the chosen direct candidate, if it needs
   // one (null for a native speaker and for OpenRouter).
   let chosenTranslator = null;
@@ -4785,7 +4947,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
       // that silence would turn the terminal's answer into "model not
       // found" about a model hp did offer (CodeRabbit, hp #1220); record
       // why it was not tried so the refusal names the endpoint instead.
-      if (relayDirectOnly && cand.provider === relayDirectOnly.provider) {
+      if (relayDirectOnly && relayDirectOnlyList.includes(cand.provider)) {
         log(`${d.name} direct ${candidateLabel(cand.provider)} skipped: no ${d.name} relay for this provider`);
         skippedCandidates.push({ provider: cand.provider, reason: 'endpoint_not_served_direct' });
       }
@@ -4795,9 +4957,14 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
       skippedCandidates.push({ provider: cand.provider, reason: 'hard_provider_pin' });
       continue;
     }
-    if (relayDirectOnly && cand.provider !== relayDirectOnly.provider) {
-      log(`${d.name} direct ${candidateLabel(cand.provider)} skipped: not the direct-only provider (${relayDirectOnly.provider})`);
+    if (relayDirectOnly && !relayDirectOnlyList.includes(cand.provider)) {
+      log(`${d.name} direct ${candidateLabel(cand.provider)} skipped: not the direct-only provider (${relayDirectOnlyList.join(',')})`);
       skippedCandidates.push({ provider: cand.provider, reason: 'not_the_direct_only_provider' });
+      continue;
+    }
+    if (relayContentRefused) {
+      log(`${d.name} direct ${candidateLabel(cand.provider)} skipped: an earlier upstream refused this content`);
+      skippedCandidates.push({ provider: cand.provider, reason: 'content_refused_upstream' });
       continue;
     }
     const pbind = checkProviderBinding(cand);
@@ -4811,7 +4978,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
     // the published map permits for its family. Reported, as on the chat
     // path: a silent refusal is indistinguishable from a provider outage, and
     // this one means hp asked for something it should not have.
-    const fbind = checkBindings([clientModel, model], cand.host);
+    const fbind = checkBindings([clientModel, model], cand.host, cand.provider);
     if (!fbind.allowed) {
       log(
         `${d.name} direct ${cand.provider} REFUSED: ${BINDING_VIOLATION} ` +
@@ -4842,7 +5009,11 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
     // A web search — hp's `:online` injection or the caller's own dated
     // server tool — runs only where OpenRouter routes it; a direct provider
     // drops the tool and answers from the weights with no error. The same
-    // bail the chat gate names for its own wire forms.
+    // bail the chat gate names for its own wire forms. Venice, which searches
+    // natively on the chat route, is refused here too (#480), deliberately:
+    // its search is billed from the citation frames veniceCitations.mjs reads,
+    // and the Messages translation does not carry them, so a search here
+    // would be unbilled.
     if (d.hasWebSearch(body)) {
       skippedCandidates.push({ provider: cand.provider, reason: 'web_search_requires_openrouter' });
       continue;
@@ -4859,7 +5030,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
       skippedCandidates.push({ provider: cand.provider, reason: elig.reason || 'ineligible', field: elig.offendingField });
       continue;
     }
-    const projected = d.directProject(body, row, { creditId: billedCreditId, safetySecret: cfg.safetySecret });
+    const projected = d.directProject(body, row, { creditId: billedCreditId, safetySecret: cfg.safetySecret, candidate: cand });
     if (projected.skip) {
       log(`${d.name} direct ${cand.provider} skipped: ${projected.skip}${projected.offendingField ? ' ' + projected.offendingField : ''}`);
       skippedCandidates.push({ provider: cand.provider, reason: projected.skip, field: projected.offendingField });
@@ -4920,25 +5091,59 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
     });
     // Nobody is waiting: send nothing (the chat loop's pre-send guard).
     if (clientGone) return abandonBeforeUpstream(cand.provider, undefined);
+    relayInFlightProvider = cand.provider;
     traceRec.mark('upstreamSent');
     const direct = await attemptUpstream(
       { host: '127.0.0.1', port, servername: cand.host, method: 'POST', path: directPath, headers: directHeaders },
       directStr,
+      (r) => {
+        relayPendingReq = r;
+        r.once('response', () => {
+          if (relayPendingReq === r) relayPendingReq = null;
+        });
+      },
     );
+    relayPendingReq = null;
     if (direct.ok) {
       // Chosen. A client that left during the attempt is handled where the
       // OpenRouter relay handles the same race: the upstream is cancelled
       // once its handlers are attached, and the prompt it accepted settles
       // (#339) — exactly as for any other upstream the relay chose.
-      chosenDirect = { provider: cand.provider, upstreamModel: cand.upstream_model, orSlug: cand.or_slug };
+      chosenDirect = { provider: cand.provider, upstreamModel: cand.upstream_model, orSlug: cand.or_slug, host: cand.host };
       chosenTranslator = directTranslator;
       servingProvider = cand.provider;
       attempt = direct;
       break;
     }
+    relayInFlightProvider = null;
+    // A client that left during an attempt that then failed: nothing was
+    // served, and the next upstream would generate for nobody.
+    if (clientGone) {
+      // Cancelled, not drained: a failed answer carries no usage to wait for,
+      // and a drained error body that stalled would hold its socket with
+      // nothing left to cancel it (CodeRabbit on #512).
+      if (direct.res) direct.res.destroy();
+      failedCandidates.push({ provider: cand.provider, status: direct.statusCode });
+      return abandonBeforeUpstream(cand.provider, direct.statusCode);
+    }
+    // The chat loop's rule (directFailureBody.mjs): the one provider whose
+    // status does not say whether the caller's content or our account was
+    // refused has its error envelope read, bounded and timed, and reduced to
+    // a `kind`. A safety refusal is the answer: the same content is not sent
+    // to the next upstream to get around it.
+    let failureKind;
+    if (direct.res && shouldClassifyFailureBody(cand.provider, direct.statusCode)) {
+      failureKind = abliterationFailureKind(direct.statusCode, await readFailureBody(direct.res));
+    } else if (direct.res) {
+      drain(direct.res);
+    }
     log(`${d.name} upstream ${cand.provider} failed: ${direct.statusCode || direct.error?.message || 'unknown'}`);
-    failedCandidates.push({ provider: cand.provider, status: direct.statusCode });
-    if (direct.res) drain(direct.res);
+    failedCandidates.push({
+      provider: cand.provider,
+      status: direct.statusCode,
+      ...(failureKind ? { kind: failureKind } : {}),
+    });
+    if (failureKind === 'content_policy') relayContentRefused = true;
   }
   counters.provider(servingProvider);
 
@@ -4953,28 +5158,61 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
     // Answer for what happened to its one candidate, in this dialect's error
     // shape, naming the id the caller sent.
     if (relayDirectOnly) {
-      const own = (auth.upstreams || []).find((c) => c?.provider === relayDirectOnly.provider);
+      const own = (auth.upstreams || []).find((c) => relayDirectOnlyList.includes(c?.provider));
+      const relayReportedFailure = [...failedCandidates].reverse().find((f) => relayDirectOnlyList.includes(f.provider));
       const refusal = classifyDirectOnlyRefusal({
         model: clientModel || model,
-        provider: relayDirectOnly.provider,
+        providers: relayDirectOnlyList,
+        skipped: skippedCandidates,
+        failed: failedCandidates,
+        supportsImages: own?.supports_image_input === true,
+      });
+      // Why, for the report only (never sent to the caller).
+      const refusalWhy = directOnlyRefusalReason({
+        providers: relayDirectOnlyList,
         skipped: skippedCandidates,
         failed: failedCandidates,
         supportsImages: own?.supports_image_input === true,
       });
       log(`${d.name} direct-only refusal: ${refusal.code} (${refusal.status})`);
       traceRec.setRoute({ skipped: skippedCandidates, failed: failedCandidates });
-      // A 400 is the caller's request, not a fault: counted, not reported.
+      // A 400 is the caller's request, not a fault. It is still reported as
+      // terminal, under `model_rejected`, so the balance reservation hp took
+      // at authorize is released now rather than at its TTL (the chat path's
+      // rule; CodeRabbit on #496).
       const code = refusal.status === 400 ? ERROR_CODES.MODEL_REJECTED : ERROR_CODES.UPSTREAM_UNREACHABLE;
-      if (refusal.status !== 400) {
+      // Either way the detector has already been paid for and nothing will
+      // settle: its calls and tokens go on the report and the /health unbilled
+      // totals, once (the chat path's rule; CodeRabbit on #496).
+      const relayUnbilled = piiUnbilled();
+      if (refusal.status === 400) {
+        reportEnclaveError(ERROR_CODES.MODEL_REJECTED, {
+          request_id: requestId,
+          settle_id: settleId,
+          terminal: true,
+          ...relayUnbilled,
+          credit_id: billedCreditId,
+          api_key_id: billedApiKeyId,
+          model: reportableModel,
+          upstream_status: 400,
+          reason: refusalWhy.reason,
+          field: refusalWhy.field,
+          query_source: querySource,
+          trace: traceOf(traceRec),
+        });
+      } else {
         reportEnclaveError(ERROR_CODES.UPSTREAM_UNREACHABLE, {
           request_id: requestId,
           settle_id: settleId,
           terminal: true,
+          ...relayUnbilled,
           credit_id: billedCreditId,
           api_key_id: billedApiKeyId,
           model: reportableModel,
-          provider: relayDirectOnly.provider,
-          upstream_status: failedCandidates.find((f) => f.provider === relayDirectOnly.provider)?.status ?? 0,
+          provider: relayReportedFailure?.provider ?? relayDirectOnly.provider,
+          upstream_status: relayReportedFailure?.status ?? 0,
+          reason: refusalWhy.reason,
+          field: refusalWhy.field,
           query_source: querySource,
           trace: traceOf(traceRec),
         });
@@ -5000,6 +5238,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
       failed: failedCandidates,
     });
     const bodyStr = JSON.stringify(body);
+    orWireModel = typeof body.model === 'string' ? body.model : null;
     const upstreamHeaders = {
       host: cfg.orHost,
       'content-type': 'application/json',
@@ -5048,6 +5287,26 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
   upRes = attempt.res;
   traceRec.mark('upstreamHeaders');
   const served = attempt.ok;
+
+  // The routing receipt (receipt.mjs, #517): the chat path's v3 statement for
+  // this relay. `servedModel` is the upstream's own echo when it has named one.
+  const receiptSigningKey = connectionSigningKey(req);
+  const receiptNow = (servedStatus, servedModel) =>
+    buildReceipt({
+      requestedModel: clientModel ?? model,
+      resolvedModel: model,
+      spec: chosenDirect
+        ? { isDirect: true, provider: chosenDirect.provider, upstreamModel: chosenDirect.upstreamModel, opts: { servername: chosenDirect.host } }
+        : { isDirect: false, provider: 'openrouter', upstreamModel: orWireModel, opts: { servername: cfg.orHost } },
+      statusCode: attempt.statusCode,
+      servedStatus,
+      skipped: skippedCandidates,
+      failed: failedCandidates,
+      requestId,
+      requestIdFromClient,
+      issuedAt: new Date(),
+      servedModel,
+    });
 
   // Not an answer: passed through with the upstream's status, its body
   // sanitized of the upstream's identity, reported, never settled (the
@@ -5118,6 +5377,9 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
         respHeaders['Ehbp-Response-Nonce'] = respEnc.responseNonceHex;
         outBody = await respEnc.encrypt(outBody);
       }
+      // One buffered document whatever the upstream labelled it: always the
+      // header form (an event-stream label would otherwise carry none).
+      Object.assign(respHeaders, signedReceiptHeaders('application/json', receiptNow(clientErrStatus), receiptSigningKey));
       res.writeHead(clientErrStatus, respHeaders);
       res.end(outBody);
     } catch (e) {
@@ -5140,16 +5402,49 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
   // line (CodeRabbit on the GHSA-33j5-hgc8-9mgg F-03 fix).
   let clientTail = Buffer.from('\n\n');
   const atFrameBoundary = () => clientTail[0] === 0x0a && clientTail[1] === 0x0a;
-  const writeOut = (buf) => {
-    if (!buf || buf.length === 0 || clientGone || restoreFailed) return;
-    if (!headCommitted) commitHead(attempt.statusCode);
+  // On an event stream the receipt goes ahead of the first frame (ReceiptGate),
+  // inside this one writer so nothing the relay appends can overtake a held
+  // frame. `clientTail` follows the bytes handed in, which the gate only
+  // reorders around the receipt. Set once the content type is known.
+  let receiptGate = null;
+  // The FIRST model the answer named: a whole short stream can arrive in one
+  // chunk, read to its terminal event before the receipt is written.
+  const servedModelNow = () =>
+    servedModelReport(chosenTranslator, extractor.firstServedModel ?? extractor.result.servedModel).servedModel;
+  const emitOut = (buf) => {
     traceRec.addBytes(buf.length);
-    clientTail = buf.length >= 2 ? buf.subarray(-2) : Buffer.concat([clientTail, buf]).subarray(-2);
     if (respEnc) {
       writeChain = writeChain.then(async () => res.write(await respEnc.encrypt(buf)));
     } else {
       res.write(buf);
     }
+  };
+  const releaseOut = (parts) => {
+    for (const part of parts) {
+      if (part !== RECEIPT_HERE) {
+        emitOut(part);
+        continue;
+      }
+      const receipt = signedReceiptBytes(
+        respHeaders['content-type'],
+        receiptNow(attempt.statusCode, servedModelNow()),
+        receiptSigningKey,
+      );
+      if (receipt) emitOut(receipt);
+    }
+  };
+  const writeOut = (buf) => {
+    if (!buf || buf.length === 0 || clientGone || restoreFailed) return;
+    if (!headCommitted) commitHead(attempt.statusCode);
+    clientTail = buf.length >= 2 ? buf.subarray(-2) : Buffer.concat([clientTail, buf]).subarray(-2);
+    releaseOut(receiptGate ? receiptGate.feed(buf, servedModelNow()) : [buf]);
+  };
+  // The response is ending: whatever the gate still holds, and the receipt if
+  // no frame carried it out.
+  const finishOut = () => {
+    if (!receiptGate || clientGone || restoreFailed) return;
+    if (!headCommitted) commitHead(attempt.statusCode);
+    releaseOut(receiptGate.finish());
   };
   // Line pump: the extractor and counter take whole `data:` lines; a line can
   // straddle chunks. On a JSON (non-stream) answer the body is one "line".
@@ -5282,6 +5577,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
   }
   const settleNow = () => {
     ctx.settleStarted = true;
+    if (abortDrainTimer) clearTimeout(abortDrainTimer);
     if (settled && ctx.settleSent) return;
     settled = true;
     ctx.settleSent = true;
@@ -5453,8 +5749,14 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
   const commitHead = (statusCode) => {
     if (headCommitted) return;
     headCommitted = true;
+    // A JSON answer carries the receipt in its headers (null for a stream).
+    Object.assign(
+      respHeaders,
+      signedReceiptHeaders(respHeaders['content-type'], receiptNow(statusCode, servedModelNow()), receiptSigningKey),
+    );
     res.writeHead(statusCode, respHeaders);
   };
+  receiptGate = new ReceiptGate({ carries: canCarryReceipt(contentType) });
   if (!(chosenTranslator && chosenTranslator.streaming === false)) commitHead(attempt.statusCode);
   counters.streamOpened();
 
@@ -5504,6 +5806,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
       // is swallowed into it (an empty frame dispatches nothing in SSE).
       if (!atFrameBoundary()) writeOut(Buffer.from('\n\n', 'utf8'));
       writeOut(Buffer.from(d.streamErrorFrame(), 'utf8'));
+      finishOut();
       restoreFailed = true;
       writeChain.then(() => res.end()).catch(() => res.destroy());
     } else {
@@ -5612,6 +5915,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
         auth.max_tokens_cap && d.capHit(extractor) ? 'cap_hit' : 'clean',
       );
     }
+    finishOut();
     endAfterWrites();
     settleNow();
   });
@@ -5647,6 +5951,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
       writeOut(Buffer.from(JSON.stringify(d.errorBody(502, 'upstream error')), 'utf8'));
     }
     if (stream) writeOut(Buffer.from(d.streamErrorFrame(), 'utf8'));
+    finishOut();
     const endNow = () => {
       if (!res.writableEnded) res.end();
     };
@@ -5658,7 +5963,10 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
   // the handlers above can settle what the upstream accepted. Same outcome
   // as a close that lands later — the error handler bills the consumed
   // prompt (#339) and delivers nothing.
-  if (clientGone && !upRes.destroyed) upRes.destroy(new Error('client aborted; upstream cancelled'));
+  // Unless this answer is being read to its end for the usage (the close
+  // handler armed the bound, which cancels it if the usage never comes).
+  // A response that arrives after the bound has passed is cancelled as well.
+  if (clientGone && (!abortDraining || abortDrainExpired) && !upRes.destroyed) upRes.destroy(new Error('client aborted; upstream cancelled'));
 }
 
 /**
