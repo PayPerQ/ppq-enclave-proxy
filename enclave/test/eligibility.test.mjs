@@ -1073,6 +1073,18 @@ test('provider.data_collection is absorbed where OpenRouter itself serves the ro
   );
 });
 
+test('provider.require_parameters=false is absorbed on abliteration and venice rows (hp #1339)', () => {
+  const tools = [{ type: 'function', function: { name: 'read', parameters: { type: 'object', properties: {} } } }];
+  for (const [model, r] of [
+    ['abliteration/abliterated-model-large-v2', row({ provider: 'abliteration', upstreamModelId: 'abliterated-model-large-v2' })],
+    ['venice/gemma-4-uncensored', row({ provider: 'venice', upstreamModelId: 'gemma-4-uncensored' })],
+  ]) {
+    const payload = { model, messages: msgs, max_tokens: 32768, stream: true, stream_options: { include_usage: true }, tools, tool_choice: 'auto', provider: { require_parameters: false } };
+    assert.deepEqual(evalE(payload, { row: r }), { eligible: true }, model);
+    assert.equal('provider' in projectAllowedFields(payload, r), false, model);
+  }
+});
+
 test('Ollama-client fields (options, keep_alive, think, num_gpu) and source_ip no longer cost the direct route (hp #1139 phase 3)', () => {
   const payload = { model: 'moonshotai/kimi-k3', messages: msgs, options: { temperature: 0.1, num_ctx: 8192 }, keep_alive: '5m', think: false, num_gpu: 1, source_ip: '203.0.113.9' };
   assert.deepEqual(evalE(payload), { eligible: true });
@@ -1238,4 +1250,33 @@ test('responses projection: a -pro row puts reasoning.mode pro on the wire; a ca
   assert.equal(projectResponsesRequest(p, row({ provider: 'openai', upstreamModelId: 'gpt-6-astra' })).body.reasoning.mode, undefined);
   const callerMode = evaluateDirectEligibility({ payload: { ...p, reasoning: { mode: 'pro' } }, path: '/responses', modelSuffixes: [], row: pro });
   assert.deepEqual(callerMode, { eligible: false, reason: 'unmappable_field', offendingField: 'reasoning.mode' });
+});
+
+test('provider.require_parameters=false is absorbed; true still bails (hp #1339)', () => {
+  const openai = row({ provider: 'openai', upstreamModelId: 'gpt-6.1-sol-pro' });
+  const p = (provider) => ({
+    model: 'openai/gpt-6.1-sol-pro',
+    messages: msgs,
+    max_tokens: 32768,
+    stream: true,
+    stream_options: { include_usage: true },
+    provider,
+  });
+  // The Numes agent's exact shape.
+  assert.deepEqual(evalE(p({ require_parameters: false }), { row: openai }), { eligible: true });
+  assert.equal('provider' in projectAllowedFields(p({ require_parameters: false }), openai), false);
+  // Beside other absorbable members.
+  assert.deepEqual(evalE(p({ require_parameters: false, data_collection: 'allow' }), { row: openai }), { eligible: true });
+  assert.deepEqual(evalE(p({ require_parameters: false, order: ['openai'], allow_fallbacks: true }), { row: openai }), { eligible: true });
+  for (const [label, provider] of [
+    ['true', { require_parameters: true }],
+    ['string', { require_parameters: 'false' }],
+    ['null', { require_parameters: null }],
+    ['false beside sort', { require_parameters: false, sort: 'price' }],
+    ['false beside a pin to another provider', { require_parameters: false, order: ['fireworks'] }],
+  ]) {
+    const r = evalE(p(provider), { row: openai });
+    assert.equal(r.eligible, false, label);
+    assert.equal(r.offendingField, 'provider', label);
+  }
 });
