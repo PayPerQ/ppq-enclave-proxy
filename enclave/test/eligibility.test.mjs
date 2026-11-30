@@ -1073,6 +1073,18 @@ test('provider.data_collection is absorbed where OpenRouter itself serves the ro
   );
 });
 
+test('provider.require_parameters=false is absorbed on abliteration and venice rows (hp #1339)', () => {
+  const tools = [{ type: 'function', function: { name: 'read', parameters: { type: 'object', properties: {} } } }];
+  for (const [model, r] of [
+    ['abliteration/abliterated-model-large-v2', row({ provider: 'abliteration', upstreamModelId: 'abliterated-model-large-v2' })],
+    ['venice/gemma-4-uncensored', row({ provider: 'venice', upstreamModelId: 'gemma-4-uncensored' })],
+  ]) {
+    const payload = { model, messages: msgs, max_tokens: 32768, stream: true, stream_options: { include_usage: true }, tools, tool_choice: 'auto', provider: { require_parameters: false } };
+    assert.deepEqual(evalE(payload, { row: r }), { eligible: true }, model);
+    assert.equal('provider' in projectAllowedFields(payload, r), false, model);
+  }
+});
+
 test('Ollama-client fields (options, keep_alive, think, num_gpu) and source_ip no longer cost the direct route (hp #1139 phase 3)', () => {
   const payload = { model: 'moonshotai/kimi-k3', messages: msgs, options: { temperature: 0.1, num_ctx: 8192 }, keep_alive: '5m', think: false, num_gpu: 1, source_ip: '203.0.113.9' };
   assert.deepEqual(evalE(payload), { eligible: true });
