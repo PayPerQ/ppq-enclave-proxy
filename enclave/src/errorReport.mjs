@@ -237,6 +237,11 @@ export function buildErrorReport(code, fields = {}) {
   // The request field a refusal was about (directOnly.mjs
   // refusalReasonForProvider): a NAME, shaped like one, never a value.
   if (typeof fields.field === 'string' && FIELD_RE.test(fields.field)) body.field = fields.field;
+  // The upstream's own error code and the parameter it named, when a
+  // provider's error envelope was read (directFailureBody.mjs): identifiers,
+  // shaped like them, never the message.
+  if (typeof fields.upstream_code === 'string' && FIELD_RE.test(fields.upstream_code)) body.upstream_code = fields.upstream_code;
+  if (typeof fields.upstream_param === 'string' && FIELD_RE.test(fields.upstream_param)) body.upstream_param = fields.upstream_param;
   if (typeof fields.reused_socket === 'boolean') body.reused_socket = fields.reused_socket;
   if (Number.isInteger(fields.attempts) && fields.attempts >= 1 && fields.attempts <= 9) body.attempts = fields.attempts;
   // Detector calls this request spent with no settle to bill them:

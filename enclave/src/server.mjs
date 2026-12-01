@@ -84,7 +84,7 @@ import { OutputCounter, OVERFLOW_CHARS_PER_TOKEN } from './outputCount.mjs';
 import { ReasoningMirror, REASONING_MIRROR_PROVIDERS } from './reasoningMirror.mjs';
 import { VeniceCitationTranslator } from './veniceCitations.mjs';
 import { classifyDirectOnlyRefusal, directOnlyRefusalReason, directOnlyFor, directOnlyNamespaceFor, directOnlyProviders } from './directOnly.mjs';
-import { abliterationFailureKind, readFailureBody, shouldClassifyFailureBody } from './directFailureBody.mjs';
+import { abliterationFailureDetail, readFailureBody, shouldClassifyFailureBody } from './directFailureBody.mjs';
 import {
   DECISIONS_COST_SOURCE,
   DECISIONS_UPSTREAM_PATH,
@@ -1825,6 +1825,8 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
             upstream_status: 400,
             reason: refusalWhy.reason,
             field: refusalWhy.field,
+            upstream_code: reportedFailure?.code,
+            upstream_param: reportedFailure?.param,
             query_source: querySource,
             trace: traceOf(traceRec),
           });
@@ -1841,6 +1843,8 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
             upstream_status: reportedFailure?.status ?? 0,
             reason: refusalWhy.reason,
             field: refusalWhy.field,
+            upstream_code: reportedFailure?.code,
+            upstream_param: reportedFailure?.param,
             query_source: querySource,
             trace: traceOf(traceRec),
           });
@@ -2103,8 +2107,13 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
     // trace and the receipt copy only provider and status, so it goes no
     // further than the refusal below.
     let failureKind;
+    // The envelope's own code and parameter name, identifiers only: for the
+    // report, so a forwarded request the provider refused says what about.
+    let failureLabels = {};
     if (attempt.res && shouldClassifyFailureBody(cand.provider, attempt.statusCode)) {
-      failureKind = abliterationFailureKind(attempt.statusCode, await readFailureBody(attempt.res));
+      const detail = abliterationFailureDetail(attempt.statusCode, await readFailureBody(attempt.res));
+      failureKind = detail.kind;
+      failureLabels = { ...(detail.code ? { code: detail.code } : {}), ...(detail.param ? { param: detail.param } : {}) };
     } else if (attempt.res) {
       drain(attempt.res);
     }
@@ -2114,6 +2123,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
       provider: cand.provider,
       status: attempt.statusCode,
       ...(failureKind ? { kind: failureKind } : {}),
+      ...failureLabels,
     });
     if (failureKind === 'content_policy') contentRefused = true;
     if (terminal) {
@@ -5132,8 +5142,11 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
     // a `kind`. A safety refusal is the answer: the same content is not sent
     // to the next upstream to get around it.
     let failureKind;
+    let failureLabels = {};
     if (direct.res && shouldClassifyFailureBody(cand.provider, direct.statusCode)) {
-      failureKind = abliterationFailureKind(direct.statusCode, await readFailureBody(direct.res));
+      const detail = abliterationFailureDetail(direct.statusCode, await readFailureBody(direct.res));
+      failureKind = detail.kind;
+      failureLabels = { ...(detail.code ? { code: detail.code } : {}), ...(detail.param ? { param: detail.param } : {}) };
     } else if (direct.res) {
       drain(direct.res);
     }
@@ -5142,6 +5155,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
       provider: cand.provider,
       status: direct.statusCode,
       ...(failureKind ? { kind: failureKind } : {}),
+      ...failureLabels,
     });
     if (failureKind === 'content_policy') relayContentRefused = true;
   }
@@ -5197,6 +5211,8 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
           upstream_status: 400,
           reason: refusalWhy.reason,
           field: refusalWhy.field,
+          upstream_code: relayReportedFailure?.code,
+          upstream_param: relayReportedFailure?.param,
           query_source: querySource,
           trace: traceOf(traceRec),
         });
@@ -5213,6 +5229,8 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
           upstream_status: relayReportedFailure?.status ?? 0,
           reason: refusalWhy.reason,
           field: refusalWhy.field,
+          upstream_code: relayReportedFailure?.code,
+          upstream_param: relayReportedFailure?.param,
           query_source: querySource,
           trace: traceOf(traceRec),
         });

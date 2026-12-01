@@ -1064,7 +1064,8 @@ test('provider.data_collection is absorbed where OpenRouter itself serves the ro
     const r = evalE(p(provider), opts);
     assert.equal(r.eligible, false, label);
     assert.equal(r.reason, 'unsupported_field', label);
-    assert.equal(r.offendingField, 'provider', label);
+    // A single-route row names the member; every other row keeps `provider`.
+    assert.equal(r.offendingField, opts.row?.provider === 'venice' ? 'provider.data_collection' : 'provider', label);
   }
   // The messages dialect takes the same rule.
   assert.deepEqual(

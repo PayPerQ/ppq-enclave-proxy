@@ -22,11 +22,12 @@ import {
   directOnlyProviders,
   isDirectOnlyModel,
 } from '../src/directOnly.mjs';
-import { CHAT_THINKING_ABSORBED_PROVIDERS, absorbsChatThinking, IMAGE_DIRECT_PROVIDERS, WEB_SEARCH_DIRECT_PROVIDERS, ZDR_DIRECT_PROVIDERS } from '../src/eligibility.mjs';
+import { CHAT_THINKING_ABSORBED_PROVIDERS, SINGLE_ROUTE_PROVIDERS, absorbsChatThinking, providerBailField, unabsorbableProviderMember, IMAGE_DIRECT_PROVIDERS, WEB_SEARCH_DIRECT_PROVIDERS, ZDR_DIRECT_PROVIDERS } from '../src/eligibility.mjs';
 import { MESSAGES_DIALECT } from '../src/messages.mjs';
 import { PassThrough } from 'node:stream';
 import {
   FAILURE_KINDS,
+  abliterationFailureDetail,
   abliterationFailureKind,
   readFailureBody,
   shouldClassifyFailureBody,
@@ -593,4 +594,96 @@ test('/v1/messages is served by Abliteration AI through the chat translation, as
   assert.notEqual(d.directTranslator(cand, { stream: true }), null);
   assert.notEqual(d.directTranslator(cand, { stream: false }), null);
   assert.equal(d.directRewriter({ provider: 'abliteration', upstreamModel: FLASH, orSlug: M }).constructor.name, 'ModelKeyRewriter');
+});
+
+test("OpenRouter's routing preferences are absorbed on a single-route row; constraints are refused by member", () => {
+  // Preferences among routes: with one route there is nothing to choose, so
+  // the request is served and `provider` is never forwarded.
+  for (const provider of [
+    { sort: 'price' },
+    { sort: { by: 'throughput' } },
+    { allow_fallbacks: false },
+    { allow_fallbacks: true, sort: 'latency' },
+    { order: ['deepinfra', 'together'] },
+    { order: ['fireworks'], allow_fallbacks: false },
+    { require_parameters: false, sort: 'price', data_collection: 'allow' },
+  ]) {
+    const built = build({ provider });
+    assert.equal(built.skip, undefined, JSON.stringify(provider));
+    assert.equal(JSON.parse(built.bodyStr).provider, undefined);
+    // The Venice route, where a fallback turn lands, takes the same rule.
+    assert.equal(veniceBuild({ provider }).skip, undefined, `venice ${JSON.stringify(provider)}`);
+  }
+  // Constraints this route cannot promise, each refused under its own name.
+  for (const [provider, member] of [
+    [{ data_collection: 'deny' }, 'data_collection'],
+    [{ sort: 'price', data_collection: 'deny' }, 'data_collection'],
+    [{ max_price: { prompt: 1 } }, 'max_price'],
+    [{ quantizations: ['fp8'] }, 'quantizations'],
+    [{ only: ['deepinfra'] }, 'only'],
+    [{ ignore: ['abliteration'] }, 'ignore'],
+    [{ order: 'deepinfra' }, 'order'],
+    [{ order: [] }, 'order'],
+    [{ allow_fallbacks: 'no' }, 'allow_fallbacks'],
+    [{ require_parameters: 'yes' }, 'require_parameters'],
+    // `true` asks that nothing be dropped; these rows drop some parameters.
+    [{ require_parameters: true }, 'require_parameters'],
+    [{ sort: 'price', require_parameters: true }, 'require_parameters'],
+    [{ something_new: 1 }, 'something_new'],
+  ]) {
+    assert.deepEqual(build({ provider }), { skip: 'unsupported_field', offendingField: `provider.${member}` }, JSON.stringify(provider));
+  }
+  // Not an object, or empty: no one member is at fault.
+  assert.deepEqual(build({ provider: 'deepinfra' }), { skip: 'unsupported_field', offendingField: 'provider' });
+  assert.deepEqual(build({ provider: {} }), { skip: 'unsupported_field', offendingField: 'provider' });
+  // A privacy requirement keeps its own reason.
+  assert.equal(build({ provider: { zdr: true } }).skip, 'zdr_requested');
+  // A pin that names this provider is honoured as before.
+  assert.equal(build({ provider: { only: ['abliteration'] } }).skip, undefined);
+  // A provider whose models have another route is unchanged: the bail goes
+  // to OpenRouter under the plain name, and a sort is not absorbed.
+  assert.equal(providerBailField({ sort: 'price' }, { provider: 'fireworks' }), 'provider');
+  // A member name is reported whole or not at all: never cut down to fit.
+  const long = 'm'.repeat(41);
+  assert.equal(providerBailField({ [long]: 1 }, { provider: 'abliteration' }), `provider.${long}`);
+  assert.equal(providerBailField({ ['m'.repeat(60)]: 1 }, { provider: 'abliteration' }), 'provider');
+  assert.equal(providerBailField({ 'max price!': 1 }, { provider: 'abliteration' }), 'provider');
+  assert.equal(unabsorbableProviderMember({ sort: 'price' }, { provider: 'fireworks' }), 'sort');
+  assert.equal(unabsorbableProviderMember({ require_parameters: true }, { provider: 'fireworks' }), 'require_parameters');
+  assert.equal(unabsorbableProviderMember({ order: ['deepinfra'] }, { provider: 'fireworks' }), 'order');
+  assert.deepEqual([...SINGLE_ROUTE_PROVIDERS].sort(), ['abliteration', 'venice']);
+});
+
+test('a refusal that names a provider member tells the caller which one', () => {
+  const refusal = classifyDirectOnlyRefusal({
+    model: OWN, provider: 'abliteration', failed: [],
+    skipped: [{ provider: 'abliteration', reason: 'unsupported_field', field: 'provider.max_price' }],
+  });
+  assert.equal(refusal.status, 400);
+  assert.match(refusal.message, /"provider\.max_price"/);
+  assert.deepEqual(directOnlyRefusalReason({ provider: 'abliteration', failed: [], skipped: [{ provider: 'abliteration', reason: 'unsupported_field', field: 'provider.max_price' }] }), { reason: 'UNSUPPORTED_FIELD', field: 'provider.max_price' });
+});
+
+test('the Messages translation drops a tool definition\'s defer_loading hint instead of refusing the request', () => {
+  const d = MESSAGES_DIALECT;
+  const cand = candidate();
+  const tool = { name: 'get_time', description: 'now', input_schema: { type: 'object', properties: {} }, defer_loading: true };
+  const { body, skip } = d.directProject({ model: M, max_tokens: 32, tools: [tool], messages: [{ role: 'user', content: 'hi' }] }, candidateToRow(cand), { candidate: cand });
+  assert.equal(skip, undefined);
+  assert.deepEqual(body.tools, [{ type: 'function', function: { name: 'get_time', parameters: { type: 'object', properties: {} }, description: 'now' } }]);
+  // Any other unknown member of a tool is still refused by name.
+  const odd = d.directProject({ model: M, max_tokens: 32, tools: [{ ...tool, strict_mode: true }], messages: [{ role: 'user', content: 'hi' }] }, candidateToRow(cand), { candidate: cand });
+  assert.deepEqual([odd.skip, odd.offendingField], ['unmappable_field', 'tools.strict_mode']);
+});
+
+test("the provider's error envelope is reduced to identifiers: its code and the parameter it named", () => {
+  const env = (o) => JSON.stringify({ error: { message: 'thinking must be a boolean, got "the caller\'s text"', ...o } });
+  assert.deepEqual(abliterationFailureDetail(400, env({ code: 'invalid_request', type: 'validation_error', param: 'thinking.budget_tokens' })), { code: 'invalid_request', param: 'thinking.budget_tokens' });
+  assert.deepEqual(abliterationFailureDetail(403, env({ code: 'policy_violation', type: 'policy_error', param: null })), { kind: 'content_policy', code: 'policy_violation' });
+  // A code or a parameter that is not shaped like an identifier does not leave.
+  assert.deepEqual(abliterationFailureDetail(400, env({ code: 'a sentence, not a code', param: '<b>x</b>' })), {});
+  assert.deepEqual(abliterationFailureDetail(400, 'not json'), {});
+  assert.deepEqual(abliterationFailureDetail(500, env({ code: 'x' })), {});
+  // The old helper still answers the kind alone.
+  assert.equal(abliterationFailureKind(403, env({ code: 'policy_violation' })), 'content_policy');
 });

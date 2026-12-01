@@ -327,6 +327,11 @@ test('abliteration: failed answers are told apart, the shared ids fall back to V
     const failures = hp.state.errors.slice(rejected);
     assert.equal(failures.every((e) => e.code === 'upstream_unreachable' && e.provider === 'abliteration' && e.terminal === true), true, JSON.stringify(failures));
     assert.equal(failures.length, 6, JSON.stringify(failures.map((e) => e.upstream_status)));
+    // A forwarded request the provider refused says what about: the
+    // envelope's own code, an identifier, and nothing of its message.
+    const refusedParam = failures.find((e) => e.upstream_status === 400);
+    assert.deepEqual([refusedParam.reason, refusedParam.upstream_code], ['UPSTREAM_REJECTED_REQUEST', 'unsupported_parameter']);
+    assert.doesNotMatch(JSON.stringify(failures), /said the provider/);
 
     // Only the served control settled.
     assert.equal(hp.state.settles.length, 1, `only the served request settles: ${hp.state.settles.length}`);
@@ -405,6 +410,19 @@ test('abliteration: failed answers are told apart, the shared ids fall back to V
     const minPReport = await waitFor(() => hp.state.errors.findLast((e) => e.code === 'model_rejected' && e.field === 'min_p'), `the min_p refusal report\n${logs}`);
     assert.deepEqual([minPReport.reason, minPReport.field, minPReport.terminal], ['UNMAPPABLE_FIELD', 'min_p', true]);
 
+    // OpenRouter routing preferences mean nothing with one route: served.
+    const preferring = await shared('provider preferences', { provider: { sort: 'price', allow_fallbacks: false, order: ['deepinfra'] } });
+    assert.equal(preferring.r.status, 200, preferring.r.text);
+    assert.deepEqual([preferring.abl, preferring.venice], [1, 0]);
+    assert.equal(abl.state.lastBody.provider, undefined);
+    // A constraint this route cannot promise is refused, naming the member.
+    const capped = await shared('provider.max_price', { provider: { sort: 'price', max_price: { prompt: 1 } } });
+    assert.equal(capped.r.status, 400, capped.r.text);
+    assert.equal(capped.r.json.error.message, `The request field "provider.max_price" is not supported by the model "${SHARED}". Remove it and retry.`);
+    assert.deepEqual([capped.abl, capped.venice], [0, 0]);
+    const cappedReport = await waitFor(() => hp.state.errors.findLast((e) => e.field === 'provider.max_price'), `the max_price refusal report\n${logs}`);
+    assert.equal(cappedReport.reason, 'UNSUPPORTED_FIELD');
+
     // And what is merely a shape the model rejects is fixed on the Venice
     // route too: Abliteration AI down, a tool_choice with no tools.
     abl.state.status = 500;
@@ -460,18 +478,18 @@ test('abliteration: failed answers are told apart, the shared ids fall back to V
     );
 
     // Served turns settle under whoever served them; refusals settle nothing.
-    await waitFor(() => hp.state.settles.length >= settlesBefore + 10, `the ten served shared turns to settle\n${logs}`);
+    await waitFor(() => hp.state.settles.length >= settlesBefore + 11, `the eleven served shared turns to settle\n${logs}`);
     const sharedSettles = hp.state.settles.slice(settlesBefore);
-    assert.equal(sharedSettles.length, 10, JSON.stringify(sharedSettles.map((x) => x.provider)));
+    assert.equal(sharedSettles.length, 11, JSON.stringify(sharedSettles.map((x) => x.provider)));
     assert.deepEqual(
       sharedSettles.map((x) => x.provider),
-      ['abliteration', 'venice', 'venice', 'venice', 'venice', 'abliteration', 'venice', 'venice', 'abliteration', 'venice'],
+      ['abliteration', 'venice', 'venice', 'venice', 'venice', 'abliteration', 'venice', 'abliteration', 'venice', 'abliteration', 'venice'],
     );
     // An Abliteration AI settle always says how many searches ran: the three
     // the provider reported on the searching turn, none on a plain one.
     assert.deepEqual(
       sharedSettles.filter((x) => x.provider === 'abliteration').map((x) => x.web_search_calls),
-      [0, 3, 0],
+      [0, 3, 0, 0],
     );
 
     // ── The client leaves while the answer is still coming ──────────────────

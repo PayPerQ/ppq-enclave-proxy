@@ -894,29 +894,89 @@ function isProviderList(v) {
  * directive the row cannot honor and still bails. Mirror of hp eligibility.ts.
  */
 function isAbsorbableProviderObject(p, row) {
-  if (!p || typeof p !== 'object' || Array.isArray(p)) return false;
+  return unabsorbableProviderMember(p, row) === undefined;
+}
+
+/**
+ * Direct providers whose models have ONE route: no OpenRouter twin to bail
+ * to (directOnly.mjs). For their rows a bail is a refusal, so two things
+ * differ from every other row:
+ *
+ *  - OpenRouter's routing PREFERENCES are absorbed, because with one route
+ *    there is nothing to choose between: `sort`, `allow_fallbacks`, and an
+ *    `order` whoever it names. One API customer's client sent such an
+ *    object on every request for `abliteration/abliterated-model-large-v2`
+ *    and was refused 3,911 times in a day (2026-11-30).
+ *    NOT `require_parameters: true`: it asks that no parameter be silently
+ *    dropped, and these rows do drop some (`safety_settings` off Vertex, the
+ *    unhonoured client fields, `thinking` on a Venice row), so absorbing it
+ *    would promise what the route does not do (CodeRabbit on #524 / hp
+ *    #1438). It stays refused, by name.
+ *  - What is still refused is refused by MEMBER (`provider.max_price`), so
+ *    the caller reads what to remove and the report says what it was.
+ *
+ * Still refused on these rows, as everywhere: a privacy requirement the row
+ * does not meet (`zdr`, `data_collection: "deny"`), an `only` or an `ignore`
+ * that excludes the row's provider, and any constraint this route cannot
+ * promise (`require_parameters: true`, `max_price`, `quantizations`,
+ * anything unknown).
+ * Mirror of hp eligibility.ts SINGLE_ROUTE_PROVIDERS.
+ */
+export const SINGLE_ROUTE_PROVIDERS = new Set(['venice', 'abliteration']);
+
+/**
+ * The member of a caller's `provider` object the direct row cannot honour,
+ * or undefined when the whole object is absorbed. `''` when no one member is
+ * at fault (not an object, or empty). See isAbsorbableProviderObject for the
+ * rules every row shares and SINGLE_ROUTE_PROVIDERS for the ones only a
+ * single-route row has.
+ */
+export function unabsorbableProviderMember(p, row) {
+  if (!p || typeof p !== 'object' || Array.isArray(p)) return '';
   const keys = Object.keys(p);
-  if (keys.length === 0) return false;
+  if (keys.length === 0) return '';
+  const singleRoute = !!row && SINGLE_ROUTE_PROVIDERS.has(row.provider);
   const pinned = 'order' in p || 'only' in p;
   for (const key of keys) {
     if (key === 'zdr' && p.zdr === true) continue;
     if (key === 'ignore' || key === 'order' || key === 'only') continue;
-    if (key === 'allow_fallbacks' && pinned && typeof p.allow_fallbacks === 'boolean') continue;
+    if (key === 'allow_fallbacks' && (pinned || singleRoute) && typeof p.allow_fallbacks === 'boolean') continue;
     if (key === 'data_collection' && isHonoredDataCollection(p.data_collection, row)) continue;
     if (key === 'require_parameters' && p.require_parameters === false) continue;
-    return false;
+    if (key === 'sort' && singleRoute) continue;
+    return key;
   }
-  if (!('ignore' in p) && !pinned) return true;
-  if (!row) return false;
+  if (!('ignore' in p) && !pinned) return undefined;
+  if (!row) return '';
   const excluded = new Set(OPENROUTER_PROVIDER_REFS[row.provider] ?? []);
   const pins = new Set(OPENROUTER_PROVIDER_PIN_REFS[row.provider] ?? []);
-  if (excluded.size === 0 || pins.size === 0) return false;
+  if (excluded.size === 0 || pins.size === 0) return '';
   const excludesRow = (entry) => excluded.has(normalizeOrProviderRef(entry));
   const pinsRow = (entry) => pins.has(normalizeOrProviderRef(entry));
-  if ('ignore' in p && (!isProviderList(p.ignore) || p.ignore.some(excludesRow))) return false;
-  if ('order' in p && (!isProviderList(p.order) || p.order.length === 0 || !pinsRow(p.order[0]))) return false;
-  if ('only' in p && (!isProviderList(p.only) || p.only.length === 0 || !p.only.every(pinsRow))) return false;
-  return true;
+  if ('ignore' in p && (!isProviderList(p.ignore) || p.ignore.some(excludesRow))) return 'ignore';
+  // An `order` is a preference: on a single-route row it is absorbed whoever
+  // it names, as long as it is a list. Elsewhere its first entry must name
+  // the row's provider, as before.
+  if ('order' in p && (!isProviderList(p.order) || p.order.length === 0 || (!singleRoute && !pinsRow(p.order[0])))) return 'order';
+  if ('only' in p && (!isProviderList(p.only) || p.only.length === 0 || !p.only.every(pinsRow))) return 'only';
+  return undefined;
+}
+
+/**
+ * The field a refused `provider` object is reported under: the member at
+ * fault for a single-route row (`provider.max_price`), plain `provider` for
+ * every other row, whose bail goes to OpenRouter and whose analytics key on
+ * that name. Member names are caller text, so one is named only when the
+ * whole field is shaped like a field name (directOnly.mjs FIELD_NAME_RE, the
+ * report's check): a name that is too long or oddly shaped is NOT cut down
+ * to fit, which would tell the caller to remove a field that is not in the
+ * request (CodeRabbit on #524). It is reported as plain `provider`.
+ */
+export function providerBailField(p, row) {
+  if (!row || !SINGLE_ROUTE_PROVIDERS.has(row.provider)) return 'provider';
+  const member = unabsorbableProviderMember(p, row);
+  const field = member ? `provider.${member}` : 'provider';
+  return /^[A-Za-z0-9_.\-]{1,64}$/.test(field) ? field : 'provider';
 }
 
 /** Mirror of hp eligibility.ts. Any value other than allow/deny bails. */
@@ -1063,6 +1123,7 @@ export function evaluateDirectEligibility({ payload, path, modelSuffixes, row })
     // — is absorbed and never forwarded (`provider` is not allowlisted). Any
     // other routing directive still bails. See isAbsorbableProviderObject.
     if (key === 'provider' && isAbsorbableProviderObject(payload.provider, row)) continue;
+    if (key === 'provider') return bail('unsupported_field', providerBailField(payload.provider, row));
     return bail('unsupported_field', key);
   }
 
@@ -1470,6 +1531,7 @@ function evaluateResponsesEligibility(payload, modelSuffixes, row) {
     if (ALLOWED_RESPONSES_FIELDS.has(key) || IGNORED_FIELDS.has(key) || UNHONORED_CLIENT_FIELDS.has(key)) continue;
     if (payload[key] === undefined) continue;
     if (key === 'provider' && isAbsorbableProviderObject(payload.provider, row)) continue;
+    if (key === 'provider') return bail('unsupported_field', providerBailField(payload.provider, row));
     return bail('unsupported_field', key);
   }
 
