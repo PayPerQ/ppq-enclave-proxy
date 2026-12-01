@@ -81,24 +81,47 @@ export function readFailureBody(upRes, { maxBytes = FAILURE_BODY_MAX_BYTES, time
  * @returns {'content_policy'|'too_many_images'|'unsupported_media'|undefined}
  */
 export function abliterationFailureKind(status, text) {
-  if (!Number.isInteger(status) || status < 400 || status > 499) return undefined;
-  if (typeof text !== 'string' || text.length === 0) return undefined;
+  return abliterationFailureDetail(status, text).kind;
+}
+
+/** An identifier of the provider's error envelope: shaped like one, or nothing. */
+const ENVELOPE_LABEL_RE = /^[A-Za-z0-9_.\-]{1,64}$/;
+const envelopeLabel = (v) => (typeof v === 'string' && ENVELOPE_LABEL_RE.test(v) ? v : undefined);
+
+/**
+ * What an Abliteration AI error envelope says, reduced to identifiers:
+ * `kind` (see abliterationFailureKind), and the envelope's own `code` and
+ * `param` when each is shaped like an identifier (`unsupported_parameter`,
+ * `invalid_sampling_parameter`, `thinking.budget_tokens`). The message never
+ * leaves: it can quote the caller's request. They ride the error report so a
+ * 400 we forwarded and the provider refused says which parameter it was
+ * about, instead of only "400" (three such on 2026-11-30 with no way to tell).
+ *
+ * @returns {{kind?: string, code?: string, param?: string}}
+ */
+export function abliterationFailureDetail(status, text) {
+  if (!Number.isInteger(status) || status < 400 || status > 499) return {};
+  if (typeof text !== 'string' || text.length === 0) return {};
   let err;
   try {
     err = JSON.parse(text)?.error;
   } catch {
-    return undefined;
+    return {};
   }
-  if (typeof err !== 'object' || err === null) return undefined;
+  if (typeof err !== 'object' || err === null) return {};
   const code = typeof err.code === 'string' ? err.code : undefined;
   const type = typeof err.type === 'string' ? err.type : undefined;
+  const labels = {
+    ...(envelopeLabel(code) ? { code: envelopeLabel(code) } : {}),
+    ...(envelopeLabel(err.param) ? { param: envelopeLabel(err.param) } : {}),
+  };
   if (status === 403 && (code === 'policy_violation' || type === 'policy_error' || type === 'moderation_error')) {
-    return 'content_policy';
+    return { kind: 'content_policy', ...labels };
   }
   if (type === 'media_error') {
-    return code === 'media_count_exceeded' ? 'too_many_images' : 'unsupported_media';
+    return { kind: code === 'media_count_exceeded' ? 'too_many_images' : 'unsupported_media', ...labels };
   }
-  return undefined;
+  return labels;
 }
 
 /**

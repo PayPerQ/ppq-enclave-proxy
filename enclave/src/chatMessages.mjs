@@ -54,6 +54,15 @@ export const MESSAGES_CHAT_MAPPABLE_FIELDS = new Set([
 const MAX_STOP_SEQUENCES = 4;
 /** Members a custom (client) tool definition may carry. */
 const TOOL_KEYS = new Set(['type', 'name', 'description', 'input_schema', 'cache_control']);
+/**
+ * Members of a tool definition that are DROPPED: client-side hints with no
+ * chat equivalent, whose absence changes nothing the model is asked.
+ * `defer_loading` is Anthropic's tool-search hint (load this definition
+ * lazily); without it the tool is simply present from the start. Refusing it
+ * refused the whole request for a client that sets it on every tool
+ * (2026-11-30).
+ */
+const TOOL_DROPPED_KEYS = new Set(['defer_loading']);
 
 const skip = (reason, offendingField) => (offendingField ? { skip: reason, offendingField } : { skip: reason });
 
@@ -238,6 +247,7 @@ export function messagesToChatRequest(projected) {
       // Dated server tools were skipped at the gate; only client tools map.
       if (tool.type !== undefined && tool.type !== 'custom') return skip('unmappable_field', 'tools.type');
       for (const key of Object.keys(tool)) {
+        if (TOOL_DROPPED_KEYS.has(key)) continue;
         if (!TOOL_KEYS.has(key)) return skip('unmappable_field', `tools.${key.slice(0, 40)}`);
       }
       const fn = { name: tool.name, parameters: tool.input_schema ?? { type: 'object', properties: {} } };
