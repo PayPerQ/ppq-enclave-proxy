@@ -643,6 +643,11 @@ test("OpenRouter's routing preferences are absorbed on a single-route row; const
   // A provider whose models have another route is unchanged: the bail goes
   // to OpenRouter under the plain name, and a sort is not absorbed.
   assert.equal(providerBailField({ sort: 'price' }, { provider: 'fireworks' }), 'provider');
+  // A member name is reported whole or not at all: never cut down to fit.
+  const long = 'm'.repeat(41);
+  assert.equal(providerBailField({ [long]: 1 }, { provider: 'abliteration' }), `provider.${long}`);
+  assert.equal(providerBailField({ ['m'.repeat(60)]: 1 }, { provider: 'abliteration' }), 'provider');
+  assert.equal(providerBailField({ 'max price!': 1 }, { provider: 'abliteration' }), 'provider');
   assert.equal(unabsorbableProviderMember({ sort: 'price' }, { provider: 'fireworks' }), 'sort');
   assert.equal(unabsorbableProviderMember({ require_parameters: true }, { provider: 'fireworks' }), 'require_parameters');
   assert.equal(unabsorbableProviderMember({ order: ['deepinfra'] }, { provider: 'fireworks' }), 'order');

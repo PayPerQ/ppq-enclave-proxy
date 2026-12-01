@@ -966,13 +966,17 @@ export function unabsorbableProviderMember(p, row) {
  * The field a refused `provider` object is reported under: the member at
  * fault for a single-route row (`provider.max_price`), plain `provider` for
  * every other row, whose bail goes to OpenRouter and whose analytics key on
- * that name. Member names are caller text: bounded here, and echoed to the
- * caller only when they pass directOnly.mjs FIELD_NAME_RE.
+ * that name. Member names are caller text, so one is named only when the
+ * whole field is shaped like a field name (directOnly.mjs FIELD_NAME_RE, the
+ * report's check): a name that is too long or oddly shaped is NOT cut down
+ * to fit, which would tell the caller to remove a field that is not in the
+ * request (CodeRabbit on #524). It is reported as plain `provider`.
  */
 export function providerBailField(p, row) {
   if (!row || !SINGLE_ROUTE_PROVIDERS.has(row.provider)) return 'provider';
   const member = unabsorbableProviderMember(p, row);
-  return member ? `provider.${member.slice(0, 40)}` : 'provider';
+  const field = member ? `provider.${member}` : 'provider';
+  return /^[A-Za-z0-9_.\-]{1,64}$/.test(field) ? field : 'provider';
 }
 
 /** Mirror of hp eligibility.ts. Any value other than allow/deny bails. */
