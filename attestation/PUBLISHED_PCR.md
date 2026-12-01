@@ -8,6 +8,21 @@ Rebuild from the tagged commit with `./scripts/build-enclave.sh` and confirm you
 get the identical `PCR0`. If it matches, the running enclave is provably built
 from this source.
 
+## v0.92.0 (2026-12-01) — ElevenLabs speech: `optimize_streaming_latency` no longer sent (#526)
+
+- `POST /v1/audio/speech` no longer adds `optimize_streaming_latency` to the ElevenLabs request. ElevenLabs refuses the parameter on `eleven_v3_conversational`, `eleven_v4` and `eleven_v4_turbo`, which could not be served; they now are.
+- Built on v0.91.0 (`d4de321`) with #526 alone.
+
+| | |
+|---|---|
+| PCR0 | `e1ed90b20c1cda1dfdbad4f52b567bdffc25bdce1831e8c7569e45e5aacd261dc97c99b7947433f2fabdda3ae30c5fa3` |
+| PCR1 | `4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493` (unchanged) |
+| PCR2 | `4cf00851d1cc968ecb0afd892758a261f20d74a3121e0b3d9307f2f6082c71da796d21c8fffe0cee9459a67c39e45a56` |
+| Source | `f7a6fb8` |
+| Build | run 46642471354 |
+| Cutover | run 46647983911; fleet refresh 46648355073, Successful (12:48Z–13:09Z) |
+| Previous | `1786f69ec95c3d292b806c7c8acea8b1065c605dca417e4a4de67fffd8588547cd2d1553a99b61515051e5aa956dfd71` (v0.91.0) pruned |
+
 ## v0.91.0 (2026-12-01) — OpenRouter routing preferences absorbed on single-route models; refusals name the member (horse-power #1438 / #524)
 
 - For models with one route (`abliteration/*`, `venice/*`), a caller's OpenRouter `provider` object no longer refuses the request when it holds only routing preferences: `sort`, `allow_fallbacks`, an `order` whoever it names. Constraints the route cannot promise are still refused, under the member's name (`provider.max_price`, `provider.require_parameters`, `provider.data_collection`). Every other row is unchanged.
