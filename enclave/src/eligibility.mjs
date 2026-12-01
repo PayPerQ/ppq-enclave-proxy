@@ -903,19 +903,23 @@ function isAbsorbableProviderObject(p, row) {
  * differ from every other row:
  *
  *  - OpenRouter's routing PREFERENCES are absorbed, because with one route
- *    there is nothing to choose between: `sort`, `allow_fallbacks`, an
- *    `order` whoever it names, and `require_parameters` either way (`true`
- *    asks that unsupported parameters not be silently dropped, and these rows
- *    refuse them by name instead). One API customer's client sent such an
+ *    there is nothing to choose between: `sort`, `allow_fallbacks`, and an
+ *    `order` whoever it names. One API customer's client sent such an
  *    object on every request for `abliteration/abliterated-model-large-v2`
  *    and was refused 3,911 times in a day (2026-11-30).
+ *    NOT `require_parameters: true`: it asks that no parameter be silently
+ *    dropped, and these rows do drop some (`safety_settings` off Vertex, the
+ *    unhonoured client fields, `thinking` on a Venice row), so absorbing it
+ *    would promise what the route does not do (CodeRabbit on #524 / hp
+ *    #1438). It stays refused, by name.
  *  - What is still refused is refused by MEMBER (`provider.max_price`), so
  *    the caller reads what to remove and the report says what it was.
  *
  * Still refused on these rows, as everywhere: a privacy requirement the row
  * does not meet (`zdr`, `data_collection: "deny"`), an `only` or an `ignore`
  * that excludes the row's provider, and any constraint this route cannot
- * promise (`max_price`, `quantizations`, anything unknown).
+ * promise (`require_parameters: true`, `max_price`, `quantizations`,
+ * anything unknown).
  * Mirror of hp eligibility.ts SINGLE_ROUTE_PROVIDERS.
  */
 export const SINGLE_ROUTE_PROVIDERS = new Set(['venice', 'abliteration']);
@@ -938,7 +942,7 @@ export function unabsorbableProviderMember(p, row) {
     if (key === 'ignore' || key === 'order' || key === 'only') continue;
     if (key === 'allow_fallbacks' && (pinned || singleRoute) && typeof p.allow_fallbacks === 'boolean') continue;
     if (key === 'data_collection' && isHonoredDataCollection(p.data_collection, row)) continue;
-    if (key === 'require_parameters' && (p.require_parameters === false || (singleRoute && p.require_parameters === true))) continue;
+    if (key === 'require_parameters' && p.require_parameters === false) continue;
     if (key === 'sort' && singleRoute) continue;
     return key;
   }

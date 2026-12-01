@@ -606,8 +606,7 @@ test("OpenRouter's routing preferences are absorbed on a single-route row; const
     { allow_fallbacks: true, sort: 'latency' },
     { order: ['deepinfra', 'together'] },
     { order: ['fireworks'], allow_fallbacks: false },
-    { require_parameters: true },
-    { require_parameters: true, sort: 'price', data_collection: 'allow' },
+    { require_parameters: false, sort: 'price', data_collection: 'allow' },
   ]) {
     const built = build({ provider });
     assert.equal(built.skip, undefined, JSON.stringify(provider));
@@ -627,6 +626,9 @@ test("OpenRouter's routing preferences are absorbed on a single-route row; const
     [{ order: [] }, 'order'],
     [{ allow_fallbacks: 'no' }, 'allow_fallbacks'],
     [{ require_parameters: 'yes' }, 'require_parameters'],
+    // `true` asks that nothing be dropped; these rows drop some parameters.
+    [{ require_parameters: true }, 'require_parameters'],
+    [{ sort: 'price', require_parameters: true }, 'require_parameters'],
     [{ something_new: 1 }, 'something_new'],
   ]) {
     assert.deepEqual(build({ provider }), { skip: 'unsupported_field', offendingField: `provider.${member}` }, JSON.stringify(provider));
