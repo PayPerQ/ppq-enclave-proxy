@@ -351,7 +351,7 @@ test('an EHBP client: the request is opened here, the MP3 goes back sealed, and 
   assert.equal(r.wireBody.equals(MP3), false, 'the wire carried ciphertext');
   // ElevenLabs got what hp resolved: model, voice path, language and speed.
   const sent = env.eleven.requests.at(-1);
-  assert.match(sent.url, /^\/v1\/text-to-speech\/JBFqnCBsd6RMkjVDRZzb\/stream\?optimize_streaming_latency=3&output_format=mp3_44100_128$/);
+  assert.match(sent.url, /^\/v1\/text-to-speech\/JBFqnCBsd6RMkjVDRZzb\/stream\?output_format=mp3_44100_128$/);
   assert.equal(sent.key, 'test-elevenlabs-key');
   assert.equal(sent.body.text, TEXT);
   assert.equal(sent.body.model_id, 'eleven_flash_v2_5');

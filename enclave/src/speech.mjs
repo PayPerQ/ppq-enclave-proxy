@@ -400,17 +400,6 @@ export function createPcmToMp3Transform({ sampleRate, kbps = 64, level = null })
 // ─── Request builders ────────────────────────────────────────────────────────
 
 const ELEVENLABS_VOICE_DEFAULTS = Object.freeze({ stability: 0.5, similarity_boost: 0.75, style: 0.0, use_speaker_boost: true });
-// Models that take the legacy `optimize_streaming_latency` query parameter.
-// ElevenLabs refuses it (400) on every later model, so any other id goes without.
-const ELEVENLABS_LATENCY_PARAM_MODELS = new Set([
-  'eleven_monolingual_v1',
-  'eleven_multilingual_v1',
-  'eleven_multilingual_v2',
-  'eleven_turbo_v2',
-  'eleven_turbo_v2_5',
-  'eleven_flash_v2',
-  'eleven_flash_v2_5',
-]);
 
 /**
  * The outbound request for one chunk of text, or `{ skip }` when the tunnel
@@ -423,8 +412,8 @@ const ELEVENLABS_LATENCY_PARAM_MODELS = new Set([
  *    `Authorization: Token`, body `{"text"}`; MP3 back.
  *  - ElevenLabs: `POST /v1/text-to-speech/<voice>/stream?...`, `xi-api-key`,
  *    body `{text, model_id, language_code?, voice_settings}`; MP3 back.
- *    `optimize_streaming_latency` only for ELEVENLABS_LATENCY_PARAM_MODELS;
- *    v3 takes no style/speaker boost.
+ *    No `optimize_streaming_latency` (v3 and later refuse it); v3 takes no
+ *    style/speaker boost.
  *  - Tinfoil (Voxtral): `POST /v1/audio/speech` with
  *    `{model, voice, input, response_format: 'pcm', stream_format: 'audio'}`,
  *    sealed to the router's attested HPKE key; raw PCM back under a sealed
@@ -456,10 +445,7 @@ export async function buildSpeechUpstreamRequest({ candidate, text, ports, keys,
   if (candidate.provider === 'elevenlabs') {
     const modelId = candidate.upstream_model;
     const isV3 = modelId === 'eleven_v3';
-    const query = ELEVENLABS_LATENCY_PARAM_MODELS.has(modelId)
-      ? 'optimize_streaming_latency=3&output_format=mp3_44100_128'
-      : 'output_format=mp3_44100_128';
-    const path = `${ELEVENLABS_TTS_PATH}/${encodeURIComponent(candidate.voice)}/stream?${query}`;
+    const path = `${ELEVENLABS_TTS_PATH}/${encodeURIComponent(candidate.voice)}/stream?output_format=mp3_44100_128`;
     const voiceSettings = {
       stability: ELEVENLABS_VOICE_DEFAULTS.stability,
       similarity_boost: ELEVENLABS_VOICE_DEFAULTS.similarity_boost,

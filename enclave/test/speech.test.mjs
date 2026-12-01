@@ -197,7 +197,7 @@ test('buildSpeechUpstreamRequest: ElevenLabs — stream path, xi-api-key, model_
   const base = { provider: 'elevenlabs', api_style: 'speech', host: 'api.elevenlabs.io', path: '/v1/text-to-speech', key_ref: 'elevenlabs', voice: 'JBFqnCBsd6RMkjVDRZzb', char_limit: 5000 };
   const flash = speechCandidate([{ ...base, upstream_model: 'eleven_flash_v2_5', language: 'pt', speed: 1.1 }]);
   let r = await buildSpeechUpstreamRequest({ candidate: flash, text: PRIVATE_TEXT, ports: PORTS, keys: KEYS });
-  assert.equal(r.opts.path, '/v1/text-to-speech/JBFqnCBsd6RMkjVDRZzb/stream?optimize_streaming_latency=3&output_format=mp3_44100_128');
+  assert.equal(r.opts.path, '/v1/text-to-speech/JBFqnCBsd6RMkjVDRZzb/stream?output_format=mp3_44100_128');
   assert.equal(r.opts.headers['xi-api-key'], 'el-key');
   assert.deepEqual(JSON.parse(r.body.toString()), {
     text: PRIVATE_TEXT,
@@ -209,13 +209,8 @@ test('buildSpeechUpstreamRequest: ElevenLabs — stream path, xi-api-key, model_
   r = await buildSpeechUpstreamRequest({ candidate: v3, text: PRIVATE_TEXT, ports: PORTS, keys: KEYS });
   assert.equal(r.opts.path, '/v1/text-to-speech/JBFqnCBsd6RMkjVDRZzb/stream?output_format=mp3_44100_128');
   assert.deepEqual(JSON.parse(r.body.toString()).voice_settings, { stability: 0.5, similarity_boost: 0.75, speed: 1 });
-  // The latency parameter goes only to the models that take it; an id this
-  // build has never seen is sent without it.
-  for (const id of ['eleven_multilingual_v2', 'eleven_turbo_v2', 'eleven_turbo_v2_5', 'eleven_flash_v2']) {
-    r = await buildSpeechUpstreamRequest({ candidate: speechCandidate([{ ...base, upstream_model: id }]), text: 'x', ports: PORTS, keys: KEYS });
-    assert.equal(r.opts.path, '/v1/text-to-speech/JBFqnCBsd6RMkjVDRZzb/stream?optimize_streaming_latency=3&output_format=mp3_44100_128', id);
-  }
-  for (const id of ['eleven_v3_conversational', 'eleven_v4', 'eleven_v4_turbo', 'eleven_v9_unreleased']) {
+  // No model gets `optimize_streaming_latency`: v3 and later refuse it.
+  for (const id of ['eleven_multilingual_v2', 'eleven_turbo_v2_5', 'eleven_v3_conversational', 'eleven_v4', 'eleven_v4_turbo']) {
     r = await buildSpeechUpstreamRequest({ candidate: speechCandidate([{ ...base, upstream_model: id }]), text: 'x', ports: PORTS, keys: KEYS });
     assert.equal(r.opts.path, '/v1/text-to-speech/JBFqnCBsd6RMkjVDRZzb/stream?output_format=mp3_44100_128', id);
     assert.deepEqual(JSON.parse(r.body.toString()).voice_settings, { stability: 0.5, similarity_boost: 0.75, speed: 1, style: 0, use_speaker_boost: true }, id);
