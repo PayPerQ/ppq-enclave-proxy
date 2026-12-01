@@ -411,8 +411,9 @@ const ELEVENLABS_VOICE_DEFAULTS = Object.freeze({ stability: 0.5, similarity_boo
  *    (never let Deepgram keep the text for training, horse-power #1178),
  *    `Authorization: Token`, body `{"text"}`; MP3 back.
  *  - ElevenLabs: `POST /v1/text-to-speech/<voice>/stream?...`, `xi-api-key`,
- *    body `{text, model_id, language_code?, voice_settings}`; MP3 back. v3
- *    takes neither `optimize_streaming_latency` nor style/speaker boost.
+ *    body `{text, model_id, language_code?, voice_settings}`; MP3 back.
+ *    No `optimize_streaming_latency` (v3 and later refuse it); v3 takes no
+ *    style/speaker boost.
  *  - Tinfoil (Voxtral): `POST /v1/audio/speech` with
  *    `{model, voice, input, response_format: 'pcm', stream_format: 'audio'}`,
  *    sealed to the router's attested HPKE key; raw PCM back under a sealed
@@ -444,8 +445,7 @@ export async function buildSpeechUpstreamRequest({ candidate, text, ports, keys,
   if (candidate.provider === 'elevenlabs') {
     const modelId = candidate.upstream_model;
     const isV3 = modelId === 'eleven_v3';
-    const query = isV3 ? 'output_format=mp3_44100_128' : 'optimize_streaming_latency=3&output_format=mp3_44100_128';
-    const path = `${ELEVENLABS_TTS_PATH}/${encodeURIComponent(candidate.voice)}/stream?${query}`;
+    const path = `${ELEVENLABS_TTS_PATH}/${encodeURIComponent(candidate.voice)}/stream?output_format=mp3_44100_128`;
     const voiceSettings = {
       stability: ELEVENLABS_VOICE_DEFAULTS.stability,
       similarity_boost: ELEVENLABS_VOICE_DEFAULTS.similarity_boost,
