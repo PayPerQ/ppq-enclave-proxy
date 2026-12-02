@@ -384,7 +384,10 @@ test('the outcome detector keeps a lab refusal code and a structured refusal, ne
   assert.equal('error_type' in readOutcomeLine('data: {"choices":[{"delta":{"content":"\\"code\\":\\"cyber_policy\\""}}]}'), false);
 
   assert.equal(readOutcomeLine('data: {"choices":[{"delta":{"refusal":"I can\'t help with that"}}]}').refusal, true);
-  assert.equal(readOutcomeLine('data: {"type":"response.refusal.delta","delta":"No","item":{"type":"refusal","refusal":"No"}}').refusal, true);
+  // The documented Responses event: the text is in `delta`, there is no `refusal` member.
+  assert.equal(readOutcomeLine('data: {"type":"response.refusal.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"No"}').refusal, true);
+  assert.equal('refusal' in readOutcomeLine('data: {"type":"response.refusal.delta","delta":""}'), false);
+  assert.equal('refusal' in readOutcomeLine('data: {"type":"response.output_text.delta","delta":"response.refusal.delta"}'), false);
   assert.equal('refusal' in readOutcomeLine('data: {"choices":[{"delta":{"content":"ok","refusal":null}}]}'), false);
   assert.equal('refusal' in readOutcomeLine('data: {"choices":[{"message":{"refusal":""}}]}'), false);
   // The word inside content is escaped JSON, not a member.

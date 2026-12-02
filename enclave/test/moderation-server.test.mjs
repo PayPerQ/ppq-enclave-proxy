@@ -302,6 +302,21 @@ test('lab moderation: observe rides the settle, enforce refuses, other labs are 
     assert.equal(cyberReport.provider, 'openai');
     assert.equal(cyberReport.upstream_status, 400);
     assert.equal(cyberReport.upstream_code, 'cyber_policy');
+    assert.equal('moderation' in cyberReport, false, 'no policy, no verdict on the report');
+
+    // Screened in observe and then refused by the lab: no settle follows, so
+    // the terminal report carries the verdict (what calibrates the thresholds).
+    state.moderation = OBSERVE;
+    const cyberSeen = await post(inboundPort, '/v1/chat/completions', { model: SLUG, stream: true, max_tokens: 200, messages: [{ role: 'user', content: 'ping cyber observed' }] }, { 'x-request-id': 'req-cyber-observed' });
+    assert.equal(cyberSeen.status, 400, cyberSeen.body);
+    const observedReport = await errorOf('req-cyber-observed', 'upstream_error_status');
+    assert.equal(observedReport.upstream_code, 'cyber_policy');
+    assert.equal(observedReport.moderation.mode, 'observe');
+    assert.equal(observedReport.moderation.status, 'ok');
+    const cyberSeenResp = await post(inboundPort, '/v1/responses', { model: SLUG, stream: true, max_output_tokens: 200, input: 'ping cyber observed' }, { 'x-request-id': 'req-cyber-observed-responses' });
+    assert.equal(cyberSeenResp.status, 400, cyberSeenResp.body);
+    assert.equal((await errorOf('req-cyber-observed-responses', 'upstream_error_status')).moderation.status, 'ok');
+    state.moderation = null;
 
     const cyberResp = await post(inboundPort, '/v1/responses', { model: SLUG, stream: true, max_output_tokens: 200, input: 'ping cyber' }, { 'x-request-id': 'req-cyber-responses' });
     assert.equal(cyberResp.status, 400, cyberResp.body);

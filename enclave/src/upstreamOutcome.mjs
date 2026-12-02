@@ -82,6 +82,13 @@ const ERROR_WORD_RE = /(?<!\\)"code"\s*:\s*"([a-z][a-z0-9_]{0,39})"(?=\s*[,}\]])
  * that the member is a non-empty string is read, never the string.
  */
 const REFUSAL_RE = /(?<!\\)"refusal"\s*:\s*"[^"]/;
+/**
+ * A Responses `response.refusal.delta` event carries the refusal text in
+ * `delta`, with no `refusal` member. The event type is matched exactly, so an
+ * ordinary `response.output_text.delta` is not read as one.
+ */
+const REFUSAL_DELTA_TYPE_RE = /(?<!\\)"type"\s*:\s*"response\.refusal\.delta"/;
+const NONEMPTY_DELTA_RE = /(?<!\\)"delta"\s*:\s*"[^"]/;
 
 function lastMatch(re, text) {
   let m;
@@ -141,7 +148,7 @@ export function readOutcomeLine(line) {
   // field the client sees is `stop`, the provider's reason is here.
   const incomplete = lastMatch(INCOMPLETE_RE, text);
   if (incomplete === 'content_filter') out.finish_reason = 'content_filter';
-  if (REFUSAL_RE.test(text)) out.refusal = true;
+  if (REFUSAL_RE.test(text) || (REFUSAL_DELTA_TYPE_RE.test(text) && NONEMPTY_DELTA_RE.test(text))) out.refusal = true;
   const block = lastMatch(BLOCK_REASON_RE, text);
   if (block !== undefined && OUTCOME_TOKEN_RE.test(block)) out.block_reason = block;
   const errAt = text.search(ERROR_OBJECT_RE);

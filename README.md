@@ -75,9 +75,11 @@ and holds no key that could open them.
   size and the client's request settings. It cannot read the text.
 - For a model from a lab that requires abuse screening (today: OpenAI's
   models), PayPerQ also receives **moderation scores**: numbers between 0 and
-  1 for a fixed list of harm categories, computed inside the enclave from the
-  request. This is derived from content. It is not the content, and it is
-  the only such value; see
+  1 for a fixed list of harm categories. OpenAI's moderation endpoint
+  produces them from the parts of the request the enclave sends it; the
+  enclave keeps the highest score per category and reports that. This is
+  derived from content. It is not the content, and it is the only such
+  value; see
   [Lab moderation](#lab-moderation-the-one-thing-derived-from-content).
 - The parent instance sees the TLS server name (SNI is cleartext in every TLS
   handshake), connection timing and byte counts. On the `api.ppq.ai` path it

@@ -89,10 +89,13 @@ export async function runModeration({ policy, body, dialect, moderators, cache, 
         if (!(category in scores) || score > scores[category]) scores[category] = score;
       }
     }
+    // Rounded first, then read: the top category and the threshold test see
+    // the four-decimal scores that are reported (hp rounds its thresholds the
+    // same way), so a stored row always explains its own verdict.
+    for (const category of Object.keys(scores)) scores[category] = round4(scores[category]);
     let top;
     for (const [category, score] of Object.entries(scores)) {
       if (top === undefined || score > scores[top]) top = category;
-      scores[category] = round4(score);
     }
     const result = {
       ...base,

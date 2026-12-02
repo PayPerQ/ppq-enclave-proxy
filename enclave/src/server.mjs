@@ -1039,12 +1039,25 @@ const settleQueue = createSettleQueue({
  * Never throws and never awaited: reporting a failure must not become a second
  * failure, and must not delay the response the caller is already owed.
  */
-function reportEnclaveError(code, fields = {}) {
+function reportEnclaveError(code, fields = {}, moderation = null) {
   // One per report SENT, counted before the settle-host check so /health sees
   // it even when nothing can be delivered. NOT the request's outcome: a
   // request may send several reports (see counters.mjs); its one outcome is
   // recorded by the request-local `finalize` in handleChatCompletion.
   counters.errorReport(code);
+  // A request that was screened (lab moderation, hp ADR 0005) and then failed
+  // has no settle to carry its verdict, so its terminal report does. The run
+  // is bounded by the policy's timeout and never rejects; the caller has
+  // already been answered, so waiting delays only the report.
+  if (moderation) {
+    moderation.run.then((result) => sendEnclaveError(code, result ? { ...fields, moderation: result } : fields));
+    return;
+  }
+  sendEnclaveError(code, fields);
+}
+
+/** Deliver one error report to hp. Best effort: one attempt, never throws. */
+function sendEnclaveError(code, fields) {
   if (!cfg.settleHost) return;
   const body = buildErrorReport(code, fields);
   if (!body) {
@@ -1758,7 +1771,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
       model: reportableModel,
       query_source: querySource,
       trace: traceOf(traceRec),
-    });
+    }, moderation);
     finalize(ERROR_CODES.MODEL_REJECTED_PRIVATE_PATH);
     return sendJson(res, 400, {
       error: { message: 'private/* models are not routable on this path yet', code: 400 },
@@ -1780,7 +1793,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
       upstream_status: 0,
       query_source: querySource,
       trace: traceOf(traceRec),
-    });
+    }, moderation);
     finalize(ERROR_CODES.UPSTREAM_UNREACHABLE);
     return sendJson(res, 502, { error: { message: 'upstream routing refused', code: 502 } });
   }
@@ -1891,7 +1904,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
           upstream_code: labRefusal.code,
           query_source: querySource,
           trace: traceOf(traceRec),
-        });
+        }, moderation);
         finalize(ERROR_CODES.UPSTREAM_ERROR_STATUS);
         return sendJson(res, LAB_REFUSAL_STATUS, { error: { message: labRefusalMessage(), code: labRefusal.code } });
       }
@@ -1950,7 +1963,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
             upstream_param: reportedFailure?.param,
             query_source: querySource,
             trace: traceOf(traceRec),
-          });
+          }, moderation);
         } else {
           reportEnclaveError(ERROR_CODES.UPSTREAM_UNREACHABLE, {
             request_id: requestId,
@@ -1968,7 +1981,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
             upstream_param: reportedFailure?.param,
             query_source: querySource,
             trace: traceOf(traceRec),
-          });
+          }, moderation);
         }
         finalize(code);
         return sendDirectOnlyRefusal(res, refusal);
@@ -2276,7 +2289,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
         upstream_status: lastFailure.status,
         query_source: querySource,
         trace: traceOf(traceRec),
-      });
+      }, moderation);
       finalize(ERROR_CODES.UPSTREAM_UNREACHABLE);
       return sendJson(res, 502, { error: { message: 'upstream unreachable', code: 502 } });
     }
@@ -2300,7 +2313,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
       upstream_status: lastFailure?.status,
       query_source: querySource,
       trace: traceOf(traceRec),
-    });
+    }, moderation);
     finalize(ERROR_CODES.UPSTREAM_UNREACHABLE);
     // Named as such: a private request has no fallback, so "unreachable" here
     // means the private path itself, not a provider hiccup the next candidate
@@ -2465,7 +2478,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
         upstream_status: chosen.statusCode,
         query_source: querySource,
         trace: traceOf(traceRec),
-      });
+      }, moderation);
       finalize(ERROR_CODES.STREAM_FAILED);
       return sendJson(res, 502, { error: { message: 'private model response unreadable', code: 502 } });
     }
@@ -2490,7 +2503,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
           upstream_status: chosen.statusCode,
           query_source: querySource,
           trace: traceOf(traceRec),
-        });
+        }, moderation);
         finalize(ERROR_CODES.STREAM_FAILED);
         return sendJson(res, 502, { error: { message: 'private model response unreadable', code: 502 } });
       }
@@ -5089,7 +5102,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
       query_source: querySource,
       ...piiUnbilled(),
       trace: traceOf(traceRec),
-    });
+    }, moderation);
   };
   // A HARD provider pin (hp #1060: `only: [...]`) names where OpenRouter must
   // route; a direct provider is not that place, whatever hp's candidate list
@@ -5356,7 +5369,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
         upstream_code: relayLabRefusal.code,
         query_source: querySource,
         trace: traceOf(traceRec),
-      });
+      }, moderation);
       finalize(ERROR_CODES.UPSTREAM_ERROR_STATUS);
       return sendDialectError(res, d, LAB_REFUSAL_STATUS, labRefusalMessage(), {}, relayLabRefusal.code);
     }
@@ -5404,7 +5417,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
           upstream_param: relayReportedFailure?.param,
           query_source: querySource,
           trace: traceOf(traceRec),
-        });
+        }, moderation);
       } else {
         reportEnclaveError(ERROR_CODES.UPSTREAM_UNREACHABLE, {
           request_id: requestId,
@@ -5422,7 +5435,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
           upstream_param: relayReportedFailure?.param,
           query_source: querySource,
           trace: traceOf(traceRec),
-        });
+        }, moderation);
       }
       finalize(code);
       const headers = refusal.status === 429 || refusal.status === 503
@@ -5487,7 +5500,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
       query_source: querySource,
       ...piiUnbilled(),
       trace: traceOf(traceRec),
-    });
+    }, moderation);
     finalize(ERROR_CODES.UPSTREAM_UNREACHABLE);
     return sendDialectError(res, d, 502, 'upstream unreachable');
   }
@@ -5534,7 +5547,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
       query_source: querySource,
       ...piiUnbilled(),
       trace: traceOf(traceRec),
-    });
+    }, moderation);
     finalize(ERROR_CODES.UPSTREAM_ERROR_STATUS);
     traceRec.setStreamEnd('upstream_error');
     let errBody;
@@ -5563,7 +5576,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
         reason: PROVIDER_ACCOUNT_REASON,
         query_source: querySource,
         trace: traceOf(traceRec),
-      });
+      }, moderation);
     }
     const clientErrStatus = accountError ? PROVIDER_ACCOUNT_ERROR_STATUS : attempt.statusCode;
     const text = accountError
