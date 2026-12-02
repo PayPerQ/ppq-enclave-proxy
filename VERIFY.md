@@ -28,7 +28,11 @@ because the document says it is true.
 3. **PayPerQ cannot read message content.** TLS from the browser terminates
    inside the enclave, the enclave's TLS certificate is committed to in the
    attestation, and browsers additionally encrypt request bodies to a key that
-   only exists inside the enclave.
+   only exists inside the enclave. One value derived from content does leave,
+   for OpenAI's models only: numeric abuse-moderation scores, computed inside
+   the enclave. The README's
+   [Lab moderation](README.md#lab-moderation-the-one-thing-derived-from-content)
+   section says exactly what is read and what is reported.
 4. **Each reply can be tied to the enclave that produced it.** Responses carry a
    signed routing receipt, and the signing key is the one the attestation
    commits to.
