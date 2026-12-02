@@ -323,8 +323,9 @@ test('responses dialect: Fireworks path and affinity head (horse-power #1457)', 
     { role: 'system', content: 'sys' },
     { role: 'user', content: 'a' },
   ]);
-  assert.deepEqual(responsesAffinityMessages({ input: [{ role: 'user', content: 'a' }, { type: 'function_call', call_id: 'c' }, { role: 'user', content: 'z' }] }), [
-    { role: 'user', content: 'a' },
-    { role: '', content: undefined },
-  ]);
+  // Without instructions the head is the first item alone, on every turn.
+  const turn1 = responsesAffinityMessages({ input: [{ role: 'user', content: 'a' }] });
+  const turn2 = responsesAffinityMessages({ input: [{ role: 'user', content: 'a' }, { type: 'function_call', call_id: 'c' }, { role: 'user', content: 'z' }] });
+  assert.deepEqual(turn1, [{ role: 'user', content: 'a' }]);
+  assert.deepEqual(turn2, turn1);
 });

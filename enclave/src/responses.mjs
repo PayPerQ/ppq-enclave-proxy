@@ -508,9 +508,9 @@ export function responsesAffinityMessages(body) {
   if (typeof input === 'string') {
     if (input !== '') head.push({ role: 'user', content: input });
   } else if (Array.isArray(input) && input.length > 0) {
-    for (const item of input.slice(0, 2 - head.length)) {
-      head.push({ role: typeof item?.role === 'string' ? item.role : '', content: item?.content });
-    }
+    // The first item only: a later turn appends items, and the key must not move.
+    const item = input[0];
+    head.push({ role: typeof item?.role === 'string' ? item.role : '', content: item?.content });
   }
   return head.length > 0 ? head : undefined;
 }
