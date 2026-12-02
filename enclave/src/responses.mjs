@@ -17,7 +17,7 @@
 import { loadTokenizer, measureInput, TOKENIZE_SLICE_CHARS } from './inputEstimate.mjs';
 import { ERROR_CODES } from './errorReport.mjs';
 import { applyWebSearchEngine, swapWebPluginForServerTool, webPluginBreaksModel, isActiveWebPlugin } from './webSearchTransforms.mjs';
-import { projectResponsesRequest } from './eligibility.mjs';
+import { projectResponsesRequest, RESPONSES_OPEN_WEIGHT_PROVIDERS } from './eligibility.mjs';
 import { ModelKeyRewriter } from './rebrand.mjs';
 import { computeSafetyIdentifier, mayReachOpenAi } from './routing.mjs';
 
@@ -493,6 +493,28 @@ export class ResponsesOutputCounter {
   }
 }
 
+/**
+ * The head of a Responses conversation as chat-shaped messages: the
+ * `instructions`, then the first input item (or the string input). Stable
+ * across the turns of one conversation, so its prompt cache stays on one
+ * replica. Undefined when there is nothing to key on.
+ */
+export function responsesAffinityMessages(body) {
+  const head = [];
+  if (typeof body?.instructions === 'string' && body.instructions !== '') {
+    head.push({ role: 'system', content: body.instructions });
+  }
+  const input = body?.input;
+  if (typeof input === 'string') {
+    if (input !== '') head.push({ role: 'user', content: input });
+  } else if (Array.isArray(input) && input.length > 0) {
+    // The first item only: a later turn appends items, and the key must not move.
+    const item = input[0];
+    head.push({ role: typeof item?.role === 'string' ? item.role : '', content: item?.content });
+  }
+  return head.length > 0 ? head : undefined;
+}
+
 /** What server.mjs's dialect relay needs to serve this dialect (#280). */
 export const RESPONSES_DIALECT = Object.freeze({
   name: 'responses',
@@ -532,13 +554,28 @@ export const RESPONSES_DIALECT = Object.freeze({
   // ineligible, or whose attempt fails, falls through to OpenRouter.
   // Azure OpenAI on ppq-foundry speaks it too (`/openai/v1/responses`, the
   // foundry key as Bearer); its echo is the bare deployment id.
-  directProviders: new Set(['openai', 'azure']),
+  // Fireworks speaks it natively too (horse-power #1457): the same
+  // pass-through, under the gate's stricter open-weight rules, with no
+  // safety_identifier (an OpenAI parameter).
+  directProviders: new Set(['openai', 'azure', 'fireworks']),
   directGatePath: '/responses',
-  directPathFor: (candidatePath) =>
-    typeof candidatePath === 'string' && /\/responses$/.test(candidatePath) ? candidatePath : null,
+  // An OpenAI / Azure candidate's path IS the Responses surface. A Fireworks
+  // candidate carries hp's chat path; the Responses surface sits beside it
+  // under the same prefix (as the Messages dialect derives its own).
+  directPathFor: (candidatePath, provider) => {
+    if (typeof candidatePath !== 'string') return null;
+    if (provider === 'fireworks') {
+      return /\/chat\/completions$/.test(candidatePath) ? candidatePath.replace(/\/chat\/completions$/, '/responses') : null;
+    }
+    return /\/responses$/.test(candidatePath) ? candidatePath : null;
+  },
+  // What x-session-affinity is keyed on for a Fireworks candidate: the
+  // conversation's stable head, in the chat shape computeSessionAffinity reads.
+  affinityMessages: responsesAffinityMessages,
   directProject: (body, row, { creditId, safetySecret } = {}) => {
     const projected = projectResponsesRequest(body, row);
     if (projected.skip) return projected;
+    if (RESPONSES_OPEN_WEIGHT_PROVIDERS.has(row.provider)) return projected;
     // Per-end-user attribution (issue #657) on the direct body too: ours,
     // from the authenticated credit id, never the caller's — the projection
     // dropped theirs. A no-op without the secret, as applyIdentity.
