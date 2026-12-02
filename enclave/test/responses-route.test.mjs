@@ -53,13 +53,15 @@ function fakeHp({ key, cert }) {
         strip_tools: /-notools$/.test(body.model),
         // hp #1220: a tier that exists only as a direct router is declared
         // direct-only beside the list, and hp offers that router as the one
-        // candidate (the shape prod hp emits for the twin). This dialect
-        // has no Fireworks relay, so the candidate cannot be tried here.
+        // candidate. This dialect has no Foundry relay, so a direct-only
+        // Foundry candidate cannot be tried here. (Fireworks, the provider
+        // prod hp declares for this twin, is served on this dialect since
+        // horse-power #1457: responses-direct-fireworks.test.mjs.)
         upstreams: body.model === 'deepseek-v4.1-flash-1017-ultrafast'
-          ? [{ provider: 'fireworks', api_style: 'openai', host: 'api.fireworks.ai', path: '/inference/v1/chat/completions', key_ref: 'fireworks',
-              upstream_model: 'accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast', or_slug: body.model, supports_tools: true, supports_image_input: false }]
+          ? [{ provider: 'foundry', api_style: 'openai', host: 'ppq-foundry.services.ai.azure.com', path: '/openai/v1/chat/completions', key_ref: 'foundry',
+              upstream_model: 'FW-DeepSeek-V4.1-Flash-1017', or_slug: body.model, supports_tools: true, supports_image_input: false }]
           : [{ provider: 'anthropic', api_style: 'anthropic', host: 'localhost', upstream_model: 'claude-sonnet-4-6-20260301' }],
-        direct_only: body.model === 'deepseek-v4.1-flash-1017-ultrafast' ? { provider: 'fireworks' } : null,
+        direct_only: body.model === 'deepseek-v4.1-flash-1017-ultrafast' ? { provider: 'foundry' } : null,
       }));
     }
     if (req.url === '/enclave/settle') { settles.push(body); res.writeHead(200); return res.end('{}'); }
@@ -458,8 +460,8 @@ test('/v1/responses is served in-enclave: verbatim frames, a settle hp can price
     const veniceReport = await waitFor(() => hp.errors.find((e) => e.trace?.client_request_id === 'req-direct-only-0'), `the direct-only refusal report (venice)\n${logs}`);
     assert.equal(veniceReport.code, 'upstream_unreachable');
     assert.equal(veniceReport.terminal, true);
-    // For the declared twin hp DOES offer its Fireworks router, but this
-    // dialect has no Fireworks relay (responses.mjs directProviders): the
+    // For a declared direct-only model hp DOES offer its one candidate, but this
+    // dialect has no relay for that provider (responses.mjs directProviders): the
     // candidate is recorded as not tried, and the terminal says so — "not on
     // this endpoint", a 400 about the caller's request — rather than
     // "model not found" about a model that exists (CodeRabbit). A 400 is the

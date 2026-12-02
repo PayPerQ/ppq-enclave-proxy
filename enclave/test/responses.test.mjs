@@ -303,3 +303,28 @@ test('tool strip: a non-empty tools array and its tool_choice go; an empty one i
   applyResponsesToolStrip(empty);
   assert.deepEqual(empty, { tools: [], tool_choice: 'auto' });
 });
+
+test('responses dialect: Fireworks path and affinity head (horse-power #1457)', async () => {
+  const { RESPONSES_DIALECT, responsesAffinityMessages } = await import('../src/responses.mjs');
+  const pathFor = RESPONSES_DIALECT.directPathFor;
+  assert.equal(pathFor('/inference/v1/chat/completions', 'fireworks'), '/inference/v1/responses');
+  assert.equal(pathFor('/custom/prefix/v1/chat/completions', 'fireworks'), '/custom/prefix/v1/responses');
+  assert.equal(pathFor('/inference/v1/messages', 'fireworks'), null);
+  assert.equal(pathFor('/v1/responses', 'openai'), '/v1/responses');
+  assert.equal(pathFor('/openai/v1/responses', 'azure'), '/openai/v1/responses');
+  assert.equal(pathFor('/v1/chat/completions', 'openai'), null);
+  assert.equal(pathFor(undefined, 'fireworks'), null);
+  assert.ok(RESPONSES_DIALECT.directProviders.has('fireworks'));
+
+  assert.equal(responsesAffinityMessages({}), undefined);
+  assert.equal(responsesAffinityMessages({ input: '' }), undefined);
+  assert.deepEqual(responsesAffinityMessages({ input: 'hi' }), [{ role: 'user', content: 'hi' }]);
+  assert.deepEqual(responsesAffinityMessages({ instructions: 'sys', input: [{ role: 'user', content: 'a' }, { role: 'assistant', content: 'b' }] }), [
+    { role: 'system', content: 'sys' },
+    { role: 'user', content: 'a' },
+  ]);
+  assert.deepEqual(responsesAffinityMessages({ input: [{ role: 'user', content: 'a' }, { type: 'function_call', call_id: 'c' }, { role: 'user', content: 'z' }] }), [
+    { role: 'user', content: 'a' },
+    { role: '', content: undefined },
+  ]);
+});

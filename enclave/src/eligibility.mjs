@@ -1280,7 +1280,21 @@ export function evaluateDirectEligibility({ payload, path, modelSuffixes, row })
  * only to the providers RESPONSES_DIALECT.directProviders names. Keep in sync
  * with horse-power RESPONSES_DIRECT_PROVIDERS.
  */
-export const RESPONSES_DIRECT_PROVIDERS = new Set(['bedrock', 'openai', 'azure']);
+export const RESPONSES_DIRECT_PROVIDERS = new Set(['bedrock', 'openai', 'azure', 'fireworks']);
+
+/**
+ * Responses speakers that are not the OpenAI wire (horse-power #1457).
+ * Fireworks answers 200 to fields it does not act on, so the gate below
+ * refuses what was not probed as honoured there (`custom` / `namespace`
+ * tools, `text.verbosity`), and the projection forwards the sampling fields
+ * the OpenAI wire drops. Probed 2026-12-02 on deepseek-v4p1-flash-1017.
+ * Keep in sync with horse-power RESPONSES_OPEN_WEIGHT_PROVIDERS.
+ */
+export const RESPONSES_OPEN_WEIGHT_PROVIDERS = new Set(['fireworks']);
+/** `reasoning.effort` values probed as accepted there. Keep in sync with horse-power. */
+export const RESPONSES_OPEN_WEIGHT_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh']);
+/** Forwarded to RESPONSES_OPEN_WEIGHT_PROVIDERS only, when a finite number. */
+const RESPONSES_SAMPLING_FIELDS = ['temperature', 'top_p'];
 
 /**
  * Top-level fields a `/responses` request may carry to a direct row. Same
@@ -1454,7 +1468,17 @@ function checkResponsesItem(item, row) {
   for (const key of Object.keys(item)) {
     if (!allowedKeys.has(key)) return { ok: false, reason: 'unsupported_message_field', field: key };
   }
-  const allowImages = row.supportsImageInput === true && IMAGE_DIRECT_PROVIDERS.has(row.provider);
+  // `input_image` to an open-weight speaker is unprobed: refused there.
+  const allowImages =
+    row.supportsImageInput === true && IMAGE_DIRECT_PROVIDERS.has(row.provider) && !RESPONSES_OPEN_WEIGHT_PROVIDERS.has(row.provider);
+  // Custom-tool history and namespaced calls belong to tools an open-weight
+  // speaker is never offered (the gate refuses `custom` / `namespace` tools).
+  if (RESPONSES_OPEN_WEIGHT_PROVIDERS.has(row.provider)) {
+    if (type === 'custom_tool_call' || type === 'custom_tool_call_output') {
+      return { ok: false, reason: 'unmappable_field', field: `input.${type}` };
+    }
+    if (item.namespace !== undefined) return { ok: false, reason: 'unmappable_field', field: 'input.function_call.namespace' };
+  }
   switch (type) {
     case 'message': {
       const role = item.role;
@@ -1557,6 +1581,14 @@ function evaluateResponsesEligibility(payload, modelSuffixes, row) {
     if (reasoning.summary !== undefined && !RESPONSES_REASONING_SUMMARIES.has(reasoning.summary)) {
       return bail('unmappable_field', 'reasoning.summary');
     }
+    // Only the efforts probed as accepted there reach an open-weight speaker.
+    if (
+      RESPONSES_OPEN_WEIGHT_PROVIDERS.has(row.provider) &&
+      typeof reasoning.effort === 'string' &&
+      !RESPONSES_OPEN_WEIGHT_EFFORTS.has(reasoning.effort)
+    ) {
+      return bail('unmappable_field', 'reasoning.effort');
+    }
   }
 
   const text = payload.text;
@@ -1565,8 +1597,10 @@ function evaluateResponsesEligibility(payload, modelSuffixes, row) {
     for (const key of Object.keys(text)) {
       if (key !== 'format' && key !== 'verbosity') return bail('unmappable_field', `text.${key.slice(0, 40)}`);
     }
-    if (text.verbosity !== undefined && text.verbosity !== null && !RESPONSES_VERBOSITY_VALUES.has(text.verbosity)) {
-      return bail('unmappable_field', 'text.verbosity');
+    if (text.verbosity !== undefined && text.verbosity !== null) {
+      if (!RESPONSES_VERBOSITY_VALUES.has(text.verbosity) || RESPONSES_OPEN_WEIGHT_PROVIDERS.has(row.provider)) {
+        return bail('unmappable_field', 'text.verbosity');
+      }
     }
     if (text.format !== undefined && text.format !== null && !RESPONSES_TEXT_FORMATS.has(text.format?.type)) {
       return bail('unmappable_field', 'text.format');
@@ -1597,6 +1631,9 @@ function evaluateResponsesEligibility(payload, modelSuffixes, row) {
     for (const tool of payload.tools) {
       const verdict = checkResponsesTool(tool);
       if (!verdict.ok) return bail('unmappable_field', verdict.field);
+      if (tool.type !== 'function' && RESPONSES_OPEN_WEIGHT_PROVIDERS.has(row.provider)) {
+        return bail('unmappable_field', `tools.${tool.type}`);
+      }
     }
   }
   const choice = payload.tool_choice;
@@ -1609,6 +1646,19 @@ function evaluateResponsesEligibility(payload, modelSuffixes, row) {
     !((choice?.type === 'function' || choice?.type === 'custom') && typeof choice?.name === 'string')
   ) {
     return bail('unmappable_field', 'tool_choice');
+  }
+  if (choice?.type === 'custom' && RESPONSES_OPEN_WEIGHT_PROVIDERS.has(row.provider)) {
+    return bail('unmappable_field', 'tool_choice');
+  }
+  if (RESPONSES_OPEN_WEIGHT_PROVIDERS.has(row.provider)) {
+    for (const key of RESPONSES_SAMPLING_FIELDS) {
+      const value = payload[key];
+      if (value !== undefined && value !== null && !Number.isFinite(value)) return bail('unmappable_field', key);
+    }
+    const parallel = payload.parallel_tool_calls;
+    if (parallel !== undefined && parallel !== null && typeof parallel !== 'boolean') {
+      return bail('unmappable_field', 'parallel_tool_calls');
+    }
   }
 
   if (!isRowEnabled(row)) return bail('model_disabled');
@@ -1637,12 +1687,21 @@ export function projectResponsesRequest(payload, row) {
     if (value === undefined || value === null) continue;
     body[key] = value;
   }
-  // Below the wire's minimum (RESPONSES_MIN_MAX_OUTPUT_TOKENS): skip, never a 400.
-  if (typeof body.max_output_tokens === 'number' && body.max_output_tokens < RESPONSES_MIN_MAX_OUTPUT_TOKENS) {
+  const openWeight = RESPONSES_OPEN_WEIGHT_PROVIDERS.has(row.provider);
+  if (openWeight) {
+    for (const key of RESPONSES_SAMPLING_FIELDS) {
+      if (Number.isFinite(payload[key])) body[key] = payload[key];
+    }
+  }
+  // Below the OpenAI wire's minimum (RESPONSES_MIN_MAX_OUTPUT_TOKENS): skip,
+  // never a 400. Fireworks has no minimum (5 answered 200, `incomplete`).
+  if (!openWeight && typeof body.max_output_tokens === 'number' && body.max_output_tokens < RESPONSES_MIN_MAX_OUTPUT_TOKENS) {
     return { skip: 'unmappable_field', offendingField: 'max_output_tokens' };
   }
   if (row.serviceTier) {
-    if (!RESPONSES_SERVICE_TIERS.has(row.serviceTier)) {
+    // A tiered open-weight row: whether the tier is honoured (and billed) on
+    // this wire is unprobed, so it stays on its chat route.
+    if (openWeight || !RESPONSES_SERVICE_TIERS.has(row.serviceTier)) {
       return { skip: 'unmappable_field', offendingField: 'service_tier' };
     }
     body.service_tier = row.serviceTier;
