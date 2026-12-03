@@ -128,8 +128,8 @@ export const MODERATION_REFUSAL = Object.freeze({
   status: 400,
   code: 'moderation_blocked',
   message:
-    'This request was not sent to the model. Its provider does not permit this kind of request through PayPerQ, ' +
-    'and our pre-check flagged it. If this seems wrong, rephrase the request or use a model from a different provider.',
+    'This request could not be processed because it may violate the usage policies that apply to this model. ' +
+    'Please revise your request or try a different model.',
 });
 
 const count = (v, max) => (Number.isInteger(v) && v >= 0 && v <= max ? v : undefined);
