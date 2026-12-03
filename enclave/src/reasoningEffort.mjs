@@ -52,7 +52,9 @@ export function responsesReasoningEffort(body) {
 }
 
 /**
- * The effort a `/v1/messages` body names: `output_config.effort` (the dial
+ * The effort a `/v1/messages` body names: the last message-level
+ * `output_config.effort` when a message carries one, else the request's
+ * `output_config.effort` (the dial
  * that replaced budgets on adaptive-thinking models), else an enabled
  * `thinking.budget_tokens` mapped through the Anthropic translator's tiers.
  * `thinking: { type: 'disabled' }` or no thinking at all names nothing.
@@ -68,6 +70,17 @@ export function responsesReasoningEffort(body) {
  * floor is the same whichever upstream the request lands on.
  */
 export function messagesReasoningEffort(body) {
+  // A message may carry its own `output_config` (Claude Code's per-turn
+  // control, eligibility.mjs): it governs the turns after it, so the last one
+  // that names an effort is the effort of the answer being asked for, ahead
+  // of the request-level setting.
+  const messages = Array.isArray(body?.messages) ? body.messages : [];
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const turn = messages[i]?.output_config;
+    if (turn && typeof turn === 'object' && !Array.isArray(turn) && turn.effort !== undefined) {
+      return normalizeReasoningEffort(turn.effort);
+    }
+  }
   const oc = body?.output_config;
   if (oc && typeof oc === 'object' && oc.effort !== undefined) {
     return normalizeReasoningEffort(oc.effort);
