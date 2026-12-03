@@ -255,15 +255,16 @@ check first: is this `method + path` one the enclave serves itself?
 - `POST /v1/messages`, `POST /v1/messages/count_tokens` (the Anthropic
   Messages dialect, what Claude Code speaks; `messages.mjs`). A direct
   candidate horse-power offers is tried first — Anthropic first-party
-  (`api.anthropic.com/v1/messages`, the body as is), Fireworks
+  (`api.anthropic.com/v1/messages`, the body as is, but for `safeguards` below), Fireworks
   (`/inference/v1/messages`), OpenAI and Azure OpenAI (translated to the
   Responses API) —
   and the rest is forwarded verbatim to OpenRouter's `/api/v1/messages`; the
   frames come back untouched (the wire model id rewritten to the public
   slug) and only the usage is read, for the settle. Anthropic's
   `safeguards` field goes direct only to Anthropic or to Respan's gateway to
-  it, and only with its `dangerous-tool-use-*` beta; other direct providers
-  get the body without it. The same holds for a message-level
+  it, and only with its `dangerous-tool-use-*` beta; without the beta the
+  request still goes direct, with the field removed, and other direct
+  providers always get the body without it. The same holds for a message-level
   `output_config` (beta `per-turn-control-*`) and `tool_addition` content
   blocks (beta `mid-conversation-tool-changes-*` or `inline-tools-*`): sent as
   they came to those two, with the beta, and served by OpenRouter otherwise. `count_tokens` is
