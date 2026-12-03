@@ -6,7 +6,10 @@ model responses. Every chat completion PayPerQ serves, whether from the web
 app (`enclave.ppq.ai`) or the public API (`api.ppq.ai`), terminates its TLS
 *inside* the enclave; the enclave calls the model provider, and PayPerQ's
 backend (horse-power) is never on the byte path. It receives only **billing
-metadata**: token counts, cost, credit id, and a content-free trace.
+metadata**: token counts, cost, credit id, and a content-free trace. There is
+one disclosed exception, for models whose lab requires abuse screening: a set
+of numeric **moderation scores** per request
+(see [Lab moderation](#lab-moderation-the-one-thing-derived-from-content)).
 
 This repository is **public and its builds are reproducible on purpose**: the
 privacy claim only holds if anyone can rebuild this exact source, reproduce the
@@ -70,6 +73,14 @@ and holds no key that could open them.
   [Observability](#observability-what-leaves-the-enclave-about-a-request)).
   PayPerQ can therefore tie an account to a timestamp, a model, a response
   size and the client's request settings. It cannot read the text.
+- For a model from a lab that requires abuse screening (today: OpenAI's
+  models), PayPerQ also receives **moderation scores**: numbers between 0 and
+  1 for a fixed list of harm categories. OpenAI's moderation endpoint
+  produces them from the parts of the request the enclave sends it; the
+  enclave keeps the highest score per category and reports that. This is
+  derived from content. It is not the content, and it is the only such
+  value; see
+  [Lab moderation](#lab-moderation-the-one-thing-derived-from-content).
 - The parent instance sees the TLS server name (SNI is cleartext in every TLS
   handshake), connection timing and byte counts. On the `api.ppq.ai` path it
   also sees the client's IP address, which it passes to the enclave and on to
@@ -714,6 +725,11 @@ a shape (`trace.mjs`, `sanitizeTrace`):
   200 was on the wire, the in-band error frame's HTTP-shaped code and provider
   slug. The error's message is never read. Keys match only as real JSON
   members, so a prompt that spells one inside a string cannot match.
+  Two members record a refusal: `error_type`, kept only when the error's code
+  is a model lab's usage-policy refusal from a closed list (`cyber_policy`;
+  `labRefusal.mjs`), and `refusal: true`, when the answer carried a non-empty
+  structured `refusal` field. That the model declined is recorded; what it
+  said is not read.
   It also records the `provider` object the enclave placed on the OpenRouter
   request (`provider_out`), so a routing complaint can be answered from the
   row.
@@ -740,6 +756,79 @@ system prompt, no completion, no tool definition or tool-call argument, no
 image or file data, no `response_format` schema, no error text a provider
 quoted back, and no free-text value of any field.
 
+### Lab moderation: the one thing derived from content
+
+Everything above is metadata about a request's shape. This is different, and
+it is stated separately so nobody has to find it: for some models the enclave
+scores the request for abuse, and **the scores leave**.
+
+**Why.** Model labs suspend a reseller whose users abuse their models. PayPerQ
+cannot read requests, so it cannot screen them anywhere but here.
+
+**Which requests.** Only those sent to a model of a lab that this build lists
+for a moderator (`enclave/src/moderation/policy.mjs`, `MODERATOR_LABS`).
+Today that is one entry: OpenAI's models (`openai/*`, on any upstream) are
+screened by OpenAI's own moderation endpoint. horse-power chooses the mode
+per lab at authorize (`off`, `observe`, `enforce`) and can tune limits, but it
+cannot widen the list: a policy naming a lab this build does not list for
+that moderator is dropped inside the enclave. So text bound for one lab is
+never sent to another lab's moderator, and that rule is measured code. A
+request that asked for zero data retention is screened like any other. The
+moderation call is made under PayPerQ's ordinary OpenAI API terms, so OpenAI
+may retain the screened parts for its own abuse monitoring even when the
+inference request itself is served with zero retention.
+
+**What is read.** The parts of a request that state its intent: the system
+prompt, the first user message, and the most recent text a person wrote
+(`moderation/slices.mjs`). Tool results, tool-call arguments, images and
+files are not read. Each part is cut to a character budget from hp.
+
+**Where it goes.** To `api.openai.com/v1/moderations`, over the tunnel
+OpenAI inference already uses, on a separate key that can call nothing else.
+The lab that is about to receive the request is the party that screens it;
+no new party sees content. Verdicts are cached in memory by SHA-256 of the
+text for an hour; the text is not kept.
+
+**What leaves the enclave.** One `moderation` object on the settle row (or on
+the failure report when nothing settles), rebuilt member by member at the
+boundary (`moderation/run.mjs`, `moderationReport`): the lab, the moderator,
+the mode, a status from a fixed list, `flagged` and `blocked` booleans, the
+moderator's category names in a fixed shape with a score from 0 to 1 each
+(four decimals), the highest-scoring category, and two counts (how many
+parts were screened and their total characters). No text, no excerpt, no
+hash of the text. Cache hits and timing are not reported per request; they
+are summed on `/health`.
+
+The scores are not the text and do not reconstruct it. They are a function
+of it, though: someone who already holds a guess of the exact text screened
+can score that guess and compare. That is the limit of this exception, and
+why the scores are disclosed as derived from content.
+
+**What it does.** In `observe`, nothing to the request: screening runs beside
+it and the request is never delayed or refused. In `enforce`, the enclave
+waits for the verdict up to a timeout and refuses a request at or over a
+threshold with HTTP 400 `moderation_blocked` before any model sees it. A
+moderator that is slow, rate-limited, down or unconfigured never blocks: the
+status says so and the request goes ahead.
+
+**What this costs the privacy claim.** PayPerQ learns, per request to these
+models, how a classifier scored it in each category. That is information
+about content, and for a flagged request it is a meaningful amount. It is
+bounded: about a dozen numbers and a category name, not text, and not enough
+to reconstruct a prompt. If that is more than you accept, use a model from a
+lab that is not listed, or a `private/*` model.
+
+**A lab's own refusal.** Separately, when OpenAI or Azure OpenAI answers 400
+with the error code `cyber_policy`, the enclave reads that one code
+(`labRefusal.mjs`), reports it as `upstream_code`, answers the caller with it,
+and does **not** send the same request to another upstream. The lab's message
+is not read or relayed.
+
+At authorize the enclave also forwards the caller's `User-Agent` to
+horse-power as `x-ppq-client-user-agent`, in the same bounded form the trace
+has always carried it (200 printable-ASCII characters), so the client can be
+weighed before the request rather than after.
+
 **The settle row** (`POST /enclave/settle`) carries: `request_id`, `settle_id`,
 `credit_id`, `api_key_id`, `model`, `input_tokens`, `output_tokens`,
 `usage_source`, `input_tokens_o200k`, `total_cost_usd`, `cost_source`,
@@ -749,7 +838,9 @@ only), `is_free_model`, `auto_model`, `is_autoclaw`,
 `autoclaw_tier`, `provider`, `upstream_model`, `served_model`, `route`,
 `route_bail_reason`, `route_bail_field` (the offending body member name, kept
 only in the catalog-identifier shape `^[a-zA-Z0-9._:/@-]{1,96}$`, else
-omitted), `direct_provider`, and the `trace`.
+omitted), `direct_provider`, `moderation` (only for a screened request; see
+[Lab moderation](#lab-moderation-the-one-thing-derived-from-content)), and
+the `trace`.
 The decisions endpoint adds `endpoint`; the Tinfoil relay adds `tool_id`.
 
 **Failure reports** (`errorReport.mjs`) are a fixed enum of codes plus
@@ -762,7 +853,7 @@ exist. The codes: `request_unreadable`, `model_rejected`,
 `upstream_error_status`, `internal_error`, `passthrough_unreachable`,
 `client_abort`, `authorize_unreachable`, `authorize_timeout`,
 `settle_failed_permanent`, `decisions_usage_missing`, `tinfoil_usage_missing`,
-`tinfoil_attestation_failed`. A report's own `request_id` field carries only
+`tinfoil_attestation_failed`, `moderation_blocked`. A report's own `request_id` field carries only
 an enclave-minted id; a client-supplied id survives in the trace if it fits
 the trace's shape. A failure to build or send a trace is logged inside the
 enclave and never affects the response or the settlement.
@@ -837,6 +928,10 @@ enclave/
     inputEstimate.mjs, outputCount.mjs
                           token estimation for the pre-flight credit check, and output counting
     cost.mjs, settleQueue.mjs, receipt.mjs, rebrand.mjs, webSearchTransforms.mjs
+    moderation/           lab moderation: which lab's text a moderator may receive
+                          (policy.mjs), which parts are read (slices.mjs), the verdict
+                          cache, the OpenAI moderator, and the result that may leave (run.mjs)
+    labRefusal.mjs        a lab's usage-policy refusal, read from its error code alone
     errorReport.mjs, trace.mjs, counters.mjs
                           what leaves the enclave about a request: coded failure reports,
                           the content-free per-request trace, the /health counters

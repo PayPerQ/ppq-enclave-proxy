@@ -63,6 +63,7 @@ const SOURCE_ENV = Object.freeze({
   elevenlabs: 'ELEVENLABS_KEY_SOURCE',
   abliteration: 'ABLITERATION_KEY_SOURCE',
   respan: 'RESPAN_KEY_SOURCE',
+  openai_moderation: 'OPENAI_MODERATION_KEY_SOURCE',
 });
 
 /**

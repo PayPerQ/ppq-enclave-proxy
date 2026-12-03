@@ -46,6 +46,7 @@
 
 import { randomBytes } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
+import { isLabRefusalCode } from './labRefusal.mjs';
 
 /** Same shape errorReport.mjs accepts: catalog identifiers, never sentences. */
 const LABEL_RE = /^[a-zA-Z0-9._:/@-]{1,96}$/;
@@ -162,7 +163,7 @@ export function routeBailField(value) {
   return label(value);
 }
 
-function userAgent(value) {
+export function userAgent(value) {
   if (typeof value !== 'string' || value.length === 0) return undefined;
   const head = value.slice(0, USER_AGENT_MAX);
   return PRINTABLE_ASCII_RE.test(head) ? head : undefined;
@@ -522,6 +523,10 @@ export function sanitizeUpstreamOutcome(o) {
   if (typeof o.block_reason === 'string' && OUTCOME_TOKEN_RE.test(o.block_reason)) out.block_reason = o.block_reason;
   if (Number.isInteger(o.error_code) && o.error_code >= 100 && o.error_code <= 599) out.error_code = o.error_code;
   if (typeof o.error_provider === 'string' && OUTCOME_PROVIDER_RE.test(o.error_provider)) out.error_provider = o.error_provider;
+  // A lab's usage-policy refusal code (labRefusal.mjs): closed set, or absent.
+  if (isLabRefusalCode(o.error_type)) out.error_type = o.error_type;
+  // The model's structured refusal: a literal true, or absent.
+  if (o.refusal === true) out.refusal = true;
   return Object.keys(out).length > 0 ? out : undefined;
 }
 

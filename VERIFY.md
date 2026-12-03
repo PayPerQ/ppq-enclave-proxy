@@ -28,7 +28,16 @@ because the document says it is true.
 3. **PayPerQ cannot read message content.** TLS from the browser terminates
    inside the enclave, the enclave's TLS certificate is committed to in the
    attestation, and browsers additionally encrypt request bodies to a key that
-   only exists inside the enclave.
+   only exists inside the enclave. One value derived from content does leave,
+   for OpenAI's models only: numeric abuse-moderation scores. The enclave
+   sends selected parts of the request text to OpenAI's moderation endpoint,
+   which produces the scores; the enclave reports the highest per category
+   to PayPerQ. This is a separate call from the model request: OpenAI
+   receives those parts whichever provider serves the model, including for
+   zero-data-retention requests, and may retain them under its ordinary API
+   terms. The README's
+   [Lab moderation](README.md#lab-moderation-the-one-thing-derived-from-content)
+   section says exactly what is read and what is reported.
 4. **Each reply can be tied to the enclave that produced it.** Responses carry a
    signed routing receipt, and the signing key is the one the attestation
    commits to.

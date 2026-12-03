@@ -216,6 +216,8 @@ ABLITERATION_KEY_CIPHERTEXT=$(jq -r '.abliteration_key_ciphertext // ""' /tmp/in
 ABLITERATION_KEY_PLAINTEXT_IN=$(jq -r '.abliteration_key_plaintext // ""' /tmp/init.json)
 RESPAN_KEY_CIPHERTEXT=$(jq -r '.respan_key_ciphertext // ""' /tmp/init.json)
 RESPAN_KEY_PLAINTEXT_IN=$(jq -r '.respan_key_plaintext // ""' /tmp/init.json)
+OPENAI_MODERATION_KEY_CIPHERTEXT=$(jq -r '.openai_moderation_key_ciphertext // ""' /tmp/init.json)
+OPENAI_MODERATION_KEY_PLAINTEXT_IN=$(jq -r '.openai_moderation_key_plaintext // ""' /tmp/init.json)
 VERTEX_SA_CIPHERTEXT=$(jq -r '.vertex_sa_key_ciphertext // ""' /tmp/init.json)
 TINFOIL_KEY_CIPHERTEXT=$(jq -r '.tinfoil_key_ciphertext // ""' /tmp/init.json)
 TINFOIL_KEY_PLAINTEXT=$(jq -r '.tinfoil_key_plaintext // ""' /tmp/init.json)
@@ -466,6 +468,36 @@ if [ -z "$RESPAN_API_KEY" ] && [ -n "$RESPAN_KEY_PLAINTEXT_IN" ]; then
   RESPAN_KEY_SOURCE=$(fallback_source "$RESPAN_KEY_SOURCE")
 fi
 
+# OpenAI moderation key (horse-power ADR 0005) — OPTIONAL. A key of its own,
+# restricted to the moderation endpoint, separate from the inference key
+# above. Same KMS-gated/plaintext delivery as the other bearer keys. When
+# absent, a moderation policy from hp reports `unavailable` and the request
+# goes ahead unscreened.
+OPENAI_MODERATION_API_KEY=""
+OPENAI_MODERATION_KEY_SOURCE="absent"
+if [ -n "$OPENAI_MODERATION_KEY_CIPHERTEXT" ] && command -v kmstool_enclave_cli >/dev/null 2>&1; then
+  log "decrypting OpenAI moderation key via attestation-gated KMS"
+  OPENAI_MODERATION_API_KEY=$(kmstool_enclave_cli decrypt \
+      --region "$REGION" \
+      --proxy-port ${KMS_VSOCK_PORT} \
+      --aws-access-key-id "$AWS_ACCESS_KEY_ID" \
+      --aws-secret-access-key "$AWS_SECRET_ACCESS_KEY" \
+      --aws-session-token "$AWS_SESSION_TOKEN" \
+      --ciphertext "$OPENAI_MODERATION_KEY_CIPHERTEXT" 2>/tmp/kms.err \
+      | sed 's/^PLAINTEXT: //' | base64 -d) \
+    || { log "OpenAI moderation KMS decrypt FAILED: $(cat /tmp/kms.err)"; OPENAI_MODERATION_API_KEY=""; }
+  if [ -n "$OPENAI_MODERATION_API_KEY" ]; then
+    OPENAI_MODERATION_KEY_SOURCE="kms"
+  else
+    OPENAI_MODERATION_KEY_SOURCE="kms-failed"
+  fi
+fi
+if [ -z "$OPENAI_MODERATION_API_KEY" ] && [ -n "$OPENAI_MODERATION_KEY_PLAINTEXT_IN" ]; then
+  log "using init-channel OpenAI moderation key (fallback, not attestation-gated)"
+  OPENAI_MODERATION_API_KEY="$OPENAI_MODERATION_KEY_PLAINTEXT_IN"
+  OPENAI_MODERATION_KEY_SOURCE=$(fallback_source "$OPENAI_MODERATION_KEY_SOURCE")
+fi
+
 # OpenAI first-party key (horse-power #1156) — OPTIONAL. Same KMS-gated/
 # plaintext delivery as the other bearer keys. When absent, OPENAI_API_KEY
 # stays empty and the connector skips the candidate (OpenRouter serves).
@@ -644,7 +676,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
   -days 365 -subj "/CN=ppq-enclave-proxy" >/dev/null 2>&1
 log "generated ephemeral TLS cert"
 
-export OPENROUTER_KEY_SOURCE FIREWORKS_KEY_SOURCE ANTHROPIC_KEY_SOURCE VERTEX_KEY_SOURCE VENICE_KEY_SOURCE TINFOIL_KEY_SOURCE FOUNDRY_KEY_SOURCE OPENAI_KEY_SOURCE DEEPGRAM_KEY_SOURCE ELEVENLABS_KEY_SOURCE ABLITERATION_KEY_SOURCE RESPAN_KEY_SOURCE
+export OPENROUTER_KEY_SOURCE FIREWORKS_KEY_SOURCE ANTHROPIC_KEY_SOURCE VERTEX_KEY_SOURCE VENICE_KEY_SOURCE TINFOIL_KEY_SOURCE FOUNDRY_KEY_SOURCE OPENAI_KEY_SOURCE DEEPGRAM_KEY_SOURCE ELEVENLABS_KEY_SOURCE ABLITERATION_KEY_SOURCE OPENAI_MODERATION_KEY_SOURCE RESPAN_KEY_SOURCE
 export OPENROUTER_API_KEY SETTLE_HOST ENCLAVE_SETTLE_SECRET SAFETY_IDENTIFIER_SECRET
 export PASSTHROUGH_HOST
 export ENCLAVE_BOX_ID
@@ -657,6 +689,7 @@ export DEEPGRAM_API_KEY
 export ELEVENLABS_API_KEY
 export ABLITERATION_API_KEY
 export RESPAN_API_KEY
+export OPENAI_MODERATION_API_KEY
 export VERTEX_SA_KEY_JSON
 export TINFOIL_API_KEY
 export BEDROCK_INIT_JSON

@@ -29,6 +29,7 @@
  */
 
 import { sanitizeTrace } from './trace.mjs';
+import { moderationReport } from './moderation/run.mjs';
 
 export const ERROR_CODES = Object.freeze({
   /** Sealed request could not be opened or parsed (EHBP header with no body). */
@@ -115,6 +116,13 @@ export const ERROR_CODES = Object.freeze({
    * failure (piiFailureReason); the text it was asked about never appears.
    */
   PII_DETECTOR_FAILED: 'pii_detector_failed',
+  /**
+   * Lab moderation (horse-power ADR 0005): a policy in `enforce` and the
+   * moderator scored the request at or over one of its thresholds, so it was
+   * refused before any upstream. The report carries the verdict as
+   * `moderation` (moderation/run.mjs): scores and closed tokens, never text.
+   */
+  MODERATION_BLOCKED: 'moderation_blocked',
 });
 
 /**
@@ -254,6 +262,10 @@ export function buildErrorReport(code, fields = {}) {
     const tokens = fields.pii_redaction_input_tokens;
     if (Number.isInteger(tokens) && tokens >= 0 && tokens <= 10_000_000) body.pii_redaction_input_tokens = tokens;
   }
+  // The moderation verdict (moderation/run.mjs), rebuilt member by member
+  // here rather than trusted: numbers, booleans and closed tokens only.
+  const moderation = moderationReport(fields.moderation);
+  if (moderation) body.moderation = moderation;
   // The request trace (trace.mjs), when the failure happened late enough for
   // one to exist. Re-sanitized here rather than trusted: this function is the
   // containment boundary for the whole report, so it does not rely on the
