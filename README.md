@@ -263,7 +263,10 @@ check first: is this `method + path` one the enclave serves itself?
   slug) and only the usage is read, for the settle. Anthropic's
   `safeguards` field goes direct only to Anthropic or to Respan's gateway to
   it, and only with its `dangerous-tool-use-*` beta; other direct providers
-  get the body without it. `count_tokens` is
+  get the body without it. The same holds for a message-level
+  `output_config` (beta `per-turn-control-*`) and `tool_addition` content
+  blocks (beta `mid-conversation-tool-changes-*` or `inline-tools-*`): sent as
+  they came to those two, with the beta, and served by OpenRouter otherwise. `count_tokens` is
   answered from Anthropic's own endpoint with the enclave's key and never
   bills. Any other `/v1/messages/*` subpath still goes to horse-power.
 - `POST /v1/responses`, `POST /responses` (the OpenAI Responses API;

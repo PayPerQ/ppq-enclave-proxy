@@ -290,6 +290,26 @@ test('Respan serves Claude on the Messages wire ahead of Anthropic; Anthropic an
     assert.equal((await waitFor(() => hp.settles.find((s) => s.request_id === 'req-respan-sg-nobeta'), `the no-beta settle\n${logs}`)).provider, 'respan');
     assert.equal(an.seen.length, 0);
 
+    // A per-turn `output_config` and a `tool_addition` block (Claude Code's
+    // mid-conversation system message) with their betas: served by Respan,
+    // the message sent as it came. Without the betas no Anthropic-wire
+    // candidate is tried, and OpenRouter serves as before.
+    const TURN = { role: 'system', content: [{ type: 'text', text: 'A tool was added.' }, { type: 'tool_addition', tool: { type: 'tool_reference', name: 'get_weather' } }], output_config: { effort: 'medium' } };
+    const TURN_BETA = 'claude-code-20250219,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01';
+    const turnReq = REQ({ stream: false, messages: [{ role: 'user', content: [{ type: 'text', text: 'Say OK.' }] }, TURN] });
+    const turned = await post(inboundPort, '/v1/messages', turnReq, { 'x-request-id': 'req-respan-turn', 'anthropic-beta': TURN_BETA });
+    assert.equal(turned.status, 200, turned.body);
+    assert.deepEqual(rs.seen.at(-1).body.messages[1], TURN, 'sent as it came');
+    assert.equal(rs.seen.at(-1).headers['anthropic-beta'], TURN_BETA);
+    assert.equal((await waitFor(() => hp.settles.find((s) => s.request_id === 'req-respan-turn'), `the per-turn settle\n${logs}`)).provider, 'respan');
+    const seenBefore = [rs.seen.length, an.seen.length, or.seen.length];
+    const unturned = await post(inboundPort, '/v1/messages', turnReq, { 'x-request-id': 'req-respan-turn-nobeta' });
+    assert.equal(unturned.status, 200, unturned.body);
+    const noBetaSettle = await waitFor(() => hp.settles.find((s) => s.request_id === 'req-respan-turn-nobeta'), `the no-beta per-turn settle\n${logs}`);
+    assert.equal(noBetaSettle.provider, 'openrouter');
+    assert.deepEqual(noBetaSettle.trace?.route?.skipped?.map((s) => [s.provider, s.reason]), [['respan', 'unsupported_message_field'], ['anthropic', 'unsupported_message_field']]);
+    assert.deepEqual([rs.seen.length, an.seen.length, or.seen.length], [seenBefore[0], seenBefore[1], seenBefore[2] + 1]);
+
     // 4. Respan refuses (403, its answer to a bad key): Anthropic serves the
     // same request with its own key and without Respan's field.
     rs.setMode(403);
@@ -307,10 +327,10 @@ test('Respan serves Claude on the Messages wire ahead of Anthropic; Anthropic an
     an.setMode(529);
     const third = await post(inboundPort, '/v1/messages', REQ(), { 'x-request-id': 'req-openrouter' });
     assert.equal(third.status, 200, third.body);
-    assert.equal(or.seen.length, 1);
-    assert.equal(or.seen[0].headers.authorization, 'Bearer or-test-key');
-    assert.equal(or.seen[0].headers['x-api-key'], undefined);
-    assert.equal('disable_log' in or.seen[0].body, false);
+    assert.equal(or.seen.length, 2);
+    assert.equal(or.seen.at(-1).headers.authorization, 'Bearer or-test-key');
+    assert.equal(or.seen.at(-1).headers['x-api-key'], undefined);
+    assert.equal('disable_log' in or.seen.at(-1).body, false);
     const thirdSettle = await waitFor(() => hp.settles.find((s) => s.request_id === 'req-openrouter'), `the OpenRouter settle\n${logs}`);
     assert.equal(thirdSettle.provider, 'openrouter');
     assert.deepEqual(thirdSettle.trace?.route?.failed?.map((f) => [f.provider, f.status]), [['respan', 403], ['anthropic', 529]]);
