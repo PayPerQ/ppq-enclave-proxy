@@ -401,7 +401,9 @@ function startModeration(auth, routed, body, dialect) {
   if (!policy) return null;
   const run = runModeration({ policy, body, dialect, moderators, cache: moderationCache }).then((result) => {
     const report = moderationReport(result) ?? null;
-    counters.moderation(report);
+    // The cache and timing counts feed the /health aggregates only; they are
+    // not on the report that leaves with the settle.
+    if (report) counters.moderation({ ...report, cache_hits: result.cache_hits, latency_ms: result.latency_ms });
     return report;
   });
   return { policy, run };

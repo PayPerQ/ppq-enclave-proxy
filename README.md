@@ -790,8 +790,15 @@ the failure report when nothing settles), rebuilt member by member at the
 boundary (`moderation/run.mjs`, `moderationReport`): the lab, the moderator,
 the mode, a status from a fixed list, `flagged` and `blocked` booleans, the
 moderator's category names in a fixed shape with a score from 0 to 1 each
-(four decimals), the highest-scoring category, and counts (parts, characters,
-cache hits, milliseconds). No text, no excerpt, no hash of the text.
+(four decimals), the highest-scoring category, and two counts (how many
+parts were screened and their total characters). No text, no excerpt, no
+hash of the text. Cache hits and timing are not reported per request; they
+are summed on `/health`.
+
+The scores are not the text and do not reconstruct it. They are a function
+of it, though: someone who already holds a guess of the exact text screened
+can score that guess and compare. That is the limit of this exception, and
+why the scores are disclosed as derived from content.
 
 **What it does.** In `observe`, nothing to the request: screening runs beside
 it and the request is never delayed or refused. In `enforce`, the enclave

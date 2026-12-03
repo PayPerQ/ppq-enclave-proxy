@@ -162,7 +162,9 @@ export function moderationReport(result) {
     }
     if (n > 0) out.scores = scores;
   }
-  for (const [key, max] of [['parts', 64], ['chars', 10_000_000], ['cache_hits', 64], ['latency_ms', 600_000]]) {
+  // `cache_hits` and `latency_ms` stay inside (aggregated on /health): per
+  // request they would say that a part repeats text screened earlier.
+  for (const [key, max] of [['parts', 64], ['chars', 10_000_000]]) {
     const v = count(result[key], max);
     if (v !== undefined) out[key] = v;
   }

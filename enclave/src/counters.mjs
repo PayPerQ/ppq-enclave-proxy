@@ -175,7 +175,7 @@ export function createCounters() {
         settle: { queued, permanent_failures: c.settle_permanent_failures },
       };
     },
-    /** One moderation result as it left the enclave (moderation/run.mjs moderationReport). */
+    /** One moderation result: the report that left the enclave plus the run's cache and timing counts. */
     moderation(result) {
       if (!result || typeof result !== 'object') return;
       const m = c.moderation;

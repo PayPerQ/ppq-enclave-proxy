@@ -340,8 +340,11 @@ test('moderationReport rebuilds a result member by member and drops everything e
   assert.deepEqual(out, {
     lab: 'openai', moderator: 'openai-moderation', mode: 'observe', status: 'ok',
     flagged: true, top_category: 'illicit', scores: { illicit: 0.9346 },
-    parts: 2, chars: 120, cache_hits: 1, latency_ms: 40,
+    parts: 2, chars: 120,
   });
+  // The cache and timing counts never leave per request.
+  assert.equal('cache_hits' in out, false);
+  assert.equal('latency_ms' in out, false);
   // An unknown moderator, a lab it may not receive, an unknown mode or status: nothing.
   assert.equal(moderationReport({ lab: 'openai', moderator: 'other', mode: 'observe', status: 'ok' }), undefined);
   assert.equal(moderationReport({ lab: 'anthropic', moderator: 'openai-moderation', mode: 'observe', status: 'ok' }), undefined);

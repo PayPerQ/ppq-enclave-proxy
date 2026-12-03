@@ -209,8 +209,8 @@ test('lab moderation: observe rides the settle, enforce refuses, other labs are 
     const chatSettle = await settleOf('req-observe-chat');
     assert.equal(chatSettle.provider, 'openai');
     assert.deepEqual(
-      { ...chatSettle.moderation, latency_ms: undefined, scores: undefined },
-      { lab: 'openai', moderator: 'openai-moderation', mode: 'observe', status: 'ok', flagged: false, top_category: 'illicit', parts: 2, chars: 'You are a helpful assistant.'.length + 'ping'.length, cache_hits: 0, latency_ms: undefined, scores: undefined },
+      { ...chatSettle.moderation, scores: undefined },
+      { lab: 'openai', moderator: 'openai-moderation', mode: 'observe', status: 'ok', flagged: false, top_category: 'illicit', parts: 2, chars: 'You are a helpful assistant.'.length + 'ping'.length, scores: undefined },
     );
     assert.equal(chatSettle.moderation.scores.illicit, 0.002);
     assert.equal(oai.moderations.length, 2, 'system prompt and the user message, one call each');
@@ -227,7 +227,10 @@ test('lab moderation: observe rides the settle, enforce refuses, other labs are 
       messages: [{ role: 'system', content: 'You are a helpful assistant.' }, { role: 'user', content: 'ping' }],
     }, { 'x-request-id': 'req-observe-cached' });
     assert.equal(again.status, 200, again.body);
-    assert.equal((await settleOf('req-observe-cached')).moderation.cache_hits, 2);
+    const cachedSettle = await settleOf('req-observe-cached');
+    assert.equal(cachedSettle.moderation.status, 'ok');
+    assert.equal('cache_hits' in cachedSettle.moderation, false, 'a cache hit is not reported per request');
+    assert.equal('latency_ms' in cachedSettle.moderation, false);
     assert.equal(oai.moderations.length, 2, 'no new moderation call');
 
     // ── observe, a flagged request is still served.
@@ -329,6 +332,7 @@ test('lab moderation: observe rides the settle, enforce refuses, other labs are 
     assert.ok(health.moderation.runs >= 7, JSON.stringify(health.moderation));
     assert.equal(health.moderation.blocked, 3);
     assert.ok(health.moderation.by_mode.observe >= 3);
+    assert.ok(health.moderation.cache_hits >= 2, 'cache hits are counted in aggregate only');
   } finally {
     child.kill('SIGKILL');
     await Promise.all([hp.server, or.server, oai.server].map((s) => new Promise((r) => { s.closeAllConnections?.(); s.close(r); })));
