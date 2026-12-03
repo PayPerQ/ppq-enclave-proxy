@@ -18,18 +18,17 @@
     "",
     "History lives in PUBLISHED_PCR.md, deliberately not duplicated here."
   ],
-  "updated": "2026-12-01",
+  "updated": "2026-12-03",
   "current": {
-    "version": "v0.92.0",
-    "date": "2026-12-01",
-    "source_commit": "f7a6fb8",
-    "pcr0": "e1ed90b20c1cda1dfdbad4f52b567bdffc25bdce1831e8c7569e45e5aacd261dc97c99b7947433f2fabdda3ae30c5fa3",
+    "version": "v0.93.0",
+    "date": "2026-12-03",
+    "source_commit": "cc3d271",
+    "pcr0": "fa3087e5637a43c5ab9958cbb43e599d3fcef5ed7468227544bb52668402d4da106f3ebf6d432e8ead97836620fc2778",
     "pcr1": "4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493",
-    "pcr2": "4cf00851d1cc968ecb0afd892758a261f20d74a3121e0b3d9307f2f6082c71da796d21c8fffe0cee9459a67c39e45a56"
+    "pcr2": "821daf58c0bfbcef50aa8e7250d93bd7ecb7aa0723ae57214f9f37ab259bad0868eae4934a6cd7b2da9d90f794d2ff54"
   },
   "accepted_pcr0": [
-    "fa3087e5637a43c5ab9958cbb43e599d3fcef5ed7468227544bb52668402d4da106f3ebf6d432e8ead97836620fc2778",
-    "e1ed90b20c1cda1dfdbad4f52b567bdffc25bdce1831e8c7569e45e5aacd261dc97c99b7947433f2fabdda3ae30c5fa3"
+    "fa3087e5637a43c5ab9958cbb43e599d3fcef5ed7468227544bb52668402d4da106f3ebf6d432e8ead97836620fc2778"
   ],
   "provenance": {
     "repo": "PayPerQ/ppq-enclave-proxy",
