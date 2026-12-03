@@ -78,6 +78,7 @@ export OPENROUTER_KEY_CIPHERTEXT="$(p openrouter-key-ciphertext)" OPENROUTER_KEY
   DEEPGRAM_KEY_CIPHERTEXT="$(p deepgram-key-ciphertext 2>/dev/null || true)" DEEPGRAM_KEY_PLAINTEXT="$(p deepgram-key 2>/dev/null || true)" \
   ELEVENLABS_KEY_CIPHERTEXT="$(p elevenlabs-key-ciphertext 2>/dev/null || true)" ELEVENLABS_KEY_PLAINTEXT="$(p elevenlabs-key 2>/dev/null || true)" \
   ABLITERATION_KEY_CIPHERTEXT="$(p abliteration-key-ciphertext 2>/dev/null || true)" ABLITERATION_KEY_PLAINTEXT="$(p abliteration-key 2>/dev/null || true)" \
+  RESPAN_KEY_CIPHERTEXT="$(p respan-key-ciphertext 2>/dev/null || true)" RESPAN_KEY_PLAINTEXT="$(p respan-key 2>/dev/null || true)" \
   ENCLAVE_SETTLE_SECRET="$(p settle-secret)" SAFETY_IDENTIFIER_SECRET="$(p safety-identifier)" \
   ACME_STORE_KEY_ID="$(cfg acme_store_key_id)" ACME_DOMAIN="$(cfg acme_domain)" ACME_DIRECTORY="$(cfg acme_directory)" \
   ENCLAVE_WORKERS="$(cfg workers)" SETTLE_HOST="$(cfg settle_host)" REGION="$REGION" ENCLAVE_CID="$ENCLAVE_CID" \

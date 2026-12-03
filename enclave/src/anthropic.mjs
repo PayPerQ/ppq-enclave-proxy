@@ -452,7 +452,7 @@ export function toMessagesRequest(projected) {
   }
 
   if (thinkingBudget > 0) {
-    if (ADAPTIVE_ONLY_THINKING.has(body.model)) {
+    if (ADAPTIVE_ONLY_THINKING.has(anthropicModelKey(body.model))) {
       // These reject an explicit budget; express the same intent as effort.
       body.thinking = { type: 'adaptive' };
       body.output_config = {
@@ -564,6 +564,27 @@ export function toMessagesRequest(projected) {
 }
 
 /**
+ * Anthropic's own id for a wire model. Respan's rows name the upstream in the
+ * id (`anthropic/claude-opus-5-5`, upstreamBinding.mjs); the per-model rules
+ * here are keyed by Anthropic's id, so the prefix is dropped before a lookup.
+ */
+export function anthropicModelKey(model) {
+  return typeof model === 'string' && model.startsWith('anthropic/') ? model.slice('anthropic/'.length) : model;
+}
+
+/**
+ * Fields a provider on the Messages wire takes beyond Anthropic's own, set by
+ * the enclave and never by the caller (the projection has already dropped
+ * anything the caller sent under these names). Respan: `disable_log`, its
+ * per-request switch for storing the request and the answer (probed
+ * 2026-12-03, horse-power #1462). Returns the body it was given.
+ */
+export function applyAnthropicWireParameters(body, provider) {
+  if (provider === 'respan') body.disable_log = true;
+  return body;
+}
+
+/**
  * Build the outbound /v1/messages request for an anthropic candidate, or a
  * skip reason — the anthropic twin of buildDirectRequest/buildBedrockRequest.
  *
@@ -590,7 +611,7 @@ export function buildAnthropicRequest({ candidate, basePayload, ports, keys }) {
   const translated = toMessagesRequest(projected);
   if (translated.skip) return translated;
 
-  const bodyStr = JSON.stringify(translated.body);
+  const bodyStr = JSON.stringify(applyAnthropicWireParameters(translated.body, candidate.provider));
   // No anthropic-beta header: per Anthropic's context-windows doc, 1M
   // context is the DEFAULT on every model that has it ("you don't need a
   // beta header") and the old context-1m-2025-08-07 beta is retired.

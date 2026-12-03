@@ -21,7 +21,8 @@
  */
 import { loadTokenizer, measureInput, TOKENIZE_SLICE_CHARS } from './inputEstimate.mjs';
 import { ERROR_CODES } from './errorReport.mjs';
-import { projectAllowedFields } from './eligibility.mjs';
+import { ANTHROPIC_WIRE_PROVIDERS, projectAllowedFields } from './eligibility.mjs';
+import { applyAnthropicWireParameters } from './anthropic.mjs';
 import { messagesToResponsesRequest, ResponsesToMessagesSse, ResponsesJsonToMessages } from './responsesMessages.mjs';
 import { messagesToChatRequest, ChatToMessagesSse, ChatJsonToMessages } from './chatMessages.mjs';
 import { buildMessagesChatBody, MESSAGES_CHAT_TRANSLATED_PROVIDERS } from './upstreams.mjs';
@@ -584,7 +585,9 @@ export function applyMessagesToolStrip(body) {
  */
 export function anthropicFirstPartyId(resolvedModel, upstreams) {
   const direct = (Array.isArray(upstreams) ? upstreams : []).find(
-    (u) => isPlainRecord(u) && u.api_style === 'anthropic' && typeof u.upstream_model === 'string' && u.upstream_model,
+    // Anthropic's own candidate only: another provider on the same wire
+    // (Respan) carries a wire id that is not Anthropic's.
+    (u) => isPlainRecord(u) && u.provider === 'anthropic' && u.api_style === 'anthropic' && typeof u.upstream_model === 'string' && u.upstream_model,
   );
   if (direct) return direct.upstream_model;
   const slug = typeof resolvedModel === 'string' ? resolvedModel.trim() : '';
@@ -708,7 +711,8 @@ export const MESSAGES_DIALECT = Object.freeze({
   // the chat wire is the one this enclave speaks to it, and until it was
   // listed here a Messages request for an `abliteration/*` model never tried
   // it and went to Venice.
-  directProviders: new Set(['fireworks', 'openai', 'azure', 'anthropic', 'venice', 'abliteration']),
+  // Respan (horse-power #1462) speaks this dialect natively, as Anthropic does.
+  directProviders: new Set(['fireworks', 'openai', 'azure', 'anthropic', 'respan', 'venice', 'abliteration']),
   // The gate and projection this dialect's direct attempt uses (the relay is
   // dialect-generic since horse-power #1156): the shared chat/messages gate
   // under its /messages rules, then the Messages allowlist projection — sent
@@ -729,7 +733,10 @@ export const MESSAGES_DIALECT = Object.freeze({
       return buildMessagesChatBody(chat.payload, candidate);
     }
     // Azure OpenAI (ppq-foundry) is the same Responses translation.
-    if (row.provider !== 'openai' && row.provider !== 'azure') return { body: projected };
+    if (row.provider !== 'openai' && row.provider !== 'azure') {
+      // A copy when a field is added: `projected` may share the caller's body.
+      return { body: row.provider === 'respan' ? applyAnthropicWireParameters({ ...projected }, row.provider) : projected };
+    }
     const translated = messagesToResponsesRequest(projected);
     if (translated.skip) return translated;
     // A `-pro` row (horse-power #1156): the row's reasoning mode on the wire.
@@ -755,7 +762,7 @@ export const MESSAGES_DIALECT = Object.freeze({
     if (provider === 'openai' || provider === 'azure') {
       return typeof chatPath === 'string' && /\/responses$/.test(chatPath) ? chatPath : null;
     }
-    if (provider === 'anthropic') {
+    if (ANTHROPIC_WIRE_PROVIDERS.has(provider)) {
       return typeof chatPath === 'string' && /\/v1\/messages$/.test(chatPath) ? chatPath : null;
     }
     // Translated to the chat wire: the candidate's own chat path.
@@ -790,7 +797,7 @@ export const MESSAGES_DIALECT = Object.freeze({
   directRewriter: (chosen) =>
     chosen.provider === 'openai' ||
     chosen.provider === 'azure' ||
-    chosen.provider === 'anthropic' ||
+    ANTHROPIC_WIRE_PROVIDERS.has(chosen.provider) ||
     MESSAGES_CHAT_TRANSLATED_PROVIDERS.has(chosen.provider)
       ? new ModelKeyRewriter(chosen.upstreamModel, chosen.orSlug)
       : directResponseRewriter(chosen.upstreamModel, chosen.orSlug),

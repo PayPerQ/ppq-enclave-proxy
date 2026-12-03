@@ -665,6 +665,13 @@ export const OPENAI_HOST = 'api.openai.com';
 export const ABLITERATION_HOST = 'api.abliteration.ai';
 
 /**
+ * Respan's gateway (horse-power #1462): Anthropic's Messages API with an
+ * `x-api-key` (anthropic.mjs buildAnthropicRequest). Keep in sync with
+ * scripts/run-host.sh and boot.sh RESPAN_VSOCK_PORT.
+ */
+export const RESPAN_HOST = 'gateway.respan.ai';
+
+/**
  * Shape one direct-provider request from the caller's OpenAI-style payload:
  * eligibility check, allowed-field projection, provider-specific parameter
  * fixes, and the TLS-tunnel connection options. `affinity` (optional) is the

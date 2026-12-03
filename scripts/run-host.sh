@@ -43,6 +43,7 @@ allowlist:
   - {address: api.deepgram.com, port: 443}
   - {address: api.elevenlabs.io, port: 443}
   - {address: api.abliteration.ai, port: 443}
+  - {address: gateway.respan.ai, port: 443}
   - {address: aiplatform.googleapis.com, port: 443}
   - {address: oauth2.googleapis.com, port: 443}
   - {address: inference.tinfoil.sh, port: 443}
@@ -108,6 +109,10 @@ PROXIES=(
   # OPERATIONS.md ("Outbound tunnels and their worker counts") has the
   # symptoms of this being too low and how to raise it.
   "9462 api.abliteration.ai 256"
+  # Respan gateway (horse-power #1462): Claude models on the Messages wire.
+  # Port 9463 = boot.sh RESPAN_VSOCK_PORT. 256 workers to start, for the same
+  # TasksMax reason as above; raise it with the traffic share (OPERATIONS.md).
+  "9463 gateway.respan.ai 256"
   # Vertex direct (Phase 5): inference, plus Google's OAuth token endpoint (the
   # enclave mints its own access tokens from the provisioned SA key).
   "9449 aiplatform.googleapis.com ${VSOCK_WORKERS}"

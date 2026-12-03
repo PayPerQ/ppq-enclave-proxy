@@ -80,8 +80,9 @@ and holds no key that could open them.
   learn your IP".
 
 **What this does NOT protect.** The upstream model provider (OpenRouter,
-Anthropic, Fireworks, Fireworks on Microsoft Foundry, Venice, Abliteration AI,
-Google Vertex, AWS Bedrock, OpenAI, Azure OpenAI) receives plaintext;
+Anthropic, Respan, Fireworks, Fireworks on Microsoft Foundry, Venice,
+Abliteration AI, Google Vertex, AWS Bedrock, OpenAI, Azure OpenAI) receives
+plaintext;
 it must, to run inference. The guarantee is *"PayPerQ is blind,"* not
 end-to-end secrecy from every party. The exception is the `private/*` models,
 which run inside Tinfoil's confidential VMs: for those the provider is blind
@@ -196,7 +197,8 @@ keys (see the table under [Verifying the enclave](#verifying-the-enclave)).
   inside the enclave against the real hostname; the proxy forwards bytes and
   can only choose *whether* a connection happens, never read it. The allow-list
   is written by `scripts/run-host.sh`: `openrouter.ai`, `api.fireworks.ai`,
-  `api.anthropic.com`, `api.venice.ai`, `api.abliteration.ai`,
+  `api.anthropic.com`, `gateway.respan.ai` (Respan's gateway to Anthropic's
+  Messages API), `api.venice.ai`, `api.abliteration.ai`,
   `ppq-foundry.services.ai.azure.com`
   (Fireworks on Microsoft Foundry, and Azure OpenAI deployments on the same
   resource), `api.openai.com` (OpenAI first-party, the
@@ -432,7 +434,7 @@ worth knowing when reading it:
 
 | Field | Meaning |
 |---|---|
-| `key_sources` | per provider (`openrouter`, `fireworks`, `anthropic`, `vertex`, `tinfoil`, `venice`, `foundry`, `openai`, `deepgram`, `elevenlabs`, `abliteration`): `kms` (attestation-gated), `init-plaintext`, `init-plaintext-after-kms-failure`, `kms-failed`, or `absent` |
+| `key_sources` | per provider (`openrouter`, `fireworks`, `anthropic`, `vertex`, `tinfoil`, `venice`, `foundry`, `openai`, `deepgram`, `elevenlabs`, `abliteration`, `respan`): `kms` (attestation-gated), `init-plaintext`, `init-plaintext-after-kms-failure`, `kms-failed`, or `absent` |
 | `acme_store` | the sealed store's boot round-trip: `ok`, `failed`, or `absent` |
 | `acme_certificates` | the served certificate(s) and their `not_after` |
 | `acme_renewal` | `mode` (`dns01-ci` or in-enclave `alpn`), whether this box is the renewal `authority`, and `ci_endpoint` (whether the CI endpoints are enabled) |
@@ -560,7 +562,9 @@ property is demonstrated rather than claimed. Other flags: `--host`, `--model`,
 
 Prevention, as opposed to evidence, is the family binding in
 `enclave/src/upstreamBinding.mjs`: a coarse map measured into PCR0 under which
-`anthropic/*` may only reach `api.anthropic.com`, `openai/*` only the three
+`anthropic/*` may only reach `api.anthropic.com` or `gateway.respan.ai` (and
+the latter only under a wire id that names Anthropic as the upstream, so the
+gateway cannot choose another), `openai/*` only the three
 Bedrock endpoints, `api.openai.com` and `ppq-foundry.services.ai.azure.com`
 (Azure OpenAI), `google/*` only `aiplatform.googleapis.com`, `venice/*`
 only `api.venice.ai`, `abliteration/*` only `api.abliteration.ai` and

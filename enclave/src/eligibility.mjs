@@ -697,6 +697,16 @@ export function isZdrRow(row) {
 export const FIREWORKS_WIRE_PROVIDERS = new Set(['fireworks', 'foundry']);
 
 /**
+ * Direct providers that speak Anthropic's Messages API (`api_style:
+ * 'anthropic'`), so the rules written for that wire hold for each of them:
+ * message-level `cache_control` and assistant reasoning parts are kept for
+ * the translator, and /v1/messages is sent as is. `respan` is Respan's
+ * gateway serving the same Claude models on the same wire (horse-power
+ * #1462). Mirror of hp types.ts ANTHROPIC_WIRE_PROVIDERS.
+ */
+export const ANTHROPIC_WIRE_PROVIDERS = new Set(['anthropic', 'respan']);
+
+/**
  * Direct providers OpenRouter routes to under `provider.data_collection:
  * 'deny'` (verified per provider with an `only` pin, 2026-11-12), so the
  * direct row may absorb that member (#436). A ZDR row qualifies without being
@@ -727,6 +737,9 @@ export const DATA_COLLECTION_DENY_PROVIDERS = new Set([
 export const IMAGE_DIRECT_PROVIDERS = new Set([
   'vertex',
   'anthropic',
+  // Respan (horse-power #1462): the same Messages wire and image blocks as
+  // the row above. Row-gated. Mirror of hp.
+  'respan',
   'bedrock',
   'venice',
   // Abliteration AI (horse-power #1371): png, jpeg and webp data URIs accepted
@@ -815,6 +828,9 @@ const OPENROUTER_PROVIDER_REFS = {
   azure: ['azure', 'microsoft'],
   // Not an OpenRouter provider; listed so an `ignore` naming it keeps off it.
   abliteration: ['abliteration', 'abliteration-ai'],
+  // Respan's gateway pinned to Anthropic first-party (horse-power #1462): a
+  // caller ignoring `anthropic` is kept off it too.
+  respan: ['respan', 'anthropic'],
 };
 
 /**
@@ -845,6 +861,12 @@ const OPENROUTER_PROVIDER_PIN_REFS = {
   // Azure OpenAI on ppq-foundry IS what OpenRouter's `azure` provider serves.
   azure: ['azure'],
   abliteration: ['abliteration', 'abliteration-ai'],
+  // Respan's gateway pinned to Anthropic first-party (horse-power #1462): the
+  // same inference a pin on `anthropic` asks for, as a Foundry row is for
+  // `fireworks`. The Claude preference routing.mjs sets (`order:
+  // ['anthropic', ...]`) is judged here too, so without the alias no Claude
+  // request would reach this row.
+  respan: ['respan', 'anthropic'],
 };
 
 /** Lowercase, drop an endpoint variant (`fireworks/fast` → `fireworks`), spaces → dashes. */
@@ -1199,7 +1221,7 @@ export function evaluateDirectEligibility({ payload, path, modelSuffixes, row })
       // that speaks the message-level `reasoning_content` field instead, drawing
       // a schema 400 (a burned attempt + a false allowlist-drift alarm) ahead of
       // the clean OpenRouter bail those rows take today. Assistant turns only.
-      const allowReasoningParts = message.role === 'assistant' && row?.provider === 'anthropic';
+      const allowReasoningParts = message.role === 'assistant' && ANTHROPIC_WIRE_PROVIDERS.has(row?.provider);
       // Fireworks-stack rows take a narrower media set than the shared
       // validator clears (see FIREWORKS_IMAGE_MEDIA_TYPES).
       const imageMediaTypes =
@@ -1731,7 +1753,7 @@ export function projectAllowedFields(payload, row, path = '/chat/completions') {
     // payload's nested objects, which the OpenRouter fallback still sends.
     // Message-level cache_control: kept for anthropic rows (translator
     // attaches to the last block), stripped elsewhere. Mirror of hp.
-    const keepCacheControl = row.provider === 'anthropic';
+    const keepCacheControl = ANTHROPIC_WIRE_PROVIDERS.has(row.provider);
     if (Array.isArray(body.messages)) {
       const needsRewrite = body.messages.some(
         (m) =>
