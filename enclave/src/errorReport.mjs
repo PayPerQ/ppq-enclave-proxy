@@ -29,6 +29,7 @@
  */
 
 import { sanitizeTrace } from './trace.mjs';
+import { moderationReport } from './moderation/run.mjs';
 
 export const ERROR_CODES = Object.freeze({
   /** Sealed request could not be opened or parsed (EHBP header with no body). */
@@ -115,6 +116,13 @@ export const ERROR_CODES = Object.freeze({
    * failure (piiFailureReason); the text it was asked about never appears.
    */
   PII_DETECTOR_FAILED: 'pii_detector_failed',
+  /**
+   * Lab moderation (horse-power ADR 0005): a policy in `enforce` and the
+   * moderator scored the request at or over one of its thresholds, so it was
+   * refused before any upstream. The report carries the verdict as
+   * `moderation` (moderation/run.mjs): scores and closed tokens, never text.
+   */
+  MODERATION_BLOCKED: 'moderation_blocked',
 });
 
 /**
@@ -173,6 +181,8 @@ const ENCLAVE_REQUEST_ID_RE = /^enc-\d{10,}-[a-z0-9]{1,12}$/;
 
 /** An errno / Node error code (ECONNRESET, ERR_TLS_CERT_ALTNAME_INVALID) or one of passthrough.mjs's own tokens. */
 const REASON_RE = /^[A-Z][A-Z0-9_]{1,40}$/;
+/** A request field name: the shape directOnly.mjs echoes in a refusal. */
+const FIELD_RE = /^[A-Za-z0-9_.\-]{1,64}$/;
 
 /**
  * The per-request settlement id this enclave mints with randomUUID(). Lets the
@@ -232,6 +242,14 @@ export function buildErrorReport(code, fields = {}) {
   // the socket was a pooled one, and how many attempts were made. Tokens and
   // small integers only — the message that produced them never leaves.
   if (typeof fields.reason === 'string' && REASON_RE.test(fields.reason)) body.reason = fields.reason;
+  // The request field a refusal was about (directOnly.mjs
+  // refusalReasonForProvider): a NAME, shaped like one, never a value.
+  if (typeof fields.field === 'string' && FIELD_RE.test(fields.field)) body.field = fields.field;
+  // The upstream's own error code and the parameter it named, when a
+  // provider's error envelope was read (directFailureBody.mjs): identifiers,
+  // shaped like them, never the message.
+  if (typeof fields.upstream_code === 'string' && FIELD_RE.test(fields.upstream_code)) body.upstream_code = fields.upstream_code;
+  if (typeof fields.upstream_param === 'string' && FIELD_RE.test(fields.upstream_param)) body.upstream_param = fields.upstream_param;
   if (typeof fields.reused_socket === 'boolean') body.reused_socket = fields.reused_socket;
   if (Number.isInteger(fields.attempts) && fields.attempts >= 1 && fields.attempts <= 9) body.attempts = fields.attempts;
   // Detector calls this request spent with no settle to bill them:
@@ -244,6 +262,10 @@ export function buildErrorReport(code, fields = {}) {
     const tokens = fields.pii_redaction_input_tokens;
     if (Number.isInteger(tokens) && tokens >= 0 && tokens <= 10_000_000) body.pii_redaction_input_tokens = tokens;
   }
+  // The moderation verdict (moderation/run.mjs), rebuilt member by member
+  // here rather than trusted: numbers, booleans and closed tokens only.
+  const moderation = moderationReport(fields.moderation);
+  if (moderation) body.moderation = moderation;
   // The request trace (trace.mjs), when the failure happened late enough for
   // one to exist. Re-sanitized here rather than trusted: this function is the
   // containment boundary for the whole report, so it does not rely on the

@@ -72,6 +72,18 @@ export function createCounters() {
       unbilled_calls: 0,
       unbilled_input_tokens: 0,
     },
+    // Lab moderation (moderation/run.mjs). Counts only: never a category
+    // beyond the moderator's own names, never text.
+    moderation: {
+      runs: 0,
+      by_status: Object.create(null),
+      by_mode: Object.create(null),
+      flagged: 0,
+      blocked: 0,
+      cache_hits: 0,
+      latency_ms_sum: 0,
+      latency_ms_max: 0,
+    },
   };
   return {
     /**
@@ -162,6 +174,25 @@ export function createCounters() {
         open_streams: c.open_streams,
         settle: { queued, permanent_failures: c.settle_permanent_failures },
       };
+    },
+    /** One moderation result: the report that left the enclave plus the run's cache and timing counts. */
+    moderation(result) {
+      if (!result || typeof result !== 'object') return;
+      const m = c.moderation;
+      m.runs += 1;
+      bump(m.by_status, result.status);
+      bump(m.by_mode, result.mode);
+      if (result.flagged === true) m.flagged += 1;
+      if (result.blocked === true) m.blocked += 1;
+      if (Number.isInteger(result.cache_hits) && result.cache_hits > 0) m.cache_hits += result.cache_hits;
+      if (Number.isInteger(result.latency_ms) && result.latency_ms >= 0) {
+        m.latency_ms_sum += result.latency_ms;
+        if (result.latency_ms > m.latency_ms_max) m.latency_ms_max = result.latency_ms;
+      }
+    },
+    /** The lab moderation counters, served beside `counters` on /health. */
+    moderationSnapshot() {
+      return { ...c.moderation, by_status: { ...c.moderation.by_status }, by_mode: { ...c.moderation.by_mode } };
     },
     /** The PII redaction counters, served beside `counters` on /health. */
     piiSnapshot() {

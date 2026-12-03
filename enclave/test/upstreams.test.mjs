@@ -487,6 +487,14 @@ test('a Fireworks-on-Foundry candidate rides its own tunnel with a Bearer key an
   assert.equal(buildDirectRequest({ candidate: foundry, basePayload, ports, keys: {} }).skip, 'no_tunnel_or_key');
 });
 
+test('candidateToRow: reasoning_off rides as reasoningOff only for a literal true (horse-power #1343)', () => {
+  assert.equal(candidateToRow({ ...fwCandidate, reasoning_off: true }).reasoningOff, true);
+  for (const v of [false, 'true', 1, null]) {
+    assert.equal('reasoningOff' in candidateToRow({ ...fwCandidate, reasoning_off: v }), false, String(v));
+  }
+  assert.equal('reasoningOff' in candidateToRow(fwCandidate), false);
+});
+
 test('candidateToRow: reasoning_mode pro rides as reasoningMode; anything else is dropped (horse-power #1156)', () => {
   const base = { provider: 'openai', upstream_model: 'gpt-6-astra', or_slug: 'openai/gpt-6-astra-pro', supports_tools: true };
   assert.equal(candidateToRow({ ...base, reasoning_mode: 'pro' }).reasoningMode, 'pro');
@@ -558,4 +566,58 @@ test('#459 Vertex sentinel goes on the FIRST call of a parallel batch only; a si
   assert.equal(applyVertexThoughtSignatureSentinel(unsigned), true);
   assert.equal(unsigned.messages[1].tool_calls[0].extra_content.google.thought_signature, VERTEX_SKIP_THOUGHT_SIGNATURE);
   assert.equal(unsigned.messages[1].tool_calls[1].extra_content, undefined, 'siblings untouched');
+});
+
+test('buildDirectRequest stamps Vertex metadata.safety_identifier from the credit id, and only on Vertex (hp #1376, #1412)', async () => {
+  const { buildDirectRequest } = await import('../src/upstreams.mjs');
+  const { computeSafetyIdentifier, computeVertexSafetyLabel } = await import('../src/routing.mjs');
+  const vertexCandidate = {
+    provider: 'vertex',
+    api_style: 'openai',
+    host: 'aiplatform.googleapis.com',
+    path: '/v1/projects/p/locations/global/endpoints/openapi/chat/completions',
+    key_ref: 'vertex',
+    upstream_model: 'google/gemini-4-carbon',
+    or_slug: 'google/gemini-4-carbon',
+    supports_tools: true,
+    tier: 'default',
+  };
+  const creditId = '00000000-0000-4000-8000-000000000000';
+  const payload = {
+    model: 'google/gemini-4-carbon',
+    messages: [{ role: 'user', content: 'hi' }],
+  };
+  const args = { candidate: vertexCandidate, basePayload: payload, ports: { 'aiplatform.googleapis.com': 9447 }, keys: { vertex: 'ya29.token' } };
+
+  const label = computeVertexSafetyLabel(creditId, 's3cret');
+  assert.match(label, /^[0-9a-f]{63}$/);
+  assert.ok(computeSafetyIdentifier(creditId, 's3cret').startsWith(label));
+
+  const v = buildDirectRequest({ ...args, creditId, safetySecret: 's3cret' });
+  assert.equal(v.skip, undefined);
+  assert.deepEqual(JSON.parse(v.bodyStr).metadata, { safety_identifier: label });
+  assert.equal('labels' in JSON.parse(v.bodyStr), false);
+
+  // A caller's own `labels` never reaches Vertex: the gate refuses the field.
+  const spoofed = buildDirectRequest({ ...args, basePayload: { ...payload, labels: { safety_identifier: 'x' } }, creditId, safetySecret: 's3cret' });
+  assert.equal(spoofed.skip, 'unsupported_field');
+  // Nor does a caller's `metadata` (every key would become a label).
+  const callerMeta = buildDirectRequest({ ...args, basePayload: { ...payload, metadata: { team: 'x' } }, creditId, safetySecret: '' });
+  assert.equal(callerMeta.skip, 'unsupported_field');
+
+  // No secret → no label.
+  const noSecret = buildDirectRequest({ ...args, creditId, safetySecret: '' });
+  assert.equal('metadata' in JSON.parse(noSecret.bodyStr), false);
+
+  // Another provider never gets it.
+  const fw = buildDirectRequest({
+    ...args,
+    candidate: { ...vertexCandidate, provider: 'fireworks', host: 'api.fireworks.ai', key_ref: 'fireworks' },
+    ports: { 'api.fireworks.ai': 9443 },
+    keys: { fireworks: 'fw' },
+    creditId,
+    safetySecret: 's3cret',
+  });
+  assert.equal(fw.skip, undefined);
+  assert.equal('metadata' in JSON.parse(fw.bodyStr), false);
 });

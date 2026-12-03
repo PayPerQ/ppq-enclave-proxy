@@ -50,7 +50,10 @@ const UNIVERSAL = 'openrouter.ai';
  */
 export const FAMILY_BINDINGS = Object.freeze({
   // Anthropic models go direct to Anthropic's Messages API, or via OpenRouter.
-  'anthropic/': ['api.anthropic.com'],
+  // `gateway.respan.ai` is Respan's gateway to the same API (horse-power
+  // #1462); FAMILY_HOST_PROVIDERS and the `respan` provider binding below hold
+  // it to model ids that name Anthropic as the upstream.
+  'anthropic/': ['api.anthropic.com', 'gateway.respan.ai'],
   // OpenAI frontier models are served from Bedrock's OpenAI-Responses surface
   // (bedrock-mantle), the only endpoint that carries them. Two regions are
   // provisioned, so both are legitimate.
@@ -63,6 +66,10 @@ export const FAMILY_BINDINGS = Object.freeze({
     // OpenAI first-party (horse-power #1156): the same models on OpenAI's own
     // Responses API, on our reseller project key.
     'api.openai.com',
+    // Azure OpenAI deployments on the ppq-foundry resource (provider `azure`):
+    // the same models on the Responses API. Must equal upstreams.mjs
+    // FOUNDRY_HOST.
+    'ppq-foundry.services.ai.azure.com',
   ],
   // Google models go direct to Vertex.
   'google/': ['aiplatform.googleapis.com'],
@@ -74,6 +81,47 @@ export const FAMILY_BINDINGS = Object.freeze({
   // is a measured change.
   'private/': ['inference.tinfoil.sh'],
   'venice/': ['api.venice.ai'],
+  // Abliteration AI's namespace goes to Abliteration AI and nowhere else,
+  // except the two models Venice also hosts (MODEL_BINDINGS above).
+  'abliteration/': ['api.abliteration.ai'],
+});
+
+/**
+ * Exact model ids whose hosts differ from their family's. Judged BEFORE the
+ * family map, and by equality, never by prefix: a rule that widens a family
+ * must name the ids it widens it for and nothing that merely starts like them.
+ *
+ * Two Abliteration AI models are also hosted by Venice, which is their
+ * fallback (horse-power #1371, abliterationSeed.ts): they are sourced from
+ * api.abliteration.ai and may fall back to api.venice.ai. Each has two ids:
+ *
+ *  - `abliteration/abliterated-model-large-*`, the id they are published
+ *    under. The `abliteration/` family alone would keep them off Venice.
+ *  - `venice/abliteration-abliterated-model-large-*`, the id they were FIRST
+ *    published under, which hp still accepts as an alias. The client's literal
+ *    is judged as well as hp's resolution (checkBindings), so without these
+ *    entries the `venice/` family would refuse api.abliteration.ai for every
+ *    caller still sending an old id.
+ *
+ * Every other `venice/` and `abliteration/` id keeps its family's single host.
+ * Keep in step with directOnly.mjs DIRECT_ONLY_MODELS.
+ */
+const ABLITERATION_THEN_VENICE = Object.freeze(['api.abliteration.ai', 'api.venice.ai']);
+export const MODEL_BINDINGS = Object.freeze({
+  'abliteration/abliterated-model-large-flash': ABLITERATION_THEN_VENICE,
+  'abliteration/abliterated-model-large-v2': ABLITERATION_THEN_VENICE,
+  'venice/abliteration-abliterated-model-large-flash': ABLITERATION_THEN_VENICE,
+  'venice/abliteration-abliterated-model-large-v2': ABLITERATION_THEN_VENICE,
+});
+
+/**
+ * Family -> host -> the only providers that may serve the family on that host.
+ * The Foundry host carries the Azure OpenAI deployments (`azure`) and the
+ * Fireworks and Grok deployments (`foundry`); only the first are OpenAI models.
+ */
+export const FAMILY_HOST_PROVIDERS = Object.freeze({
+  'openai/': Object.freeze({ 'ppq-foundry.services.ai.azure.com': Object.freeze(['azure']) }),
+  'anthropic/': Object.freeze({ 'gateway.respan.ai': Object.freeze(['respan']) }),
 });
 
 /**
@@ -94,9 +142,10 @@ export function bindingModelId(model) {
  *        resolved id (see checkBindings for why both are judged), never the
  *        namespace-less wire id
  * @param {string} host           the hostname the enclave would validate TLS against
+ * @param {string} [provider]     the candidate's provider (FAMILY_HOST_PROVIDERS)
  * @returns {{allowed: boolean, family?: string, permitted?: string[]}}
  */
-export function checkBinding(requestedModel, host) {
+export function checkBinding(requestedModel, host, provider) {
   if (typeof host !== 'string' || host.length === 0) {
     // No host to judge. The builder will skip this candidate for want of a
     // tunnel anyway; refusing here too would just double-report it.
@@ -106,12 +155,20 @@ export function checkBinding(requestedModel, host) {
   if (typeof requestedModel !== 'string') return { allowed: true };
 
   const model = bindingModelId(requestedModel);
+  if (Object.hasOwn(MODEL_BINDINGS, model)) {
+    const hosts = MODEL_BINDINGS[model];
+    const permitted = [...hosts, UNIVERSAL];
+    return { allowed: hosts.includes(host), family: model, permitted };
+  }
   for (const [family, hosts] of Object.entries(FAMILY_BINDINGS)) {
     if (!model.startsWith(family)) continue;
     const permitted = [...hosts, UNIVERSAL];
-    return hosts.includes(host)
-      ? { allowed: true, family, permitted }
-      : { allowed: false, family, permitted };
+    if (!hosts.includes(host)) return { allowed: false, family, permitted };
+    // A host shared with another provider's deployments is permitted for the
+    // family only through the provider that serves the family there.
+    const via = FAMILY_HOST_PROVIDERS[family]?.[host];
+    if (via && !via.includes(provider)) return { allowed: false, family, permitted };
+    return { allowed: true, family, permitted };
   }
   // No rule for this namespace: permit. See "deliberately minimal" above.
   return { allowed: true };
@@ -136,9 +193,9 @@ export function checkBinding(requestedModel, host) {
  * @param {string} host
  * @returns {{allowed: boolean, model?: string, family?: string, permitted?: string[]}}
  */
-export function checkBindings(ids, host) {
+export function checkBindings(ids, host, provider) {
   for (const id of ids) {
-    const r = checkBinding(id, host);
+    const r = checkBinding(id, host, provider);
     if (!r.allowed) return { ...r, model: id };
   }
   return { allowed: true };
@@ -206,7 +263,24 @@ export const PROVIDER_BINDINGS = Object.freeze({
     api_style: 'openai',
   }),
   venice: Object.freeze({ hosts: Object.freeze(['api.venice.ai']), key_ref: 'venice', api_style: 'openai' }),
+  abliteration: Object.freeze({
+    hosts: Object.freeze(['api.abliteration.ai']),
+    key_ref: 'abliteration',
+    api_style: 'openai',
+  }),
   anthropic: Object.freeze({ hosts: Object.freeze(['api.anthropic.com']), key_ref: 'anthropic', api_style: 'anthropic' }),
+  // Respan's gateway (horse-power #1462), on the Messages wire with its own
+  // key. The gateway chooses among upstreams for a bare model id and serves
+  // the named one for a prefixed id (probed 2026-12-03), so only ids that
+  // name Anthropic are accepted: the model family cannot be served from
+  // another provider behind the gateway. Another family is added by widening
+  // this pattern and FAMILY_BINDINGS together.
+  respan: Object.freeze({
+    hosts: Object.freeze(['gateway.respan.ai']),
+    key_ref: 'respan',
+    api_style: 'anthropic',
+    upstream_model: /^anthropic\/claude-[a-z0-9.-]+$/,
+  }),
   // SigV4 with the host-delivered STS credentials (bedrock.mjs reads the
   // holder, not UPSTREAM_KEYS); hp still names the ref, so it is still bound.
   bedrock: Object.freeze({
@@ -226,6 +300,17 @@ export const PROVIDER_BINDINGS = Object.freeze({
     hosts: Object.freeze(['api.openai.com']),
     key_ref: 'openai',
     api_style: 'openai-responses',
+  }),
+  // Azure OpenAI deployments on the same Foundry resource and key as
+  // `foundry`, but the Responses dialect: a separate provider so neither
+  // builder can be selected for the other's candidates.
+  azure: Object.freeze({
+    hosts: Object.freeze(['ppq-foundry.services.ai.azure.com']),
+    key_ref: 'foundry',
+    api_style: 'openai-responses',
+    // The resource also holds non-OpenAI deployments; this provider is only
+    // the OpenAI ones.
+    upstream_model: /^(gpt-|chatgpt-|o[0-9]|codex-)/,
   }),
   // The minted OAuth token (vertexAuth.mjs), resolved under this ref. Only the
   // global host has a tunnel; a regional `<loc>-aiplatform.googleapis.com`
@@ -249,6 +334,7 @@ export const PROVIDER_UNKNOWN = 'provider_unknown';
 export const PROVIDER_HOST_MISMATCH = 'provider_host_mismatch';
 export const PROVIDER_KEY_MISMATCH = 'provider_key_mismatch';
 export const PROVIDER_API_STYLE_MISMATCH = 'provider_api_style_mismatch';
+export const PROVIDER_MODEL_MISMATCH = 'provider_model_mismatch';
 
 /**
  * A candidate field as a short printable label for a reason, a log line or a
@@ -313,6 +399,17 @@ export function checkProviderBinding(candidate) {
       field: candidateLabel(apiStyle),
       expected: rule,
     };
+  }
+  if (rule.upstream_model) {
+    const upstream = candidate?.upstream_model;
+    if (typeof upstream !== 'string' || !rule.upstream_model.test(upstream)) {
+      return {
+        allowed: false,
+        reason: PROVIDER_MODEL_MISMATCH,
+        field: candidateLabel(upstream),
+        expected: rule,
+      };
+    }
   }
   return { allowed: true };
 }

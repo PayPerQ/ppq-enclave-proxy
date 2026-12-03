@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  canonicalizeReasoningObject,
   projectResponsesRequest,
   evaluateDirectEligibility,
   projectAllowedFields,
@@ -9,6 +10,10 @@ import {
   IMAGE_DIRECT_PROVIDERS,
   WEB_SEARCH_DIRECT_PROVIDERS,
   ZDR_DIRECT_PROVIDERS,
+  VERBOSITY_DIRECT_PROVIDERS,
+  RESPONSES_DIRECT_PROVIDERS,
+  ANTHROPIC_WIRE_PROVIDERS,
+  FIREWORKS_WIRE_PROVIDERS,
 } from '../src/eligibility.mjs';
 
 // ── free aliases must fail closed without hp's directive ────────────────────
@@ -220,6 +225,27 @@ test('translates the OpenRouter reasoning object; bails only unhonorable shapes'
     assert.equal(r.reason, 'unmappable_field');
     assert.equal(r.offendingField, member);
   }
+});
+
+test('reasoning enabled:false rides direct as effort none only on a reasoningOff row (hp #1343)', () => {
+  const p = (reasoning, extra = {}) => ({ model: 'moonshotai/kimi-k3', messages: msgs, stream: true, reasoning, ...extra });
+  const on = row({ reasoningOff: true });
+  assert.deepEqual(evalE(p({ enabled: false }), { row: on }), { eligible: true });
+  assert.deepEqual(evalE(p({ enabled: false, exclude: true }), { row: on }), { eligible: true });
+  const body = projectAllowedFields(p({ enabled: false }, { reasoning_effort: 'high' }), on);
+  assert.equal(body.reasoning_effort, 'none');
+  assert.equal('reasoning' in body, false);
+  // Contradictory with an effort or budget: still bails, flag or not.
+  for (const reasoning of [{ enabled: false, effort: 'high' }, { enabled: false, max_tokens: 4096 }]) {
+    assert.equal(evalE(p(reasoning), { row: on }).offendingField, 'reasoning.enabled');
+  }
+  // No flag (an hp that does not send it, or a row that 400s on none): today's bail.
+  for (const r of [row(), row({ reasoningOff: false }), row({ reasoningOff: 'true' })]) {
+    const res = evalE(p({ enabled: false }), { row: r });
+    assert.equal(res.reason, 'unmappable_field');
+    assert.equal(res.offendingField, 'reasoning.enabled');
+  }
+  assert.deepEqual(canonicalizeReasoningObject({ enabled: false }), { bailMember: 'reasoning.enabled' });
 });
 
 test('message reasoning echoes: reasoning_content rename on fireworks, drop elsewhere, never mutate', () => {
@@ -812,7 +838,7 @@ test('`cot_id` on a message is admitted and dropped at projection for every prov
 test('ZDR_DIRECT_PROVIDERS matches horse-power (services/directProviders/types.ts)', () => {
   // Pinned as a literal because this set drifting from hp is silent: the
   // request still gets an answer — a 400 from the wrong upstream.
-  assert.deepEqual([...ZDR_DIRECT_PROVIDERS].sort(), ['fireworks', 'foundry', 'venice']);
+  assert.deepEqual([...ZDR_DIRECT_PROVIDERS].sort(), ['azure', 'fireworks', 'foundry', 'venice']);
 });
 
 // ── Venice: native web search and image input (hp parity) ───────────────────
@@ -886,9 +912,13 @@ test('venice: a malformed tools value does not throw (CodeRabbit, #263)', () => 
 });
 
 test('provider sets match horse-power (services/directProviders/types.ts)', () => {
-  assert.deepEqual([...WEB_SEARCH_DIRECT_PROVIDERS].sort(), ['venice']);
-  assert.deepEqual([...IMAGE_DIRECT_PROVIDERS].sort(), ['anthropic', 'bedrock', 'fireworks', 'foundry', 'openai', 'venice', 'vertex']);
-  assert.deepEqual([...DATA_COLLECTION_DENY_PROVIDERS].sort(), ['anthropic', 'bedrock', 'fireworks', 'openai', 'vertex']);
+  assert.deepEqual([...WEB_SEARCH_DIRECT_PROVIDERS].sort(), ['abliteration', 'venice']);
+  assert.deepEqual([...IMAGE_DIRECT_PROVIDERS].sort(), ['abliteration', 'anthropic', 'azure', 'bedrock', 'fireworks', 'foundry', 'openai', 'respan', 'venice', 'vertex']);
+  assert.deepEqual([...DATA_COLLECTION_DENY_PROVIDERS].sort(), ['anthropic', 'azure', 'bedrock', 'fireworks', 'openai', 'vertex']);
+  assert.deepEqual([...VERBOSITY_DIRECT_PROVIDERS].sort(), ['azure', 'bedrock', 'openai']);
+  assert.deepEqual([...RESPONSES_DIRECT_PROVIDERS].sort(), ['azure', 'bedrock', 'openai']);
+  assert.deepEqual([...FIREWORKS_WIRE_PROVIDERS].sort(), ['fireworks', 'foundry']);
+  assert.deepEqual([...ANTHROPIC_WIRE_PROVIDERS].sort(), ['anthropic', 'respan']);
 });
 
 // ── provider object absorption (hp #969 parity + #1139 phase 3) ─────────────
@@ -912,6 +942,8 @@ test('provider.ignore: absorbed when it does not name the row provider, bails wh
     ['foundry', 'Fireworks'],
     ['openai', 'OpenAI'],
     ['openai', 'openai'],
+    ['azure', 'Azure'],
+    ['azure', 'microsoft'],
   ]) {
     assert.equal(evalE(p({ ignore: [entry] }), { row: row({ provider }) }).eligible, false, `${provider}/${entry}`);
   }
@@ -1034,13 +1066,26 @@ test('provider.data_collection is absorbed where OpenRouter itself serves the ro
     const r = evalE(p(provider), opts);
     assert.equal(r.eligible, false, label);
     assert.equal(r.reason, 'unsupported_field', label);
-    assert.equal(r.offendingField, 'provider', label);
+    // A single-route row names the member; every other row keeps `provider`.
+    assert.equal(r.offendingField, opts.row?.provider === 'venice' ? 'provider.data_collection' : 'provider', label);
   }
   // The messages dialect takes the same rule.
   assert.deepEqual(
     evaluateDirectEligibility({ payload: { model: 'moonshotai/kimi-k3', max_tokens: 10, messages: msgs, provider: { data_collection: 'deny' } }, path: '/messages', modelSuffixes: [], row: row() }),
     { eligible: true },
   );
+});
+
+test('provider.require_parameters=false is absorbed on abliteration and venice rows (hp #1339)', () => {
+  const tools = [{ type: 'function', function: { name: 'read', parameters: { type: 'object', properties: {} } } }];
+  for (const [model, r] of [
+    ['abliteration/abliterated-model-large-v2', row({ provider: 'abliteration', upstreamModelId: 'abliterated-model-large-v2' })],
+    ['venice/gemma-4-uncensored', row({ provider: 'venice', upstreamModelId: 'gemma-4-uncensored' })],
+  ]) {
+    const payload = { model, messages: msgs, max_tokens: 32768, stream: true, stream_options: { include_usage: true }, tools, tool_choice: 'auto', provider: { require_parameters: false } };
+    assert.deepEqual(evalE(payload, { row: r }), { eligible: true }, model);
+    assert.equal('provider' in projectAllowedFields(payload, r), false, model);
+  }
 });
 
 test('Ollama-client fields (options, keep_alive, think, num_gpu) and source_ip no longer cost the direct route (hp #1139 phase 3)', () => {
@@ -1089,6 +1134,35 @@ test("openai first-party: hp's own OpenAI-family preference is absorbed by an op
   // verbosity is honored on the openai row (same translator as bedrock).
   assert.deepEqual(evalE({ model: 'openai/gpt-5.5', messages: msgs, verbosity: 'low' }, { row: openai }), { eligible: true });
   assert.equal(projectAllowedFields({ model: 'openai/gpt-5.5', messages: msgs, verbosity: 'low' }, openai).verbosity, 'low');
+});
+
+test('azure (Azure OpenAI on ppq-foundry): absorbs an azure pin, refuses an openai pin, serves ZDR, verbosity and images', () => {
+  const azure = row({ provider: 'azure', upstreamModelId: 'gpt-5.5', supportsImageInput: true });
+  const p = (provider) => ({ model: 'openai/gpt-5.5', messages: msgs, provider });
+  assert.deepEqual(evalE(p({ order: ['azure', 'openai'], allow_fallbacks: true }), { row: azure }), { eligible: true });
+  assert.deepEqual(evalE(p({ only: ['Azure'] }), { row: azure }), { eligible: true });
+  assert.equal(evalE(p({ order: ['openai'] }), { row: azure }).eligible, false);
+  assert.equal(evalE(p({ order: ['microsoft'] }), { row: azure }).eligible, false, 'pin table is the slug only');
+  assert.equal(evalE(p({ ignore: ['azure'] }), { row: azure }).eligible, false);
+  assert.equal(evalE(p({ ignore: ['Microsoft'] }), { row: azure }).eligible, false);
+  assert.deepEqual(evalE(p({ ignore: ['amazon-bedrock'] }), { row: azure }), { eligible: true });
+  // ZDR: same resource and exemption as foundry.
+  assert.deepEqual(evalE(p({ zdr: true }), { row: azure }), { eligible: true });
+  assert.equal(evalE(p({ zdr: true }), { row: { ...azure, zdr: false } }).reason, 'zdr_requested');
+  assert.deepEqual(evalE(p({ data_collection: 'deny' }), { row: azure }), { eligible: true });
+  assert.deepEqual(evalE({ model: 'openai/gpt-5.5', messages: msgs, verbosity: 'low' }, { row: azure }), { eligible: true });
+  assert.deepEqual(evalE({ model: 'openai/gpt-5.5', messages: [imgMsg(IMG)] }, { row: azure }), { eligible: true });
+  assert.equal(evalE({ model: 'openai/gpt-5.5', messages: [imgMsg(IMG)] }, { row: { ...azure, supportsImageInput: false } }).eligible, false);
+  // Not the Fireworks wire: no json_schema.
+  assert.equal(
+    evalE({ model: 'openai/gpt-5.5', messages: msgs, response_format: { type: 'json_schema', json_schema: { name: 'x', schema: {} } } }, { row: azure }).eligible,
+    false,
+  );
+  // The Responses dialect.
+  assert.deepEqual(
+    evaluateDirectEligibility({ payload: { model: 'openai/gpt-5.5', stream: true, input: 'hi', max_output_tokens: 50 }, path: '/responses', modelSuffixes: [], row: azure }),
+    { eligible: true },
+  );
 });
 
 // ── the Responses dialect gate + pass-through projection (horse-power #1156) ──
@@ -1199,4 +1273,33 @@ test('Anthropic safeguards: admitted on /messages in its documented shape, dropp
   const cc = evalE({ model: 'm', messages: msgs, safeguards: SG });
   assert.equal(cc.reason, 'unsupported_field');
   assert.equal(cc.offendingField, 'safeguards');
+});
+
+test('provider.require_parameters=false is absorbed; true still bails (hp #1339)', () => {
+  const openai = row({ provider: 'openai', upstreamModelId: 'gpt-6.1-sol-pro' });
+  const p = (provider) => ({
+    model: 'openai/gpt-6.1-sol-pro',
+    messages: msgs,
+    max_tokens: 32768,
+    stream: true,
+    stream_options: { include_usage: true },
+    provider,
+  });
+  // The Numes agent's exact shape.
+  assert.deepEqual(evalE(p({ require_parameters: false }), { row: openai }), { eligible: true });
+  assert.equal('provider' in projectAllowedFields(p({ require_parameters: false }), openai), false);
+  // Beside other absorbable members.
+  assert.deepEqual(evalE(p({ require_parameters: false, data_collection: 'allow' }), { row: openai }), { eligible: true });
+  assert.deepEqual(evalE(p({ require_parameters: false, order: ['openai'], allow_fallbacks: true }), { row: openai }), { eligible: true });
+  for (const [label, provider] of [
+    ['true', { require_parameters: true }],
+    ['string', { require_parameters: 'false' }],
+    ['null', { require_parameters: null }],
+    ['false beside sort', { require_parameters: false, sort: 'price' }],
+    ['false beside a pin to another provider', { require_parameters: false, order: ['fireworks'] }],
+  ]) {
+    const r = evalE(p(provider), { row: openai });
+    assert.equal(r.eligible, false, label);
+    assert.equal(r.offendingField, 'provider', label);
+  }
 });

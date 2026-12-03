@@ -125,6 +125,45 @@ export const IGNORED_FIELDS = new Set([
 // until this mirror every opencode/codex request through the enclave bailed
 // `unsupported_field store` to OpenRouter. Deliberately NOT `thinking` or
 // `service_tier` (dropping either would change the answer or the tier).
+/**
+ * Direct providers for whose rows `thinking`, sent on the chat dialect, is
+ * taken off the caller's hands instead of refused.
+ *
+ * Everywhere else `thinking` on chat bails to OpenRouter, which carries it to
+ * a model that honours it. These providers' models exist on no other route
+ * (directOnly.mjs), so the bail was a refusal: one API customer's client sent
+ * it on every request for `abliteration/abliterated-model-large-v2` and was
+ * refused 20,732 times in a day (2026-11-26).
+ *
+ * What happens to it is the provider's business (upstreams.mjs):
+ *  - Abliteration AI HONOURS a subset, probed 2026-11-26 on all three models:
+ *    a boolean, or an object with ONLY `type: "enabled" | "disabled"`
+ *    (`disabled` reported 0 reasoning tokens on all three; on Large V2 the
+ *    provider documents it as lowest effort with the trace hidden, not a
+ *    true off). `budget_tokens` and
+ *    `type: "adaptive"` answer 400. So it is forwarded reduced to that subset
+ *    (abliterationThinking), never as received.
+ *  - Venice: dropped, as the /v1/messages translation does for its models.
+ * Mirror of hp eligibility.ts CHAT_THINKING_ABSORBED_PROVIDERS.
+ */
+export const CHAT_THINKING_ABSORBED_PROVIDERS = new Set(['venice', 'abliteration']);
+
+/** The three values Anthropic documents for `thinking.type`. */
+const THINKING_TYPES = new Set(['enabled', 'disabled', 'adaptive']);
+
+/**
+ * Whether `thinking` on a chat request for this row is absorbed: the row's
+ * provider is one of the above and the value is Anthropic's object in one of
+ * its documented types, or, for Abliteration AI, the boolean its API also
+ * takes. Anything else under that name (a string, an unknown type) is still
+ * an unsupported field, named to the caller.
+ */
+export function absorbsChatThinking(row, value) {
+  if (!row || !CHAT_THINKING_ABSORBED_PROVIDERS.has(row.provider)) return false;
+  if (typeof value === 'boolean') return row.provider === 'abliteration';
+  return typeof value === 'object' && value !== null && !Array.isArray(value) && THINKING_TYPES.has(value.type);
+}
+
 export const UNHONORED_CLIENT_FIELDS = new Set([
   'store',
   'prompt_cache_key',
@@ -227,10 +266,11 @@ const REASONING_OBJECT_MEMBERS = new Set(['effort', 'max_tokens', 'exclude', 'en
  * over max_tokens and the legacy field; budgets bucket low/medium/high
  * (capped — xhigh is Anthropic-only); enabled:true alone means 'medium';
  * enabled:false BAILS (honoring an explicit "off" wrongly is worse than
- * routing to OpenRouter); exclude is consumed (direct paths never stream
- * reasoning content regardless).
+ * routing to OpenRouter) unless `allowOff` (the row's hp-sent `reasoning_off`
+ * flag), where a bare enabled:false becomes effort 'none'; exclude is consumed
+ * (direct paths never stream reasoning content regardless).
  */
-export function canonicalizeReasoningObject(reasoning) {
+export function canonicalizeReasoningObject(reasoning, opts = {}) {
   if (reasoning === null || typeof reasoning !== 'object' || Array.isArray(reasoning)) {
     return { bailMember: 'reasoning' };
   }
@@ -243,7 +283,12 @@ export function canonicalizeReasoningObject(reasoning) {
   if (reasoning.exclude !== undefined && typeof reasoning.exclude !== 'boolean') {
     return { bailMember: 'reasoning.exclude' };
   }
-  if (reasoning.enabled === false) return { bailMember: 'reasoning.enabled' };
+  if (reasoning.enabled === false) {
+    if (opts.allowOff === true && reasoning.effort === undefined && reasoning.max_tokens === undefined) {
+      return { effort: 'none' };
+    }
+    return { bailMember: 'reasoning.enabled' };
+  }
   if (reasoning.effort !== undefined) {
     if (typeof reasoning.effort !== 'string' || reasoning.effort === '') {
       return { bailMember: 'reasoning.effort' };
@@ -628,6 +673,9 @@ export const ZDR_DIRECT_PROVIDERS = new Set([
   // `provider.zdr` request now prefers the Foundry row (credits) over the
   // Fireworks row behind it. Mirror of hp types.ts.
   'foundry',
+  // Azure OpenAI deployments on the same ppq-foundry resource: the same
+  // exemption, which covers models sold by Azure.
+  'azure',
 ]);
 
 /**
@@ -657,6 +705,16 @@ export function isZdrRow(row) {
 export const FIREWORKS_WIRE_PROVIDERS = new Set(['fireworks', 'foundry']);
 
 /**
+ * Direct providers that speak Anthropic's Messages API (`api_style:
+ * 'anthropic'`), so the rules written for that wire hold for each of them:
+ * message-level `cache_control` and assistant reasoning parts are kept for
+ * the translator, and /v1/messages is sent as is. `respan` is Respan's
+ * gateway serving the same Claude models on the same wire (horse-power
+ * #1462). Mirror of hp types.ts ANTHROPIC_WIRE_PROVIDERS.
+ */
+export const ANTHROPIC_WIRE_PROVIDERS = new Set(['anthropic', 'respan']);
+
+/**
  * Direct providers OpenRouter routes to under `provider.data_collection:
  * 'deny'` (verified per provider with an `only` pin, 2026-11-12), so the
  * direct row may absorb that member (#436). A ZDR row qualifies without being
@@ -668,6 +726,7 @@ export const DATA_COLLECTION_DENY_PROVIDERS = new Set([
   'anthropic',
   'bedrock',
   'openai',
+  'azure',
 ]);
 
 /**
@@ -686,8 +745,15 @@ export const DATA_COLLECTION_DENY_PROVIDERS = new Set([
 export const IMAGE_DIRECT_PROVIDERS = new Set([
   'vertex',
   'anthropic',
+  // Respan (horse-power #1462): the same Messages wire and image blocks as
+  // the row above. Row-gated. Mirror of hp.
+  'respan',
   'bedrock',
   'venice',
+  // Abliteration AI (horse-power #1371): png, jpeg and webp data URIs accepted
+  // on both vision rows, billed as input tokens (probed 2026-11-23). Row-gated;
+  // upstreams.mjs holds the 4-images-per-request cap. Mirror of hp.
+  'abliteration',
   // Fireworks and Fireworks on Foundry: the catalog rows carry
   // `supportsImageInput` from Fireworks' own catalog, and both hosts
   // accepted `image_url` data-URI parts on kimi-k3, glm-5p3-flash and
@@ -700,6 +766,9 @@ export const IMAGE_DIRECT_PROVIDERS = new Set([
   // items; probed 2026-10-27 on gpt-5.5 and gpt-6-astra (200, billed as
   // input). Row-gated on `supportsImageInput` from OpenRouter modality data.
   'openai',
+  // Azure OpenAI on ppq-foundry: the same translation; `input_image` data
+  // URIs probed 2026-11-24.
+  'azure',
 ]);
 
 /**
@@ -720,8 +789,14 @@ export const IMAGE_DIRECT_PROVIDERS = new Set([
  * the searches that actually ran on the settle (`web_search_calls`, counted
  * from the citations Venice returns — see veniceCitations.mjs) and hp prices
  * them. A provider must not join this set without that accounting.
+ *
+ * Abliteration AI: `web_search_options` on chat completions. The model
+ * decides how many searches to run and there is no way to cap them on this
+ * surface; each is charged, and the count is reported in
+ * `usage.server_tool_use.web_search_requests` (probed 2026-11-25, streamed
+ * and not). That count rides the settle as `web_search_calls` (cost.mjs).
  */
-export const WEB_SEARCH_DIRECT_PROVIDERS = new Set(['venice']);
+export const WEB_SEARCH_DIRECT_PROVIDERS = new Set(['venice', 'abliteration']);
 
 /**
  * Direct providers that honor OpenAI's top-level chat `verbosity`
@@ -733,8 +808,9 @@ export const WEB_SEARCH_DIRECT_PROVIDERS = new Set(['venice']);
  * horse-power services/directProviders/types.ts VERBOSITY_DIRECT_PROVIDERS.
  */
 // OpenAI first-party (horse-power #1156) rides the same translator
-// (`text.verbosity`); probed 2026-10-27 on gpt-5.5 and gpt-6-astra.
-export const VERBOSITY_DIRECT_PROVIDERS = new Set(['bedrock', 'openai']);
+// (`text.verbosity`); probed 2026-10-27 on gpt-5.5 and gpt-6-astra. Azure
+// OpenAI the same (probed 2026-11-24).
+export const VERBOSITY_DIRECT_PROVIDERS = new Set(['bedrock', 'openai', 'azure']);
 const VERBOSITY_VALUES = new Set(['low', 'medium', 'high']);
 
 /**
@@ -756,6 +832,13 @@ const OPENROUTER_PROVIDER_REFS = {
   foundry: ['foundry', 'fireworks', 'azure', 'microsoft'],
   // OpenAI first-party (horse-power #1156): OpenRouter's slug for the same endpoint.
   openai: ['openai'],
+  // Azure OpenAI on ppq-foundry: OpenRouter's Azure provider slug.
+  azure: ['azure', 'microsoft'],
+  // Not an OpenRouter provider; listed so an `ignore` naming it keeps off it.
+  abliteration: ['abliteration', 'abliteration-ai'],
+  // Respan's gateway pinned to Anthropic first-party (horse-power #1462): a
+  // caller ignoring `anthropic` is kept off it too.
+  respan: ['respan', 'anthropic'],
 };
 
 /**
@@ -764,8 +847,9 @@ const OPENROUTER_PROVIDER_REFS = {
  * OPENROUTER_PROVIDER_REFS by design: an alias here sends traffic direct, so
  * only the slug OpenRouter itself routes to that provider under qualifies.
  * `azure`/`microsoft` are OpenRouter's Azure OpenAI provider and `google` is
- * Google AI Studio — callers pinning those are not asking for our Foundry or
- * Vertex rows, and keep bailing to OpenRouter where the pin is enforced.
+ * Google AI Studio — callers pinning those are not asking for our Foundry
+ * (Fireworks) or Vertex rows, and keep bailing to OpenRouter where the pin is
+ * enforced. An `azure` row (Azure OpenAI on ppq-foundry) is that provider.
  * Mirror of hp eligibility.ts.
  */
 const OPENROUTER_PROVIDER_PIN_REFS = {
@@ -782,6 +866,15 @@ const OPENROUTER_PROVIDER_PIN_REFS = {
   // `ignore: ['amazon-bedrock']`) is absorbed by the row instead of bailing
   // every OpenAI request back to OpenRouter.
   openai: ['openai'],
+  // Azure OpenAI on ppq-foundry IS what OpenRouter's `azure` provider serves.
+  azure: ['azure'],
+  abliteration: ['abliteration', 'abliteration-ai'],
+  // Respan's gateway pinned to Anthropic first-party (horse-power #1462): the
+  // same inference a pin on `anthropic` asks for, as a Foundry row is for
+  // `fireworks`. The Claude preference routing.mjs sets (`order:
+  // ['anthropic', ...]`) is judged here too, so without the alias no Claude
+  // request would reach this row.
+  respan: ['respan', 'anthropic'],
 };
 
 /** Lowercase, drop an endpoint variant (`fireworks/fast` → `fireworks`), spaces → dashes. */
@@ -822,32 +915,98 @@ function isProviderList(v) {
  *  - `data_collection: 'allow'` (the default) anywhere; `'deny'` on a ZDR row
  *    or a DATA_COLLECTION_DENY_PROVIDERS row (#436).
  *
- * Anything else (sort/max_price/require_parameters/...) is a routing
+ *  - `require_parameters: false` — OpenRouter's default; the direct row
+ *    honors it trivially (hp #1339). `true` still bails: it limits OpenRouter
+ *    to providers that support every parameter, while the direct path drops
+ *    non-allowlisted fields.
+ *
+ * Anything else (sort/max_price/require_parameters: true/...) is a routing
  * directive the row cannot honor and still bails. Mirror of hp eligibility.ts.
  */
 function isAbsorbableProviderObject(p, row) {
-  if (!p || typeof p !== 'object' || Array.isArray(p)) return false;
+  return unabsorbableProviderMember(p, row) === undefined;
+}
+
+/**
+ * Direct providers whose models have ONE route: no OpenRouter twin to bail
+ * to (directOnly.mjs). For their rows a bail is a refusal, so two things
+ * differ from every other row:
+ *
+ *  - OpenRouter's routing PREFERENCES are absorbed, because with one route
+ *    there is nothing to choose between: `sort`, `allow_fallbacks`, and an
+ *    `order` whoever it names. One API customer's client sent such an
+ *    object on every request for `abliteration/abliterated-model-large-v2`
+ *    and was refused 3,911 times in a day (2026-11-30).
+ *    NOT `require_parameters: true`: it asks that no parameter be silently
+ *    dropped, and these rows do drop some (`safety_settings` off Vertex, the
+ *    unhonoured client fields, `thinking` on a Venice row), so absorbing it
+ *    would promise what the route does not do (CodeRabbit on #524 / hp
+ *    #1438). It stays refused, by name.
+ *  - What is still refused is refused by MEMBER (`provider.max_price`), so
+ *    the caller reads what to remove and the report says what it was.
+ *
+ * Still refused on these rows, as everywhere: a privacy requirement the row
+ * does not meet (`zdr`, `data_collection: "deny"`), an `only` or an `ignore`
+ * that excludes the row's provider, and any constraint this route cannot
+ * promise (`require_parameters: true`, `max_price`, `quantizations`,
+ * anything unknown).
+ * Mirror of hp eligibility.ts SINGLE_ROUTE_PROVIDERS.
+ */
+export const SINGLE_ROUTE_PROVIDERS = new Set(['venice', 'abliteration']);
+
+/**
+ * The member of a caller's `provider` object the direct row cannot honour,
+ * or undefined when the whole object is absorbed. `''` when no one member is
+ * at fault (not an object, or empty). See isAbsorbableProviderObject for the
+ * rules every row shares and SINGLE_ROUTE_PROVIDERS for the ones only a
+ * single-route row has.
+ */
+export function unabsorbableProviderMember(p, row) {
+  if (!p || typeof p !== 'object' || Array.isArray(p)) return '';
   const keys = Object.keys(p);
-  if (keys.length === 0) return false;
+  if (keys.length === 0) return '';
+  const singleRoute = !!row && SINGLE_ROUTE_PROVIDERS.has(row.provider);
   const pinned = 'order' in p || 'only' in p;
   for (const key of keys) {
     if (key === 'zdr' && p.zdr === true) continue;
     if (key === 'ignore' || key === 'order' || key === 'only') continue;
-    if (key === 'allow_fallbacks' && pinned && typeof p.allow_fallbacks === 'boolean') continue;
+    if (key === 'allow_fallbacks' && (pinned || singleRoute) && typeof p.allow_fallbacks === 'boolean') continue;
     if (key === 'data_collection' && isHonoredDataCollection(p.data_collection, row)) continue;
-    return false;
+    if (key === 'require_parameters' && p.require_parameters === false) continue;
+    if (key === 'sort' && singleRoute) continue;
+    return key;
   }
-  if (!('ignore' in p) && !pinned) return true;
-  if (!row) return false;
+  if (!('ignore' in p) && !pinned) return undefined;
+  if (!row) return '';
   const excluded = new Set(OPENROUTER_PROVIDER_REFS[row.provider] ?? []);
   const pins = new Set(OPENROUTER_PROVIDER_PIN_REFS[row.provider] ?? []);
-  if (excluded.size === 0 || pins.size === 0) return false;
+  if (excluded.size === 0 || pins.size === 0) return '';
   const excludesRow = (entry) => excluded.has(normalizeOrProviderRef(entry));
   const pinsRow = (entry) => pins.has(normalizeOrProviderRef(entry));
-  if ('ignore' in p && (!isProviderList(p.ignore) || p.ignore.some(excludesRow))) return false;
-  if ('order' in p && (!isProviderList(p.order) || p.order.length === 0 || !pinsRow(p.order[0]))) return false;
-  if ('only' in p && (!isProviderList(p.only) || p.only.length === 0 || !p.only.every(pinsRow))) return false;
-  return true;
+  if ('ignore' in p && (!isProviderList(p.ignore) || p.ignore.some(excludesRow))) return 'ignore';
+  // An `order` is a preference: on a single-route row it is absorbed whoever
+  // it names, as long as it is a list. Elsewhere its first entry must name
+  // the row's provider, as before.
+  if ('order' in p && (!isProviderList(p.order) || p.order.length === 0 || (!singleRoute && !pinsRow(p.order[0])))) return 'order';
+  if ('only' in p && (!isProviderList(p.only) || p.only.length === 0 || !p.only.every(pinsRow))) return 'only';
+  return undefined;
+}
+
+/**
+ * The field a refused `provider` object is reported under: the member at
+ * fault for a single-route row (`provider.max_price`), plain `provider` for
+ * every other row, whose bail goes to OpenRouter and whose analytics key on
+ * that name. Member names are caller text, so one is named only when the
+ * whole field is shaped like a field name (directOnly.mjs FIELD_NAME_RE, the
+ * report's check): a name that is too long or oddly shaped is NOT cut down
+ * to fit, which would tell the caller to remove a field that is not in the
+ * request (CodeRabbit on #524). It is reported as plain `provider`.
+ */
+export function providerBailField(p, row) {
+  if (!row || !SINGLE_ROUTE_PROVIDERS.has(row.provider)) return 'provider';
+  const member = unabsorbableProviderMember(p, row);
+  const field = member ? `provider.${member}` : 'provider';
+  return /^[A-Za-z0-9_.\-]{1,64}$/.test(field) ? field : 'provider';
 }
 
 /** Mirror of hp eligibility.ts. Any value other than allow/deny bails. */
@@ -957,10 +1116,15 @@ export function evaluateDirectEligibility({ payload, path, modelSuffixes, row })
     // `reasoning_effort` by projectAllowedFields. Chat dialect only — the
     // /messages dialect carries Anthropic-native `thinking`.
     if (key === 'reasoning' && !isMessagesDialect) {
-      const canon = canonicalizeReasoningObject(payload.reasoning);
+      const canon = canonicalizeReasoningObject(payload.reasoning, { allowOff: row?.reasoningOff === true });
       if (canon.bailMember !== undefined) return bail('unmappable_field', canon.bailMember);
       continue;
     }
+    // `thinking` sent on the CHAT dialect, for a row that has no other route
+    // (absorbsChatThinking). The projection copies only the allowlist, so it
+    // is not forwarded as received; the provider's shaping decides what, if
+    // anything, goes out in its place. Mirror of hp eligibility.ts.
+    if (key === 'thinking' && !isMessagesDialect && absorbsChatThinking(row, payload.thinking)) continue;
     // OpenRouter's legacy `include_reasoning` boolean is `!reasoning.exclude`
     // under an older name: consumed, because the direct paths never stream
     // reasoning content either way. A non-boolean still bails. Mirror of hp
@@ -998,6 +1162,7 @@ export function evaluateDirectEligibility({ payload, path, modelSuffixes, row })
     // — is absorbed and never forwarded (`provider` is not allowlisted). Any
     // other routing directive still bails. See isAbsorbableProviderObject.
     if (key === 'provider' && isAbsorbableProviderObject(payload.provider, row)) continue;
+    if (key === 'provider') return bail('unsupported_field', providerBailField(payload.provider, row));
     return bail('unsupported_field', key);
   }
 
@@ -1073,7 +1238,7 @@ export function evaluateDirectEligibility({ payload, path, modelSuffixes, row })
       // that speaks the message-level `reasoning_content` field instead, drawing
       // a schema 400 (a burned attempt + a false allowlist-drift alarm) ahead of
       // the clean OpenRouter bail those rows take today. Assistant turns only.
-      const allowReasoningParts = message.role === 'assistant' && row?.provider === 'anthropic';
+      const allowReasoningParts = message.role === 'assistant' && ANTHROPIC_WIRE_PROVIDERS.has(row?.provider);
       // Fireworks-stack rows take a narrower media set than the shared
       // validator clears (see FIREWORKS_IMAGE_MEDIA_TYPES).
       const imageMediaTypes =
@@ -1154,7 +1319,7 @@ export function evaluateDirectEligibility({ payload, path, modelSuffixes, row })
  * only to the providers RESPONSES_DIALECT.directProviders names. Keep in sync
  * with horse-power RESPONSES_DIRECT_PROVIDERS.
  */
-export const RESPONSES_DIRECT_PROVIDERS = new Set(['bedrock', 'openai']);
+export const RESPONSES_DIRECT_PROVIDERS = new Set(['bedrock', 'openai', 'azure']);
 
 /**
  * Top-level fields a `/responses` request may carry to a direct row. Same
@@ -1405,6 +1570,7 @@ function evaluateResponsesEligibility(payload, modelSuffixes, row) {
     if (ALLOWED_RESPONSES_FIELDS.has(key) || IGNORED_FIELDS.has(key) || UNHONORED_CLIENT_FIELDS.has(key)) continue;
     if (payload[key] === undefined) continue;
     if (key === 'provider' && isAbsorbableProviderObject(payload.provider, row)) continue;
+    if (key === 'provider') return bail('unsupported_field', providerBailField(payload.provider, row));
     return bail('unsupported_field', key);
   }
 
@@ -1578,7 +1744,7 @@ export function projectAllowedFields(payload, row, path = '/chat/completions') {
     // precedence per OpenRouter's docs). Eligibility already bailed
     // unhonorable shapes. Mirror of hp projectAllowedFields.
     if (payload.reasoning !== undefined) {
-      const canon = canonicalizeReasoningObject(payload.reasoning);
+      const canon = canonicalizeReasoningObject(payload.reasoning, { allowOff: row?.reasoningOff === true });
       if (canon.bailMember === undefined && canon.effort !== undefined) {
         body.reasoning_effort = canon.effort;
       }
@@ -1604,7 +1770,7 @@ export function projectAllowedFields(payload, row, path = '/chat/completions') {
     // payload's nested objects, which the OpenRouter fallback still sends.
     // Message-level cache_control: kept for anthropic rows (translator
     // attaches to the last block), stripped elsewhere. Mirror of hp.
-    const keepCacheControl = row.provider === 'anthropic';
+    const keepCacheControl = ANTHROPIC_WIRE_PROVIDERS.has(row.provider);
     if (Array.isArray(body.messages)) {
       const needsRewrite = body.messages.some(
         (m) =>

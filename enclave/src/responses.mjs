@@ -19,7 +19,7 @@ import { ERROR_CODES } from './errorReport.mjs';
 import { applyWebSearchEngine, swapWebPluginForServerTool, webPluginBreaksModel, isActiveWebPlugin } from './webSearchTransforms.mjs';
 import { projectResponsesRequest } from './eligibility.mjs';
 import { ModelKeyRewriter } from './rebrand.mjs';
-import { computeSafetyIdentifier } from './routing.mjs';
+import { computeSafetyIdentifier, mayReachOpenAi } from './routing.mjs';
 
 /** Where the client posts (both spellings hp registers), and where OpenRouter serves it. */
 export const RESPONSES_PATHS = Object.freeze(['/v1/responses', '/responses']);
@@ -209,13 +209,10 @@ export function applyResponsesCap(body, cap) {
 // Mirrors routing.mjs applySafetyIdentifier (chat: `user`) and horse-power
 // chatPayload.ts applySafetyIdentifier (`/responses`: `safety_identifier`;
 // `user` is deprecated there and rejected by some upstream versions). Ours
-// overrides any caller-supplied value for OpenAI models; other models are
-// left untouched. No-op without the secret.
-function isOpenAiFamilyModel(model) {
-  return typeof model === 'string' && model.startsWith('openai/') && !model.startsWith('openai/gpt-oss');
-}
+// overrides any caller-supplied value on a body that may reach OpenAI
+// (mayReachOpenAi); other models are left untouched. No-op without the secret.
 export function applyResponsesSafetyIdentifier(body, creditId, secret) {
-  if (!isOpenAiFamilyModel(body?.model)) return;
+  if (!mayReachOpenAi(body)) return;
   const identifier = computeSafetyIdentifier(creditId, secret);
   if (identifier === null) return;
   body.safety_identifier = identifier;
@@ -393,6 +390,8 @@ export class ResponsesUsageExtractor {
     /** 'completed' | 'incomplete' | 'error' | null — how the stream ended, if it has. */
     this.terminal = null;
     this.errorMessage = undefined;
+    /** The first model the stream named, for the receipt; later events may name another. */
+    this.firstServedModel = undefined;
   }
 
   static parseLine(line) {
@@ -408,6 +407,11 @@ export class ResponsesUsageExtractor {
     }
   }
 
+  #merge(response) {
+    Object.assign(this.result, responseFields(response));
+    this.firstServedModel ??= this.result.servedModel;
+  }
+
   feed(line) {
     if (this.terminal) return;
     const event = ResponsesUsageExtractor.parseLine(line);
@@ -415,18 +419,18 @@ export class ResponsesUsageExtractor {
     switch (event.type) {
       case 'response.created':
       case 'response.in_progress':
-        Object.assign(this.result, responseFields(event.response));
+        this.#merge(event.response);
         return;
       case 'response.completed':
-        Object.assign(this.result, responseFields(event.response));
+        this.#merge(event.response);
         this.terminal = 'completed';
         return;
       case 'response.incomplete':
-        Object.assign(this.result, responseFields(event.response));
+        this.#merge(event.response);
         this.terminal = 'incomplete';
         return;
       case 'response.failed': {
-        Object.assign(this.result, responseFields(event.response));
+        this.#merge(event.response);
         this.terminal = 'error';
         const detail = event.response?.error?.message || event.response?.error?.code;
         this.errorMessage = typeof detail === 'string' ? detail.slice(0, 300) : 'response failed';
@@ -526,7 +530,9 @@ export const RESPONSES_DIALECT = Object.freeze({
   // settle. Bedrock's mantle also speaks it but is not offered here (hp's own
   // path serves it; the relay has no SigV4). A candidate the gate finds
   // ineligible, or whose attempt fails, falls through to OpenRouter.
-  directProviders: new Set(['openai']),
+  // Azure OpenAI on ppq-foundry speaks it too (`/openai/v1/responses`, the
+  // foundry key as Bearer); its echo is the bare deployment id.
+  directProviders: new Set(['openai', 'azure']),
   directGatePath: '/responses',
   directPathFor: (candidatePath) =>
     typeof candidatePath === 'string' && /\/responses$/.test(candidatePath) ? candidatePath : null,

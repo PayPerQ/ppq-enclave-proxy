@@ -13,6 +13,7 @@
  */
 import https from 'node:https';
 import { createHash } from 'node:crypto';
+import { computeVertexSafetyLabel } from './routing.mjs';
 import {
   FIREWORKS_WIRE_PROVIDERS,
   evaluateDirectEligibility,
@@ -43,6 +44,9 @@ export function candidateToRow(candidate) {
   // #1156): the base model served with `reasoning.mode: 'pro'`. Any other
   // value is dropped rather than put on a wire body.
   if (candidate.reasoning_mode === 'pro') row.reasoningMode = 'pro';
+  // hp marks rows whose upstream honours reasoning_effort 'none'; only a
+  // literal true lets reasoning.enabled:false ride direct.
+  if (candidate.reasoning_off === true) row.reasoningOff = true;
   return row;
 }
 
@@ -320,6 +324,13 @@ function applyVeniceParameters(body, candidate, basePayload) {
   const imageSkip = veniceImageSkip(body.messages, maxImages);
   if (imageSkip) return imageSkip;
 
+  // An Abliteration AI model Venice only passes along: the model's own rules
+  // apply on this route too (abliterationRequestRules).
+  if (Object.hasOwn(VENICE_HOSTED_ABLITERATION_MODELS, body.model)) {
+    const hostedSkip = abliterationRequestRules(body, VENICE_HOSTED_ABLITERATION_MODELS[body.model]);
+    if (hostedSkip) return hostedSkip;
+  }
+
   // `include_search_results_in_stream` is what makes the citations reachable:
   // without it the search still runs and still bills, but the citation frame
   // never arrives, so the user sees sourceless claims and the settle has no
@@ -334,6 +345,259 @@ function applyVeniceParameters(body, candidate, basePayload) {
   };
   return undefined;
 }
+
+function isAbliterationCandidate(candidate) {
+  return candidate?.provider === 'abliteration' || candidate?.host === 'api.abliteration.ai';
+}
+
+/**
+ * Fields of the shared allowlist Abliteration AI refuses outright with 400
+ * `unsupported_parameter` on every model (probed 2026-11-23). Skipped with
+ * the field named, the Venice posture. Mirror of hp abliterationAdapter.ts
+ * ABLITERATION_UNSUPPORTED_FIELDS.
+ */
+export const ABLITERATION_UNSUPPORTED_FIELDS = new Set(['min_p', 'logit_bias']);
+
+/**
+ * Images the provider accepts in ONE REQUEST, counted across every message
+ * (probed 2026-11-23: 4 in one message and 2+2 across two turns serve; 5 in
+ * one and 3+3 across two answer 400 `media_count_exceeded`). Mirror of hp
+ * abliterationSeed.ts ABLITERATION_MAX_IMAGES_PER_REQUEST.
+ */
+export const ABLITERATION_MAX_IMAGES_PER_REQUEST = 4;
+
+/** heic/heif, which the shared gate admits, answer 422 `media_decode_failed`. */
+const ABLITERATION_IMAGE_DATA_URI_RE = /^data:image\/(png|jpeg|webp);base64,/;
+
+/**
+ * Sampling ranges the provider enforces per model (its `/v1/models`
+ * `sampling_limits`, confirmed on the wire 2026-11-23): outside them it
+ * answers 400 `invalid_sampling_parameter`. Keyed by the wire model id.
+ * Mirror of hp abliterationSeed.ts ABLITERATION_SAMPLING_LIMITS.
+ */
+export const ABLITERATION_SAMPLING_LIMITS = Object.freeze({
+  'abliterated-model': Object.freeze({ temperatureMax: 2, topPMin: 0, topPMinExclusive: true }),
+  'abliterated-model-large-flash': Object.freeze({ temperatureMax: 2, topPMin: 0, topPMinExclusive: true }),
+  'abliterated-model-large-v2': Object.freeze({ temperatureMax: 1, topPMin: 0.01, topPMinExclusive: false }),
+});
+
+/**
+ * The sampling field whose value the model refuses, or undefined. `modelId`
+ * is Abliteration AI's own id for the model; it defaults to the wire model,
+ * which is that id on the direct route and Venice's id on the hosted one.
+ */
+export function abliterationSamplingSkip(body, modelId = body?.model) {
+  const limits = Object.hasOwn(ABLITERATION_SAMPLING_LIMITS, modelId)
+    ? ABLITERATION_SAMPLING_LIMITS[modelId]
+    : undefined;
+  if (!limits) return undefined;
+  const t = body.temperature;
+  if (typeof t === 'number' && (t < 0 || t > limits.temperatureMax)) return 'temperature';
+  const p = body.top_p;
+  if (typeof p === 'number') {
+    const belowMin = limits.topPMinExclusive ? p <= limits.topPMin : p < limits.topPMin;
+    if (belowMin || p > 1) return 'top_p';
+  }
+  return undefined;
+}
+
+/** Why this request's images cannot ride the wire, as a skip, or undefined. */
+export function abliterationImageSkip(messages) {
+  if (!Array.isArray(messages)) return undefined;
+  let images = 0;
+  for (const message of messages) {
+    const content = message?.content;
+    if (!Array.isArray(content)) continue;
+    for (const part of content) {
+      if (part?.type !== 'image_url') continue;
+      const url = typeof part.image_url === 'string' ? part.image_url : part.image_url?.url;
+      if (typeof url !== 'string' || !ABLITERATION_IMAGE_DATA_URI_RE.test(url)) {
+        return { skip: 'non_text_content', offendingField: 'image_media_type' };
+      }
+      images += 1;
+    }
+  }
+  if (images > ABLITERATION_MAX_IMAGES_PER_REQUEST) {
+    return { skip: 'too_many_images', offendingField: String(ABLITERATION_MAX_IMAGES_PER_REQUEST) };
+  }
+  return undefined;
+}
+
+/**
+ * Abliteration AI's request shape, applied to the projected body in place.
+ * Returns a skip when the request cannot ride this wire, undefined otherwise.
+ * A skip is a refused request for an `abliteration/*` model (no other
+ * upstream serves it), with the field named. Mirror of hp
+ * abliterationAdapter.ts buildAbliterationBody.
+ */
+function applyAbliterationParameters(body, candidate, basePayload) {
+  if (!isAbliterationCandidate(candidate)) return undefined;
+  // The web-search SERVER TOOL is not a function tool: the provider takes
+  // search as a top-level `web_search_options` and refuses a request that
+  // carries both forms. The caller's intent (the `web` plugin or the server
+  // tool) moves there. Stripped BEFORE the rules below, so a request whose
+  // only tool was the search one is treated as having no tools.
+  const webSearch = abliterationWebSearchRequested(basePayload);
+  if (Array.isArray(body.tools)) {
+    body.tools = body.tools.filter((t) => !isWebSearchServerTool(t));
+    if (body.tools.length === 0) delete body.tools;
+  }
+  // A `tool_choice` naming the search tool has nothing left to name. The
+  // search is on for the turn either way, so the choice is dropped.
+  if (webSearch && choosesWebSearchTool(body.tool_choice)) delete body.tool_choice;
+  const skip = abliterationRequestRules(body, body.model);
+  if (skip) return skip;
+  // The caller's `thinking`, in the only shapes the provider takes.
+  const thinking = abliterationThinking(basePayload?.thinking);
+  if (thinking !== undefined) body.thinking = thinking;
+  // An empty object is the provider's default (medium context). The number
+  // of searches is the model's decision; each one is billed from the count
+  // the response reports (cost.mjs `webSearchRequests`).
+  if (webSearch) body.web_search_options = {};
+  return undefined;
+}
+
+/**
+ * A caller's `thinking`, reduced to what Abliteration AI accepts on chat
+ * completions, or undefined when nothing should be sent.
+ *
+ * Probed 2026-11-26 on all three models: the provider takes a boolean, or an
+ * object with ONLY `type: "enabled" | "disabled"`, and honours it (`disabled`
+ * and `false` reported 0 reasoning tokens on all three; on Large V2 the
+ * provider documents that as lowest effort with the trace hidden rather than
+ * a true off, which is why that row is not declared reasoning-off; `enabled`
+ * is its default). It
+ * answers 400 to `budget_tokens`, which Anthropic's own API requires beside
+ * `enabled`, and to `type: "adaptive"`. So the caller's intent is forwarded
+ * and the members the provider rejects are not: `enabled` with a budget
+ * becomes `enabled`; `adaptive`, the model deciding, is the provider's
+ * default and sends nothing. Mirror of hp abliterationAdapter.ts.
+ */
+export function abliterationThinking(value) {
+  if (typeof value === 'boolean') return value;
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  if (value.type === 'enabled' || value.type === 'disabled') return { type: value.type };
+  return undefined;
+}
+
+/**
+ * Whether the caller asked for a web search, in either PPQ wire form: the
+ * `web` plugin or the web-search server tool. A plugin entry the caller
+ * switched off (`enabled: false`, webSearchTransforms.mjs isActiveWebPlugin)
+ * asks for nothing: every search here is charged, so one the caller disabled
+ * must not run. Mirror of hp abliterationAdapter.ts.
+ */
+export function abliterationWebSearchRequested(payload) {
+  const plugins = payload?.plugins;
+  if (Array.isArray(plugins) && plugins.some((p) => p?.id === 'web' && p?.enabled !== false)) return true;
+  const tools = payload?.tools;
+  return Array.isArray(tools) && tools.some(isWebSearchServerTool);
+}
+
+/**
+ * A `tool_choice` that names the web-search server tool. A caller's own
+ * FUNCTION called `web_search` is not one: routing.mjs renames the choice to
+ * `openrouter:web_search` only when it targets the server tool.
+ */
+function choosesWebSearchTool(choice) {
+  if (!choice || typeof choice !== 'object') return false;
+  if (isWebSearchServerTool(choice)) return true;
+  return choice.type === 'function' && choice.function?.name === 'openrouter:web_search';
+}
+
+/**
+ * Abliteration AI's request rules, applied to a projected body in place:
+ * what its models refuse, and the two shapes they reject that can be
+ * expressed another way. Returns a skip when the request cannot be served,
+ * undefined otherwise. `modelId` is Abliteration AI's id for the model.
+ *
+ * Shared by BOTH routes to these models, because they are the same models:
+ * Venice does not run its two Abliteration AI models, it passes the request
+ * on, and every rejection below comes back through it unchanged (probed
+ * through the dev enclave 2026-11-23: `min_p`, temperature 1.5 on Large V2,
+ * top_p 0 and a `tool_choice` with no tools each answered an error on the
+ * Venice route too). So a field refused on one route is refused on the
+ * other, by name, before the request leaves: the caller reads which field to
+ * remove instead of an upstream error, and neither upstream is asked a
+ * question whose answer is already known.
+ */
+export function abliterationRequestRules(body, modelId) {
+  for (const key of Object.keys(body)) {
+    if (ABLITERATION_UNSUPPORTED_FIELDS.has(key)) return { skip: 'unmappable_field', offendingField: key };
+  }
+  const sampling = abliterationSamplingSkip(body, modelId);
+  if (sampling) return { skip: 'unmappable_field', offendingField: sampling };
+  const imageSkip = abliterationImageSkip(body.messages);
+  if (imageSkip) return imageSkip;
+  // "Use max_completion_tokens or max_tokens, not both." (400). Two spellings
+  // of one limit; the newer one is kept, OpenAI's own precedence.
+  if (body.max_completion_tokens !== undefined && body.max_tokens !== undefined) delete body.max_tokens;
+  // "tool_choice requires a non-empty tools array." (400). Without tools,
+  // `auto` and `none` select nothing, so dropping the field changes nothing
+  // the model sees. A choice that DEMANDS a call (`required`, a named
+  // function) cannot be honoured with no tools, and dropping it would answer
+  // in prose while reporting success: refused by name. Mirror of hp.
+  if (!Array.isArray(body.tools) || body.tools.length === 0) {
+    const choice = body.tool_choice;
+    if (choice !== undefined && choice !== null && choice !== 'auto' && choice !== 'none') {
+      return { skip: 'unmappable_field', offendingField: 'tool_choice' };
+    }
+    delete body.tools;
+    delete body.tool_choice;
+    delete body.parallel_tool_calls;
+  }
+  return undefined;
+}
+
+/**
+ * Venice's ids for the Abliteration AI models it hosts, with Abliteration
+ * AI's own id for each. A request for one of these is subject to
+ * abliterationRequestRules on the Venice route as well. Exact ids. Mirror of
+ * hp abliterationAdapter.ts VENICE_HOSTED_ABLITERATION_MODELS.
+ */
+export const VENICE_HOSTED_ABLITERATION_MODELS = Object.freeze({
+  'abliteration-abliterated-model-large-flash': 'abliterated-model-large-flash',
+  'abliteration-abliterated-model-large-v2': 'abliterated-model-large-v2',
+});
+
+/**
+ * The wire body of a direct chat request: the chat gate, the allowlist
+ * projection, then the provider's own shaping (Venice: its system prompt off,
+ * image limits, unsupported fields; Vertex: penalties and thinking). Shared by
+ * buildDirectRequest (the chat route) and buildMessagesChatBody (the
+ * /v1/messages translation, #480), so one set of provider rules holds for
+ * both. Returns `{ body }` or `{ skip, offendingField? }`.
+ */
+export function buildChatDirectBody(payload, candidate) {
+  const row = candidateToRow(candidate);
+  const elig = evaluateDirectEligibility({ payload, path: '/chat/completions', modelSuffixes: [], row });
+  if (!elig.eligible) return { skip: elig.reason || 'ineligible', offendingField: elig.offendingField };
+  const body = projectAllowedFields(payload, row);
+  const veniceSkip = applyVeniceParameters(body, candidate, payload);
+  if (veniceSkip) return veniceSkip;
+  const abliterationSkip = applyAbliterationParameters(body, candidate, payload);
+  if (abliterationSkip) return abliterationSkip;
+  applyVertexParameters(body, candidate);
+  return { body };
+}
+
+/**
+ * The chat wire body for a payload translated from /v1/messages
+ * (chatMessages.mjs, #480), for the providers that speak only the chat wire
+ * and whose models have no OpenRouter twin to fall back on: Venice, and
+ * Abliteration AI (2026-11-26: until it was added here, every Messages
+ * request for an `abliteration/*` model skipped it as
+ * `endpoint_not_served_direct` and was served by Venice, 1,632 turns in one
+ * day). Each runs the chat path's own gate, projection and shaping, so one
+ * set of provider rules holds on both endpoints.
+ */
+export function buildMessagesChatBody(payload, candidate) {
+  if (!isVeniceCandidate(candidate) && !isAbliterationCandidate(candidate)) return { skip: 'endpoint_not_served_direct' };
+  return buildChatDirectBody(payload, candidate);
+}
+
+/** Providers buildMessagesChatBody serves. */
+export const MESSAGES_CHAT_TRANSLATED_PROVIDERS = new Set(['venice', 'abliteration']);
 
 /**
  * Opaque, stable per-conversation key for Fireworks' `x-session-affinity`
@@ -394,6 +658,20 @@ export const FOUNDRY_HOST = 'ppq-foundry.services.ai.azure.com';
 export const OPENAI_HOST = 'api.openai.com';
 
 /**
+ * Abliteration AI direct (horse-power #1371): OpenAI chat completions with a
+ * Bearer key. Keep in sync with scripts/run-host.sh and boot.sh
+ * ABLITERATION_VSOCK_PORT.
+ */
+export const ABLITERATION_HOST = 'api.abliteration.ai';
+
+/**
+ * Respan's gateway (horse-power #1462): Anthropic's Messages API with an
+ * `x-api-key` (anthropic.mjs buildAnthropicRequest). Keep in sync with
+ * scripts/run-host.sh and boot.sh RESPAN_VSOCK_PORT.
+ */
+export const RESPAN_HOST = 'gateway.respan.ai';
+
+/**
  * Shape one direct-provider request from the caller's OpenAI-style payload:
  * eligibility check, allowed-field projection, provider-specific parameter
  * fixes, and the TLS-tunnel connection options. `affinity` (optional) is the
@@ -401,29 +679,24 @@ export const OPENAI_HOST = 'api.openai.com';
  * Fireworks as `x-session-affinity`. Returns `{ skip, offendingField }` when
  * the request cannot ride this candidate, else the built request spec.
  */
-export function buildDirectRequest({ candidate, basePayload, ports, keys, affinity }) {
+export function buildDirectRequest({ candidate, basePayload, ports, keys, affinity, creditId, safetySecret }) {
   const port = ports?.[candidate.host] ?? ports?.[candidate.provider];
   const key = keys?.[candidate.key_ref];
   // No tunnel or key provisioned for this provider (e.g. before the host is
   // configured) → skip cleanly so the request falls back to OpenRouter.
   if (!port || !key) return { skip: 'no_tunnel_or_key' };
 
-  const row = candidateToRow(candidate);
-  const elig = evaluateDirectEligibility({
-    payload: basePayload,
-    path: '/chat/completions',
-    modelSuffixes: [],
-    row,
-  });
-  if (!elig.eligible) {
-    return { skip: elig.reason || 'ineligible', offendingField: elig.offendingField };
+  const shaped = buildChatDirectBody(basePayload, candidate);
+  if (shaped.skip) return shaped;
+  // hp #1376/#1412: Vertex's per-end-user `safety_identifier` label, from the
+  // authenticated credit id. The compat surface takes request labels from
+  // `metadata` (every key becomes one) and drops a top-level `labels`.
+  // A no-op without the secret.
+  if (candidate.provider === 'vertex') {
+    const label = computeVertexSafetyLabel(creditId, safetySecret);
+    if (label !== null) shaped.body.metadata = { safety_identifier: label };
   }
-
-  const body = projectAllowedFields(basePayload, row);
-  const veniceSkip = applyVeniceParameters(body, candidate, basePayload);
-  if (veniceSkip) return veniceSkip;
-  applyVertexParameters(body, candidate);
-  const bodyStr = JSON.stringify(body);
+  const bodyStr = JSON.stringify(shaped.body);
   return {
     provider: candidate.provider,
     orSlug: candidate.or_slug,

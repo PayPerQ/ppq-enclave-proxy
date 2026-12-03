@@ -6,7 +6,10 @@ model responses. Every chat completion PayPerQ serves, whether from the web
 app (`enclave.ppq.ai`) or the public API (`api.ppq.ai`), terminates its TLS
 *inside* the enclave; the enclave calls the model provider, and PayPerQ's
 backend (horse-power) is never on the byte path. It receives only **billing
-metadata**: token counts, cost, credit id, and a content-free trace.
+metadata**: token counts, cost, credit id, and a content-free trace. There is
+one disclosed exception, for models whose lab requires abuse screening: a set
+of numeric **moderation scores** per request
+(see [Lab moderation](#lab-moderation-the-one-thing-derived-from-content)).
 
 This repository is **public and its builds are reproducible on purpose**: the
 privacy claim only holds if anyone can rebuild this exact source, reproduce the
@@ -70,6 +73,14 @@ and holds no key that could open them.
   [Observability](#observability-what-leaves-the-enclave-about-a-request)).
   PayPerQ can therefore tie an account to a timestamp, a model, a response
   size and the client's request settings. It cannot read the text.
+- For a model from a lab that requires abuse screening (today: OpenAI's
+  models), PayPerQ also receives **moderation scores**: numbers between 0 and
+  1 for a fixed list of harm categories. OpenAI's moderation endpoint
+  produces them from the parts of the request the enclave sends it; the
+  enclave keeps the highest score per category and reports that. This is
+  derived from content. It is not the content, and it is the only such
+  value; see
+  [Lab moderation](#lab-moderation-the-one-thing-derived-from-content).
 - The parent instance sees the TLS server name (SNI is cleartext in every TLS
   handshake), connection timing and byte counts. On the `api.ppq.ai` path it
   also sees the client's IP address, which it passes to the enclave and on to
@@ -80,8 +91,9 @@ and holds no key that could open them.
   learn your IP".
 
 **What this does NOT protect.** The upstream model provider (OpenRouter,
-Anthropic, Fireworks, Fireworks on Microsoft Foundry, Venice, Google Vertex,
-AWS Bedrock) receives plaintext;
+Anthropic, Respan, Fireworks, Fireworks on Microsoft Foundry, Venice,
+Abliteration AI, Google Vertex, AWS Bedrock, OpenAI, Azure OpenAI) receives
+plaintext;
 it must, to run inference. The guarantee is *"PayPerQ is blind,"* not
 end-to-end secrecy from every party. The exception is the `private/*` models,
 which run inside Tinfoil's confidential VMs: for those the provider is blind
@@ -196,8 +208,11 @@ keys (see the table under [Verifying the enclave](#verifying-the-enclave)).
   inside the enclave against the real hostname; the proxy forwards bytes and
   can only choose *whether* a connection happens, never read it. The allow-list
   is written by `scripts/run-host.sh`: `openrouter.ai`, `api.fireworks.ai`,
-  `api.anthropic.com`, `api.venice.ai`, `ppq-foundry.services.ai.azure.com`
-  (Fireworks on Microsoft Foundry), `api.openai.com` (OpenAI first-party, the
+  `api.anthropic.com`, `gateway.respan.ai` (Respan's gateway to Anthropic's
+  Messages API), `api.venice.ai`, `api.abliteration.ai`,
+  `ppq-foundry.services.ai.azure.com`
+  (Fireworks on Microsoft Foundry, and Azure OpenAI deployments on the same
+  resource), `api.openai.com` (OpenAI first-party, the
   Responses API), `aiplatform.googleapis.com`,
   `oauth2.googleapis.com`, `bedrock-mantle.{us-east-1,us-east-2,us-west-2}.api.aws`,
   `inference.tinfoil.sh`, `atc.tinfoil.sh`, `api.deepgram.com` and
@@ -241,13 +256,14 @@ check first: is this `method + path` one the enclave serves itself?
   Messages dialect, what Claude Code speaks; `messages.mjs`). A direct
   candidate horse-power offers is tried first — Anthropic first-party
   (`api.anthropic.com/v1/messages`, the body as is), Fireworks
-  (`/inference/v1/messages`), OpenAI (translated to its Responses API) —
+  (`/inference/v1/messages`), OpenAI and Azure OpenAI (translated to the
+  Responses API) —
   and the rest is forwarded verbatim to OpenRouter's `/api/v1/messages`; the
   frames come back untouched (the wire model id rewritten to the public
   slug) and only the usage is read, for the settle. Anthropic's
-  `safeguards` field goes direct only to Anthropic, and only with its
-  `dangerous-tool-use-*` beta; other direct providers get the body without
-  it. `count_tokens` is
+  `safeguards` field goes direct only to Anthropic or to Respan's gateway to
+  it, and only with its `dangerous-tool-use-*` beta; other direct providers
+  get the body without it. `count_tokens` is
   answered from Anthropic's own endpoint with the enclave's key and never
   bills. Any other `/v1/messages/*` subpath still goes to horse-power.
 - `POST /v1/responses`, `POST /responses` (the OpenAI Responses API;
@@ -432,7 +448,7 @@ worth knowing when reading it:
 
 | Field | Meaning |
 |---|---|
-| `key_sources` | per provider (`openrouter`, `fireworks`, `anthropic`, `vertex`, `tinfoil`, `venice`, `foundry`): `kms` (attestation-gated), `init-plaintext`, `init-plaintext-after-kms-failure`, `kms-failed`, or `absent` |
+| `key_sources` | per provider (`openrouter`, `fireworks`, `anthropic`, `vertex`, `tinfoil`, `venice`, `foundry`, `openai`, `deepgram`, `elevenlabs`, `abliteration`, `respan`): `kms` (attestation-gated), `init-plaintext`, `init-plaintext-after-kms-failure`, `kms-failed`, or `absent` |
 | `acme_store` | the sealed store's boot round-trip: `ok`, `failed`, or `absent` |
 | `acme_certificates` | the served certificate(s) and their `not_after` |
 | `acme_renewal` | `mode` (`dns01-ci` or in-enclave `alpn`), whether this box is the renewal `authority`, and `ci_endpoint` (whether the CI endpoints are enabled) |
@@ -453,7 +469,8 @@ app with no measurement attached. Provider or model substitution decided there
 would otherwise be invisible.
 
 Every chat response therefore carries a **routing receipt**, signed with a key
-the attestation document commits to. A streamed response carries it as an SSE
+the attestation document commits to, on all three dialects:
+`/v1/chat/completions`, `/v1/messages` and `/v1/responses`. A streamed response carries it as an SSE
 comment ahead of its first data frame (a `: PPQ.AI PROCESSING` keep-alive
 comment may precede it):
 
@@ -474,8 +491,8 @@ headers, `Ppq-Routing-Receipt` (the base64 of the JSON the signature is over)
 and `Ppq-Routing-Receipt-Sig`, and both are listed in
 `Access-Control-Expose-Headers` so a browser can read them. For a pass-through
 its `served_model` is `null`, because the headers leave before the answer
-arrives; for a non-streaming TRANSLATED chat answer (an OpenAI or Bedrock
-candidate on `/v1/chat/completions` — the only route that issues receipts) the
+arrives; for a non-streaming TRANSLATED answer (an OpenAI or Bedrock
+candidate on `/v1/chat/completions`, a translated candidate on `/v1/messages`) the
 headers wait for the body and carry the upstream's echo. `upstream_status` is
 always what the upstream answered with;
 `served_status` is what the client got, and the two differ only when the
@@ -523,6 +540,9 @@ to clients that do not look for it.
 node client/verify-receipt.mjs --key sk-... --pcr0 <the measurement you pinned>
 ```
 
+`--api messages` or `--api responses` sends the request on that dialect
+instead (default host `api.ppq.ai`).
+
 It walks the whole chain rather than asserting any of it: fetch `/attestation`,
 hash the certificate SPKI it was served, require that hash to appear **inside**
 the NSM-signed document, then verify the receipt signature against that key.
@@ -548,16 +568,27 @@ property is demonstrated rather than claimed. Other flags: `--host`, `--model`,
   request went.
 - **Nothing about the content of the answer.** The receipt names the request,
   not the bytes that answered it.
-- **Responses outside the chat path carry no receipt:** `/v1/decisions`, the
+- **Some responses carry no receipt:** `/v1/decisions`,
+  `/v1/messages/count_tokens`, the
   pass-through to horse-power, and the client-sealed Tinfoil relay
   (`/private/v1/chat/completions`), where the enclave cannot see what it is
   relaying.
 
 Prevention, as opposed to evidence, is the family binding in
 `enclave/src/upstreamBinding.mjs`: a coarse map measured into PCR0 under which
-`anthropic/*` may only reach `api.anthropic.com`, `openai/*` only the three
-Bedrock endpoints, `google/*` only `aiplatform.googleapis.com`, `venice/*`
-only `api.venice.ai` and `private/*` only `inference.tinfoil.sh`, with
+`anthropic/*` may only reach `api.anthropic.com` or `gateway.respan.ai` (and
+the latter only under a wire id that names Anthropic as the upstream, so the
+gateway cannot choose another), `openai/*` only the three
+Bedrock endpoints, `api.openai.com` and `ppq-foundry.services.ai.azure.com`
+(Azure OpenAI), `google/*` only `aiplatform.googleapis.com`, `venice/*`
+only `api.venice.ai`, `abliteration/*` only `api.abliteration.ai` and
+`private/*` only `inference.tinfoil.sh`, with one exception judged first and
+by exact id, never by prefix: the two Abliteration AI models Venice also hosts,
+`abliteration/abliterated-model-large-flash` and
+`abliteration/abliterated-model-large-v2`, may reach `api.abliteration.ai`
+(their source) or `api.venice.ai` (their fallback). The same holds for the ids
+they were first published under, `venice/abliteration-abliterated-model-large-*`,
+which horse-power still accepts as aliases, with
 `openrouter.ai` permitted for every family as the terminal fallback. The
 enclave skips a candidate that violates it (recorded in the receipt's
 `skipped` list as `upstream_not_bound_to_family`), so horse-power keeps
@@ -570,15 +601,25 @@ candidate list, so a check on the resolved id alone would constrain nothing
 it wanted to do. A leading `~` (OpenRouter's alias prefix) is stripped before
 the namespace is matched.
 
-One family never takes that terminal fallback. No `venice/*` id exists on
-OpenRouter, so when the Venice candidate is skipped or fails the enclave
+Two families never take that terminal fallback. No `venice/*` or
+`abliteration/*` id exists on OpenRouter, so when every upstream that may
+serve the model (one for most ids; Abliteration AI then Venice for the two
+models above) is skipped or fails, the enclave
 answers itself (`enclave/src/directOnly.mjs`) instead of forwarding an id
 OpenRouter would call invalid: a 400 that names what the request asked for
 that the model cannot do, a 429 or 503 when the upstream is rate limited or
 unreachable, a 404 when horse-power offered no candidate for it. Nothing is
 sent to OpenRouter and nothing is settled. A request refused before any
 attempt is sent nowhere; one whose direct attempt failed may have reached
-Venice.
+that family's provider. Abliteration AI applies its own platform safety
+filter and answers a match with a 403, the same status a permission problem
+on our key would have. For that provider alone the enclave reads the failed
+response's error envelope (`enclave/src/directFailureBody.mjs`: bounded in
+size and time, only `error.code` and `error.type`, compared against
+literals, nothing logged or kept) and answers a 400 naming the safety policy
+when the envelope says so, and a 503 otherwise. Content that filter refused
+is not sent on to Venice for those two models: the remaining candidates are
+skipped and the refusal is the answer.
 
 horse-power can declare the same thing for a model no namespace names, by
 answering `/enclave/authorize` with `direct_only: { provider }` beside the
@@ -629,7 +670,7 @@ a shape (`trace.mjs`, `sanitizeTrace`):
 - **Envelope facts:** `streaming` (the caller asked for a stream), `ehbp` (the
   body arrived HPKE-sealed), `max_tokens_cap_applied` and the cap.
 - **The route** (`route`): `chosen` (one of `openrouter`, `fireworks`,
-  `bedrock`, `anthropic`, `vertex`, `foundry`; a Tinfoil or Venice route is currently
+  `bedrock`, `anthropic`, `vertex`, `foundry`, `openai`, `azure`; a Tinfoil or Venice route is currently
   dropped from this field, see [Known gaps](#known-gaps--read-before-quoting-the-privacy-claim)),
   `upstream_host` (the hostname the enclave's TLS validated), `api_style`, and
   the candidates it `skipped` or that `failed` ahead of it, at most 8 of each,
@@ -687,6 +728,11 @@ a shape (`trace.mjs`, `sanitizeTrace`):
   200 was on the wire, the in-band error frame's HTTP-shaped code and provider
   slug. The error's message is never read. Keys match only as real JSON
   members, so a prompt that spells one inside a string cannot match.
+  Two members record a refusal: `error_type`, kept only when the error's code
+  is a model lab's usage-policy refusal from a closed list (`cyber_policy`;
+  `labRefusal.mjs`), and `refusal: true`, when the answer carried a non-empty
+  structured `refusal` field. That the model declined is recorded; what it
+  said is not read.
   It also records the `provider` object the enclave placed on the OpenRouter
   request (`provider_out`), so a routing complaint can be answered from the
   row.
@@ -713,6 +759,79 @@ system prompt, no completion, no tool definition or tool-call argument, no
 image or file data, no `response_format` schema, no error text a provider
 quoted back, and no free-text value of any field.
 
+### Lab moderation: the one thing derived from content
+
+Everything above is metadata about a request's shape. This is different, and
+it is stated separately so nobody has to find it: for some models the enclave
+scores the request for abuse, and **the scores leave**.
+
+**Why.** Model labs suspend a reseller whose users abuse their models. PayPerQ
+cannot read requests, so it cannot screen them anywhere but here.
+
+**Which requests.** Only those sent to a model of a lab that this build lists
+for a moderator (`enclave/src/moderation/policy.mjs`, `MODERATOR_LABS`).
+Today that is one entry: OpenAI's models (`openai/*`, on any upstream) are
+screened by OpenAI's own moderation endpoint. horse-power chooses the mode
+per lab at authorize (`off`, `observe`, `enforce`) and can tune limits, but it
+cannot widen the list: a policy naming a lab this build does not list for
+that moderator is dropped inside the enclave. So text bound for one lab is
+never sent to another lab's moderator, and that rule is measured code. A
+request that asked for zero data retention is screened like any other. The
+moderation call is made under PayPerQ's ordinary OpenAI API terms, so OpenAI
+may retain the screened parts for its own abuse monitoring even when the
+inference request itself is served with zero retention.
+
+**What is read.** The parts of a request that state its intent: the system
+prompt, the first user message, and the most recent text a person wrote
+(`moderation/slices.mjs`). Tool results, tool-call arguments, images and
+files are not read. Each part is cut to a character budget from hp.
+
+**Where it goes.** To `api.openai.com/v1/moderations`, over the tunnel
+OpenAI inference already uses, on a separate key that can call nothing else.
+The lab that is about to receive the request is the party that screens it;
+no new party sees content. Verdicts are cached in memory by SHA-256 of the
+text for an hour; the text is not kept.
+
+**What leaves the enclave.** One `moderation` object on the settle row (or on
+the failure report when nothing settles), rebuilt member by member at the
+boundary (`moderation/run.mjs`, `moderationReport`): the lab, the moderator,
+the mode, a status from a fixed list, `flagged` and `blocked` booleans, the
+moderator's category names in a fixed shape with a score from 0 to 1 each
+(four decimals), the highest-scoring category, and two counts (how many
+parts were screened and their total characters). No text, no excerpt, no
+hash of the text. Cache hits and timing are not reported per request; they
+are summed on `/health`.
+
+The scores are not the text and do not reconstruct it. They are a function
+of it, though: someone who already holds a guess of the exact text screened
+can score that guess and compare. That is the limit of this exception, and
+why the scores are disclosed as derived from content.
+
+**What it does.** In `observe`, nothing to the request: screening runs beside
+it and the request is never delayed or refused. In `enforce`, the enclave
+waits for the verdict up to a timeout and refuses a request at or over a
+threshold with HTTP 400 `moderation_blocked` before any model sees it. A
+moderator that is slow, rate-limited, down or unconfigured never blocks: the
+status says so and the request goes ahead.
+
+**What this costs the privacy claim.** PayPerQ learns, per request to these
+models, how a classifier scored it in each category. That is information
+about content, and for a flagged request it is a meaningful amount. It is
+bounded: about a dozen numbers and a category name, not text, and not enough
+to reconstruct a prompt. If that is more than you accept, use a model from a
+lab that is not listed, or a `private/*` model.
+
+**A lab's own refusal.** Separately, when OpenAI or Azure OpenAI answers 400
+with the error code `cyber_policy`, the enclave reads that one code
+(`labRefusal.mjs`), reports it as `upstream_code`, answers the caller with it,
+and does **not** send the same request to another upstream. The lab's message
+is not read or relayed.
+
+At authorize the enclave also forwards the caller's `User-Agent` to
+horse-power as `x-ppq-client-user-agent`, in the same bounded form the trace
+has always carried it (200 printable-ASCII characters), so the client can be
+weighed before the request rather than after.
+
 **The settle row** (`POST /enclave/settle`) carries: `request_id`, `settle_id`,
 `credit_id`, `api_key_id`, `model`, `input_tokens`, `output_tokens`,
 `usage_source`, `input_tokens_o200k`, `total_cost_usd`, `cost_source`,
@@ -722,7 +841,9 @@ only), `is_free_model`, `auto_model`, `is_autoclaw`,
 `autoclaw_tier`, `provider`, `upstream_model`, `served_model`, `route`,
 `route_bail_reason`, `route_bail_field` (the offending body member name, kept
 only in the catalog-identifier shape `^[a-zA-Z0-9._:/@-]{1,96}$`, else
-omitted), `direct_provider`, and the `trace`.
+omitted), `direct_provider`, `moderation` (only for a screened request; see
+[Lab moderation](#lab-moderation-the-one-thing-derived-from-content)), and
+the `trace`.
 The decisions endpoint adds `endpoint`; the Tinfoil relay adds `tool_id`.
 
 **Failure reports** (`errorReport.mjs`) are a fixed enum of codes plus
@@ -735,7 +856,7 @@ exist. The codes: `request_unreadable`, `model_rejected`,
 `upstream_error_status`, `internal_error`, `passthrough_unreachable`,
 `client_abort`, `authorize_unreachable`, `authorize_timeout`,
 `settle_failed_permanent`, `decisions_usage_missing`, `tinfoil_usage_missing`,
-`tinfoil_attestation_failed`. A report's own `request_id` field carries only
+`tinfoil_attestation_failed`, `moderation_blocked`. A report's own `request_id` field carries only
 an enclave-minted id; a client-supplied id survives in the trace if it fits
 the trace's shape. A failure to build or send a trace is logged inside the
 enclave and never affects the response or the settlement.
@@ -810,6 +931,10 @@ enclave/
     inputEstimate.mjs, outputCount.mjs
                           token estimation for the pre-flight credit check, and output counting
     cost.mjs, settleQueue.mjs, receipt.mjs, rebrand.mjs, webSearchTransforms.mjs
+    moderation/           lab moderation: which lab's text a moderator may receive
+                          (policy.mjs), which parts are read (slices.mjs), the verdict
+                          cache, the OpenAI moderator, and the result that may leave (run.mjs)
+    labRefusal.mjs        a lab's usage-policy refusal, read from its error code alone
     errorReport.mjs, trace.mjs, counters.mjs
                           what leaves the enclave about a request: coded failure reports,
                           the content-free per-request trace, the /health counters
@@ -995,6 +1120,25 @@ plaintext otherwise, with an expiration required either way. Anything missing
 the Responses API's minimum of 16, `RESPONSES_MIN_MAX_OUTPUT_TOKENS` in
 `eligibility.mjs`, which documents why that is a skip and not a clamp) skips the
 candidate and the request rides OpenRouter, exactly like the Fireworks path.
+
+### OpenAI and Azure OpenAI direct upstreams (api_style: 'openai-responses')
+
+The same Responses translation as Bedrock, with a Bearer key instead of SigV4
+(`bedrock.mjs` `buildOpenAIResponsesRequest`). Two providers use it, each bound
+to one host and one key in `upstreamBinding.mjs`:
+
+| provider | host | path | key_ref |
+|---|---|---|---|
+| `openai` | `api.openai.com` | `/v1/responses` | `openai` |
+| `azure` | `ppq-foundry.services.ai.azure.com` | `/openai/v1/responses` | `foundry` |
+
+`azure` shares the Foundry tunnel and key with the `foundry` provider
+(Fireworks' chat dialect on the same resource); the binding keeps each
+provider on its own dialect. Both are offered on chat, `/v1/messages`
+(translated) and `/v1/responses` (pass-through). Azure echoes the bare
+deployment id as `model`; it is rewritten to the public slug like OpenAI's
+dated snapshot. `azure` is in `ZDR_DIRECT_PROVIDERS` (the ppq-foundry
+abuse-monitoring exemption covers models sold by Azure); `openai` is not.
 
 ### Non-streaming callers: streamed from the upstream, assembled here (#411)
 

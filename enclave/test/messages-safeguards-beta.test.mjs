@@ -32,3 +32,18 @@ test('directProject: safeguards ride to Anthropic only with the beta; never to F
   assert.equal(JSON.stringify(oa.body).includes('safeguards'), false);
   assert.equal(BODY.safeguards, SG, 'the caller body is not mutated (the OpenRouter fallback still sends it)');
 });
+
+test('directProject: Respan is on Anthropic’s wire, so safeguards ride to it under the same rule (horse-power #1462)', () => {
+  const respan = row('respan', 'anthropic/claude-opus-5-5');
+  const withBeta = MESSAGES_DIALECT.directProject(BODY, respan, { headers: { 'anthropic-beta': BETA } });
+  assert.deepEqual(withBeta.body.safeguards, SG);
+  assert.equal(withBeta.body.model, 'anthropic/claude-opus-5-5');
+  assert.equal(withBeta.body.disable_log, true, 'Respan’s own field is still set');
+
+  // Without the beta the gateway answers 400 as Anthropic does (probed 2026-12-03): dropped.
+  const noBeta = MESSAGES_DIALECT.directProject(BODY, respan, { headers: {} });
+  assert.equal('safeguards' in noBeta.body, false);
+  assert.equal(noBeta.body.disable_log, true);
+  assert.equal('disable_log' in BODY, false, 'the caller body is not mutated');
+  assert.equal(BODY.safeguards, SG);
+});

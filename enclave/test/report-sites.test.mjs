@@ -47,9 +47,12 @@ const EXPECTED = [
   ['MODEL_REJECTED', 'true'],              // pii: the resolved model is private or Tinfoil-routed (hp #1046)
   ['PII_DETECTOR_FAILED', 'true'],         // fails closed before the model: 503, no settle
   ['TRANSFORM_FAILED', 'true'],
+  ['MODERATION_BLOCKED', 'true'],          // lab moderation in enforce: refused before any upstream, no settle (hp ADR 0005)
   ['MODEL_REJECTED_PRIVATE_PATH', 'true'],
   ['UPSTREAM_UNREACHABLE', 'true'],        // public model routed to the private provider
   ['TINFOIL_ATTESTATION_FAILED', 'false'], // candidate skipped; a final unreachable follows
+  ['UPSTREAM_ERROR_STATUS', 'true'],       // a lab's policy refusal (cyber_policy) is the answer: not replayed on OpenRouter, no settle
+  ['MODEL_REJECTED', 'true'],              // direct-only model refused 400: the caller's request, no settle; releases the hold (#496)
   ['UPSTREAM_UNREACHABLE', 'true'],        // direct-only model: its one upstream was skipped or failed, no fallback
   ['UPSTREAM_UNREACHABLE', 'false'],       // provider/host/key_ref disagree: the next candidate is tried
   ['UPSTREAM_UNREACHABLE', 'false'],       // binding violation: the next candidate is tried
@@ -99,8 +102,11 @@ const EXPECTED = [
   ['FREE_MODEL_UNAUTHORIZED', 'true'],     // dialect relay: free alias without hp's is_free, refused (Oct 17-19 reports)
   ['PII_DETECTOR_FAILED', 'true'],         // dialect relay pii: fails closed before the model, no settle
   ['CLIENT_ABORT', 'true'],                // dialect relay pii: client left during detection, no settle
+  ['MODERATION_BLOCKED', 'true'],          // dialect relay: lab moderation in enforce, refused before any upstream (hp ADR 0005)
   ['CLIENT_ABORT', 'true'],                // dialect relay abandonBeforeUpstream: client gone before a send (hp #1139 phase 2), no settle
   ['UPSTREAM_UNREACHABLE', 'false'],       // dialect relay: a direct candidate refused by the family binding, next is tried (hp #1139 phase 2)
+  ['UPSTREAM_ERROR_STATUS', 'true'],       // dialect relay: a lab's policy refusal is the answer, no settle
+  ['MODEL_REJECTED', 'true'],              // dialect relay: direct-only model refused 400, no settle; releases the hold (#496)
   ['UPSTREAM_UNREACHABLE', 'true'],        // dialect relay: direct-only model, its one candidate skipped or failed, refused at the terminal (hp #1220)
   ['UPSTREAM_UNREACHABLE', 'true'],        // dialect relay: OpenRouter unreachable
   ['UPSTREAM_ERROR_STATUS', 'true'],       // dialect relay: a refused request never settles
@@ -160,8 +166,11 @@ test('each handler marks settling as started before it settles', () => {
 });
 
 test('every settle carries the failure_code its handler recorded', () => {
-  const settles = SRC.match(/reportSettlement\(\{[\s\S]*?\n\s*\}\);/g);
+  // The chat and dialect-relay settles go through settleWithModeration, which
+  // adds the moderation result when the request had one (hp ADR 0005).
+  const settles = SRC.match(/(?:reportSettlement\(\{|settleWithModeration\(\{)[\s\S]*?\n\s*\}(?:, moderation)?\);/g);
   assert.equal(settles.length, 5);
+  assert.equal(SRC.match(/settleWithModeration\(\{/g).length, 2);
   for (const body of settles) assert.match(body, /failure_code: settleFailureCode,/);
 });
 

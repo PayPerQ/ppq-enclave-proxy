@@ -34,6 +34,8 @@
  * long carries no outcome.
  */
 
+import { isLabRefusalCode } from './labRefusal.mjs';
+
 /** OpenAI-style finish reasons the trace reports; anything else is dropped. */
 export const FINISH_REASONS = Object.freeze([
   'stop',
@@ -67,6 +69,26 @@ const ERROR_OBJECT_RE = /(?<!\\)"error"\s*:\s*\{/;
 /** The whole value, not a prefix: `4294967295` and `"403_policy"` are not codes. */
 const ERROR_CODE_RE = /(?<!\\)"code"\s*:\s*(?:"(\d{3})"|(\d{3}))(?=\s*[,}\]])/;
 const PROVIDER_NAME_RE = /(?<!\\)"provider_name"\s*:\s*"([A-Za-z0-9 ._-]{1,40})"/;
+/**
+ * An error object's code when it is a WORD (`"code":"cyber_policy"`), not the
+ * HTTP-shaped number above. Kept only when it is a listed lab refusal
+ * (labRefusal.mjs): a closed set, so no provider string becomes a trace value.
+ */
+const ERROR_WORD_RE = /(?<!\\)"code"\s*:\s*"([a-z][a-z0-9_]{0,39})"(?=\s*[,}\]])/;
+/**
+ * The model declined in its structured refusal field: a `refusal` member
+ * holding a non-empty string (chat `message.refusal` / `delta.refusal`, a
+ * Responses `refusal` content part or `response.refusal.delta` event). Only
+ * that the member is a non-empty string is read, never the string.
+ */
+const REFUSAL_RE = /(?<!\\)"refusal"\s*:\s*"[^"]/;
+/**
+ * A Responses `response.refusal.delta` event carries the refusal text in
+ * `delta`, with no `refusal` member. The event type is matched exactly, so an
+ * ordinary `response.output_text.delta` is not read as one.
+ */
+const REFUSAL_DELTA_TYPE_RE = /(?<!\\)"type"\s*:\s*"response\.refusal\.delta"/;
+const NONEMPTY_DELTA_RE = /(?<!\\)"delta"\s*:\s*"[^"]/;
 
 function lastMatch(re, text) {
   let m;
@@ -126,6 +148,7 @@ export function readOutcomeLine(line) {
   // field the client sees is `stop`, the provider's reason is here.
   const incomplete = lastMatch(INCOMPLETE_RE, text);
   if (incomplete === 'content_filter') out.finish_reason = 'content_filter';
+  if (REFUSAL_RE.test(text) || (REFUSAL_DELTA_TYPE_RE.test(text) && NONEMPTY_DELTA_RE.test(text))) out.refusal = true;
   const block = lastMatch(BLOCK_REASON_RE, text);
   if (block !== undefined && OUTCOME_TOKEN_RE.test(block)) out.block_reason = block;
   const errAt = text.search(ERROR_OBJECT_RE);
@@ -143,6 +166,8 @@ function readErrorObject(after) {
   if (code) out.error_code = Number(code[1] ?? code[2]);
   const provider = providerSlug(after.match(PROVIDER_NAME_RE)?.[1]);
   if (provider) out.error_provider = provider;
+  const word = after.match(ERROR_WORD_RE)?.[1];
+  if (isLabRefusalCode(word)) out.error_type = word;
   return out;
 }
 

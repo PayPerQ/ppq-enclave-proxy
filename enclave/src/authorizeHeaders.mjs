@@ -28,7 +28,7 @@
  * other value is left out.
  */
 import { enclaveClientIpMac } from './passthrough.mjs';
-import { clientRequestId } from './trace.mjs';
+import { clientRequestId, userAgent } from './trace.mjs';
 
 // Cleartext credential + intent headers hp parses with the same precedence as
 // /chat/completions. `x-ppq-intent` is deliberately forwarded (title requests
@@ -40,6 +40,9 @@ export const AUTHORIZE_FORWARDED_HEADERS = Object.freeze([
   'x-query-source',
   'x-ppq-intent',
 ]);
+
+/** The header the caller's bounded User-Agent rides to hp under. */
+export const CLIENT_USER_AGENT_HEADER = 'x-ppq-client-user-agent';
 
 /**
  * @param {import('node:http').IncomingHttpHeaders} reqHeaders  the client's request headers
@@ -61,6 +64,13 @@ export function authorizeHeaders(reqHeaders, { host, bodyLength, clientIp, secre
     const v = reqHeaders?.[name];
     if (typeof v === 'string' && v) headers[name] = v;
   }
+  // The caller's User-Agent, in the bounded form the trace has always carried
+  // (trace.mjs userAgent: the first 200 printable-ASCII characters), so hp can
+  // weigh the client at authorize time and not only after the request
+  // (horse-power ADR 0005). Under its own name: the `user-agent` of this call
+  // is the enclave's.
+  const ua = userAgent(reqHeaders?.['user-agent']);
+  if (ua) headers[CLIENT_USER_AGENT_HEADER] = ua;
   const id = clientRequestId(requestId);
   if (id) headers['x-request-id'] = id;
   if (typeof secret === 'string' && secret) headers['x-enclave-secret'] = secret;
