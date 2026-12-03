@@ -85,6 +85,11 @@ import { ReasoningMirror, REASONING_MIRROR_PROVIDERS } from './reasoningMirror.m
 import { VeniceCitationTranslator } from './veniceCitations.mjs';
 import { classifyDirectOnlyRefusal, directOnlyRefusalReason, directOnlyFor, directOnlyNamespaceFor, directOnlyProviders } from './directOnly.mjs';
 import { abliterationFailureDetail, readFailureBody, shouldClassifyFailureBody } from './directFailureBody.mjs';
+import { LAB_REFUSAL_STATUS, labRefusalCode, labRefusalMessage, shouldReadLabRefusal } from './labRefusal.mjs';
+import { parseModerationPolicies, policyForPayload } from './moderation/policy.mjs';
+import { createVerdictCache } from './moderation/cache.mjs';
+import { OPENAI_MODERATION_HOST, createOpenAiModerator } from './moderation/openaiModeration.mjs';
+import { MODERATION_REFUSAL, moderationReport, runModeration } from './moderation/run.mjs';
 import {
   DECISIONS_COST_SOURCE,
   DECISIONS_UPSTREAM_PATH,
@@ -358,6 +363,61 @@ const UPSTREAM_KEYS = {
   elevenlabs: process.env.ELEVENLABS_API_KEY || '',
   abliteration: process.env.ABLITERATION_API_KEY || '',
 };
+
+// Lab moderation (horse-power ADR 0005; moderation/). The moderators this
+// process can run, by the name a policy calls them. `openai-moderation` is
+// OpenAI's moderation endpoint, reached through the tunnel api.openai.com
+// already has, on a key of its own: a key that can call nothing but that
+// endpoint, separate from the `openai` inference key so neither's rotation
+// touches the other. Empty when the tunnel or the key is missing: a policy
+// naming the moderator then reports `unavailable` and the request goes ahead.
+const moderators = (() => {
+  const port = UPSTREAM_PORTS[OPENAI_HOST];
+  const apiKey = process.env.OPENAI_MODERATION_API_KEY || '';
+  if (!port || !apiKey) return {};
+  return {
+    'openai-moderation': createOpenAiModerator({
+      fetch: createTunnelFetch({ tunnels: { [OPENAI_MODERATION_HOST]: port } }),
+      apiKey,
+    }),
+  };
+})();
+// Verdicts by hash of the text screened, never the text (moderation/cache.mjs).
+const moderationCache = createVerdictCache();
+
+/**
+ * Start screening a request that is about to be sent, when a policy from hp
+ * covers the model it is being sent to. Resolves to the result that may leave
+ * the enclave (moderation/run.mjs), or null when no policy applies. Never
+ * rejects, and bounded by the policy's timeout.
+ *
+ * @param {object} auth the authorize answer (its validated `moderation` policies)
+ * @param {object} routed the body whose model, `models` and `fallbacks` say where the request may go
+ * @param {object} body the content about to be sent (after PII redaction, when on)
+ * @param {'chat'|'responses'|'messages'} dialect
+ */
+function startModeration(auth, routed, body, dialect) {
+  const policy = policyForPayload(auth.moderation, routed);
+  if (!policy) return null;
+  const run = runModeration({ policy, body, dialect, moderators, cache: moderationCache }).then((result) => {
+    const report = moderationReport(result) ?? null;
+    // The cache and timing counts feed the /health aggregates only; they are
+    // not on the report that leaves with the settle.
+    if (report) counters.moderation({ ...report, cache_hits: result.cache_hits, latency_ms: result.latency_ms });
+    return report;
+  });
+  return { policy, run };
+}
+
+/**
+ * Queue a settle, with the request's moderation result on it when there is
+ * one. The result is awaited, which the policy's timeout bounds; a request
+ * with no policy settles at once, exactly as before.
+ */
+function settleWithModeration(meta, moderation) {
+  if (!moderation) return reportSettlement(meta);
+  moderation.run.then((result) => reportSettlement(result ? { ...meta, moderation: result } : meta));
+}
 // Tinfoil's attestation service, a control-plane tunnel: one bundle fetch per
 // attestation TTL (or per router key rotation), never per request.
 const TINFOIL_ATC_PORT = Number(process.env.TINFOIL_ATC_PORT || 0);
@@ -859,6 +919,11 @@ function authorizeWithHorsepower(reqHeaders, model, maxTokens, inputBytes, input
               Number.isInteger(body.max_tokens_cap) && body.max_tokens_cap > 0
                 ? body.max_tokens_cap
                 : null,
+            // Lab moderation policies (hp ADR 0005), validated against what
+            // this build allows (moderation/policy.mjs): an unknown moderator
+            // or a lab it may not receive is dropped here. Absent on older hp
+            // or while every lab is off → none, and nothing is screened.
+            moderation: parseModerationPolicies(body.moderation),
           });
         });
       },
@@ -976,12 +1041,25 @@ const settleQueue = createSettleQueue({
  * Never throws and never awaited: reporting a failure must not become a second
  * failure, and must not delay the response the caller is already owed.
  */
-function reportEnclaveError(code, fields = {}) {
+function reportEnclaveError(code, fields = {}, moderation = null) {
   // One per report SENT, counted before the settle-host check so /health sees
   // it even when nothing can be delivered. NOT the request's outcome: a
   // request may send several reports (see counters.mjs); its one outcome is
   // recorded by the request-local `finalize` in handleChatCompletion.
   counters.errorReport(code);
+  // A request that was screened (lab moderation, hp ADR 0005) and then failed
+  // has no settle to carry its verdict, so its terminal report does. The run
+  // is bounded by the policy's timeout and never rejects; the caller has
+  // already been answered, so waiting delays only the report.
+  if (moderation) {
+    moderation.run.then((result) => sendEnclaveError(code, result ? { ...fields, moderation: result } : fields));
+    return;
+  }
+  sendEnclaveError(code, fields);
+}
+
+/** Deliver one error report to hp. Best effort: one attempt, never throws. */
+function sendEnclaveError(code, fields) {
   if (!cfg.settleHost) return;
   const body = buildErrorReport(code, fields);
   if (!body) {
@@ -1613,6 +1691,36 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
   applySafetyIdentifier(payload, billedCreditId, cfg.safetySecret);
   traceRec.setOrProvider(payload.provider);
 
+  // Lab moderation (hp ADR 0005; moderation/): when a policy covers the lab
+  // of the model this request is going to, the parts of it that state intent
+  // are screened. What is screened is `basePayload`: the content every
+  // upstream body is built from, after PII redaction. In `observe` the screen
+  // runs alongside the request and its result rides the settle. In `enforce`
+  // it is awaited here, bounded by the policy's timeout, and a request at a
+  // threshold is refused before any upstream; no verdict means go ahead.
+  const moderation = startModeration(auth, payload, basePayload, 'chat');
+  if (moderation?.policy.mode === 'enforce') {
+    const verdict = await moderation.run;
+    if (verdict?.blocked) {
+      log(`moderation blocked: ${verdict.lab} ${verdict.top_category ?? ''}`);
+      // Authorized, so hp holds a balance reservation: terminal releases it.
+      reportEnclaveError(ERROR_CODES.MODERATION_BLOCKED, {
+        request_id: requestId,
+        settle_id: settleId,
+        terminal: true,
+        ...piiUnbilled(),
+        credit_id: billedCreditId,
+        api_key_id: billedApiKeyId,
+        model: reportableModel,
+        query_source: querySource,
+        moderation: verdict,
+        trace: traceOf(traceRec),
+      });
+      finalize(ERROR_CODES.MODERATION_BLOCKED);
+      return sendJson(res, MODERATION_REFUSAL.status, { error: { message: MODERATION_REFUSAL.message, code: MODERATION_REFUSAL.code } });
+    }
+  }
+
   // The OpenRouter request spec — the terminal fallback (fully-transformed body).
   const orBodyStr = JSON.stringify(payload);
   const orSpec = {
@@ -1665,7 +1773,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
       model: reportableModel,
       query_source: querySource,
       trace: traceOf(traceRec),
-    });
+    }, moderation);
     finalize(ERROR_CODES.MODEL_REJECTED_PRIVATE_PATH);
     return sendJson(res, 400, {
       error: { message: 'private/* models are not routable on this path yet', code: 400 },
@@ -1687,7 +1795,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
       upstream_status: 0,
       query_source: querySource,
       trace: traceOf(traceRec),
-    });
+    }, moderation);
     finalize(ERROR_CODES.UPSTREAM_UNREACHABLE);
     return sendJson(res, 502, { error: { message: 'upstream routing refused', code: 502 } });
   }
@@ -1760,6 +1868,10 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
   // next upstream to get around the refusal: every later candidate is skipped
   // and the terminal answers for the refusal.
   let contentRefused = false;
+  // Set when a model lab refused the request under its usage policy and said
+  // so by code (labRefusal.mjs: OpenAI's `cyber_policy`). The refusal is the
+  // answer: the prompt is not replayed against another upstream.
+  let labRefusal = null;
   for (let i = 0; i < candidates.length; i++) {
     const cand = candidates[i];
     const terminal = i === candidates.length - 1;
@@ -1774,6 +1886,30 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
       // has failed by the time the loop reaches here, so answer for what
       // happened; the answer names the id the caller sent, not the slug hp
       // routed it to.
+      if (labRefusal && !directOnly) {
+        if (clientGone) return abandonBeforeUpstream(labRefusal.provider, LAB_REFUSAL_STATUS, skippedCandidates, failedCandidates);
+        log(`lab refusal: ${labRefusal.provider} ${labRefusal.code}`);
+        traceRec.setRoute({ skipped: skippedCandidates, failed: failedCandidates });
+        // Terminal: nothing was served, nothing settles, and hp's balance
+        // reservation is released. Under the code a passed-through upstream
+        // status has always used, with the lab's own code beside it.
+        reportEnclaveError(ERROR_CODES.UPSTREAM_ERROR_STATUS, {
+          request_id: requestId,
+          settle_id: settleId,
+          terminal: true,
+          ...piiUnbilled(),
+          credit_id: billedCreditId,
+          api_key_id: billedApiKeyId,
+          model: reportableModel,
+          provider: labRefusal.provider,
+          upstream_status: LAB_REFUSAL_STATUS,
+          upstream_code: labRefusal.code,
+          query_source: querySource,
+          trace: traceOf(traceRec),
+        }, moderation);
+        finalize(ERROR_CODES.UPSTREAM_ERROR_STATUS);
+        return sendJson(res, LAB_REFUSAL_STATUS, { error: { message: labRefusalMessage(), code: labRefusal.code } });
+      }
       if (directOnly) {
         // The client may have hung up while the one candidate that could
         // serve it was tried. The close handler already named the outcome
@@ -1829,7 +1965,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
             upstream_param: reportedFailure?.param,
             query_source: querySource,
             trace: traceOf(traceRec),
-          });
+          }, moderation);
         } else {
           reportEnclaveError(ERROR_CODES.UPSTREAM_UNREACHABLE, {
             request_id: requestId,
@@ -1847,7 +1983,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
             upstream_param: reportedFailure?.param,
             query_source: querySource,
             trace: traceOf(traceRec),
-          });
+          }, moderation);
         }
         finalize(code);
         return sendDirectOnlyRefusal(res, refusal);
@@ -2114,6 +2250,16 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
       const detail = abliterationFailureDetail(attempt.statusCode, await readFailureBody(attempt.res));
       failureKind = detail.kind;
       failureLabels = { ...(detail.code ? { code: detail.code } : {}), ...(detail.param ? { param: detail.param } : {}) };
+    } else if (attempt.res && shouldReadLabRefusal(cand.provider, attempt.statusCode)) {
+      // An OpenAI model's 400: its error code is read, bounded and timed, to
+      // tell the lab's policy refusal from a bad request (labRefusal.mjs).
+      // Any other code is not kept and the fallback proceeds as before.
+      const code = labRefusalCode(await readFailureBody(attempt.res));
+      if (code) {
+        failureKind = 'content_policy';
+        failureLabels = { code };
+        labRefusal = { provider: cand.provider, code };
+      }
     } else if (attempt.res) {
       drain(attempt.res);
     }
@@ -2145,7 +2291,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
         upstream_status: lastFailure.status,
         query_source: querySource,
         trace: traceOf(traceRec),
-      });
+      }, moderation);
       finalize(ERROR_CODES.UPSTREAM_UNREACHABLE);
       return sendJson(res, 502, { error: { message: 'upstream unreachable', code: 502 } });
     }
@@ -2169,7 +2315,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
       upstream_status: lastFailure?.status,
       query_source: querySource,
       trace: traceOf(traceRec),
-    });
+    }, moderation);
     finalize(ERROR_CODES.UPSTREAM_UNREACHABLE);
     // Named as such: a private request has no fallback, so "unreachable" here
     // means the private path itself, not a provider hiccup the next candidate
@@ -2334,7 +2480,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
         upstream_status: chosen.statusCode,
         query_source: querySource,
         trace: traceOf(traceRec),
-      });
+      }, moderation);
       finalize(ERROR_CODES.STREAM_FAILED);
       return sendJson(res, 502, { error: { message: 'private model response unreadable', code: 502 } });
     }
@@ -2359,7 +2505,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
           upstream_status: chosen.statusCode,
           query_source: querySource,
           trace: traceOf(traceRec),
-        });
+        }, moderation);
         finalize(ERROR_CODES.STREAM_FAILED);
         return sendJson(res, 502, { error: { message: 'private model response unreadable', code: 502 } });
       }
@@ -2818,7 +2964,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
     // Content-free billing metadata. For a direct upstream: bill on the public
     // or_slug (so hp margins match) and report provider + wire/served model ids
     // so hp prices from the catalog rate table (no OR cost / generation id).
-    reportSettlement({
+    settleWithModeration({
       request_id: String(requestId),
       settle_id: settleId,
       credit_id: billedCreditId,
@@ -2944,7 +3090,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
       // What happened to the request, for support lookups by credit id
       // (trace.mjs). Bounded and content-free; undefined if it failed to build.
       trace: traceOf(traceRec),
-    });
+    }, moderation);
   };
 
   // The client went away before the stream finished. Cancel the upstream at
@@ -4883,6 +5029,32 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
   // the tool-support strip.
   if (isFreeModel) d.applyFreeModelStrip(body);
   if (auth.strip_tools) d.applyToolStrip(body);
+
+  // Lab moderation (hp ADR 0005; moderation/), as on the chat path: the
+  // intent-bearing parts of the body about to be sent, in this dialect's own
+  // shape, when a policy covers the lab of its model. `observe` rides the
+  // settle; `enforce` is awaited here and refuses at a threshold.
+  const moderation = startModeration(auth, body, body, d.name);
+  if (moderation?.policy.mode === 'enforce') {
+    const verdict = await moderation.run;
+    if (verdict?.blocked) {
+      log(`${d.name} moderation blocked: ${verdict.lab} ${verdict.top_category ?? ''}`);
+      reportEnclaveError(ERROR_CODES.MODERATION_BLOCKED, {
+        request_id: requestId,
+        settle_id: settleId,
+        terminal: true,
+        ...piiUnbilled(),
+        credit_id: billedCreditId,
+        api_key_id: billedApiKeyId,
+        model: reportableModel,
+        query_source: querySource,
+        moderation: verdict,
+        trace: traceOf(traceRec),
+      });
+      finalize(ERROR_CODES.MODERATION_BLOCKED);
+      return sendDialectError(res, d, MODERATION_REFUSAL.status, MODERATION_REFUSAL.message, {}, MODERATION_REFUSAL.code);
+    }
+  }
   // hp #1139 phase 2: a direct provider that serves this dialect natively
   // (d.directProviders — Fireworks on the Messages dialect) is tried before
   // OpenRouter, the way the chat path walks its candidates: binding, tunnel
@@ -4909,6 +5081,9 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
   // An upstream's safety filter refused this content: no later candidate is
   // asked (the chat loop's `contentRefused`).
   let relayContentRefused = false;
+  // A model lab refused the request under its usage policy, by code
+  // (labRefusal.mjs): the refusal is the answer, as on the chat path.
+  let relayLabRefusal = null;
   // The client went away before anything was sent: nothing to answer and
   // nothing settles; the terminal client_abort report is the one trace the
   // request leaves and releases hp's hold (horse-power #1046). The chat
@@ -4929,7 +5104,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
       query_source: querySource,
       ...piiUnbilled(),
       trace: traceOf(traceRec),
-    });
+    }, moderation);
   };
   // A HARD provider pin (hp #1060: `only: [...]`) names where OpenRouter must
   // route; a direct provider is not that place, whatever hp's candidate list
@@ -5147,6 +5322,15 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
       const detail = abliterationFailureDetail(direct.statusCode, await readFailureBody(direct.res));
       failureKind = detail.kind;
       failureLabels = { ...(detail.code ? { code: detail.code } : {}), ...(detail.param ? { param: detail.param } : {}) };
+    } else if (direct.res && shouldReadLabRefusal(cand.provider, direct.statusCode)) {
+      // The chat loop's rule: an OpenAI model's 400 is read for the lab's
+      // policy refusal code and nothing else.
+      const code = labRefusalCode(await readFailureBody(direct.res));
+      if (code) {
+        failureKind = 'content_policy';
+        failureLabels = { code };
+        relayLabRefusal = { provider: cand.provider, code };
+      }
     } else if (direct.res) {
       drain(direct.res);
     }
@@ -5171,6 +5355,26 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
     // would serve the base model's standard tier under the premium name.
     // Answer for what happened to its one candidate, in this dialect's error
     // shape, naming the id the caller sent.
+    if (relayLabRefusal && !relayDirectOnly) {
+      log(`${d.name} lab refusal: ${relayLabRefusal.provider} ${relayLabRefusal.code}`);
+      traceRec.setRoute({ skipped: skippedCandidates, failed: failedCandidates });
+      reportEnclaveError(ERROR_CODES.UPSTREAM_ERROR_STATUS, {
+        request_id: requestId,
+        settle_id: settleId,
+        terminal: true,
+        ...piiUnbilled(),
+        credit_id: billedCreditId,
+        api_key_id: billedApiKeyId,
+        model: reportableModel,
+        provider: relayLabRefusal.provider,
+        upstream_status: LAB_REFUSAL_STATUS,
+        upstream_code: relayLabRefusal.code,
+        query_source: querySource,
+        trace: traceOf(traceRec),
+      }, moderation);
+      finalize(ERROR_CODES.UPSTREAM_ERROR_STATUS);
+      return sendDialectError(res, d, LAB_REFUSAL_STATUS, labRefusalMessage(), {}, relayLabRefusal.code);
+    }
     if (relayDirectOnly) {
       const own = (auth.upstreams || []).find((c) => relayDirectOnlyList.includes(c?.provider));
       const relayReportedFailure = [...failedCandidates].reverse().find((f) => relayDirectOnlyList.includes(f.provider));
@@ -5215,7 +5419,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
           upstream_param: relayReportedFailure?.param,
           query_source: querySource,
           trace: traceOf(traceRec),
-        });
+        }, moderation);
       } else {
         reportEnclaveError(ERROR_CODES.UPSTREAM_UNREACHABLE, {
           request_id: requestId,
@@ -5233,7 +5437,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
           upstream_param: relayReportedFailure?.param,
           query_source: querySource,
           trace: traceOf(traceRec),
-        });
+        }, moderation);
       }
       finalize(code);
       const headers = refusal.status === 429 || refusal.status === 503
@@ -5298,7 +5502,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
       query_source: querySource,
       ...piiUnbilled(),
       trace: traceOf(traceRec),
-    });
+    }, moderation);
     finalize(ERROR_CODES.UPSTREAM_UNREACHABLE);
     return sendDialectError(res, d, 502, 'upstream unreachable');
   }
@@ -5345,7 +5549,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
       query_source: querySource,
       ...piiUnbilled(),
       trace: traceOf(traceRec),
-    });
+    }, moderation);
     finalize(ERROR_CODES.UPSTREAM_ERROR_STATUS);
     traceRec.setStreamEnd('upstream_error');
     let errBody;
@@ -5374,7 +5578,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
         reason: PROVIDER_ACCOUNT_REASON,
         query_source: querySource,
         trace: traceOf(traceRec),
-      });
+      }, moderation);
     }
     const clientErrStatus = accountError ? PROVIDER_ACCOUNT_ERROR_STATUS : attempt.statusCode;
     const text = accountError
@@ -5664,7 +5868,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
           trace: traceOf(traceRec),
         });
       }
-      reportSettlement({
+      settleWithModeration({
         request_id: String(requestId),
         settle_id: settleId,
         credit_id: billedCreditId,
@@ -5723,7 +5927,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
         route_bail_field: chosenDirect ? undefined : routeBailField(skippedCandidates[0]?.field),
         direct_provider: chosenDirect ? chosenDirect.provider : undefined,
         trace: traceOf(traceRec),
-      });
+      }, moderation);
     })();
   };
 
@@ -6749,6 +6953,7 @@ function requestRouter(req, res) {
       // PII redaction counters (counts, latency buckets, failure reasons,
       // restoration misses): never a surface, a placeholder or the mapping.
       pii_redaction: counters.piiSnapshot(),
+      moderation: counters.moderationSnapshot(),
       // Tinfoil's router key for Class B private/* requests (#210): whether
       // one has been verified, when, and against which measurement. Never the
       // key. `configured: false` means no ATC tunnel — private/* requests on

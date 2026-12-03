@@ -15,7 +15,7 @@ test('carries the credential/intent allow-list and the fixed envelope', () => {
       'x-credit-id': 'c-3',
       'x-query-source': 'web',
       'x-ppq-intent': 'title',
-      'user-agent': 'not forwarded',
+      'user-agent': 'pentest-harness/1.0',
       cookie: 'not forwarded',
     },
     base,
@@ -29,6 +29,8 @@ test('carries the credential/intent allow-list and the fixed envelope', () => {
     'x-credit-id': 'c-3',
     'x-query-source': 'web',
     'x-ppq-intent': 'title',
+    // The caller's User-Agent rides under its own name, bounded (below).
+    'x-ppq-client-user-agent': 'pentest-harness/1.0',
   });
   assert.deepEqual([...AUTHORIZE_FORWARDED_HEADERS], ['authorization', 'x-api-key', 'x-credit-id', 'x-query-source', 'x-ppq-intent']);
 });
@@ -116,4 +118,13 @@ test('an id outside the accepted correlation-id shape is left out, never truncat
     assert.equal('x-request-id' in authorizeHeaders({}, { ...base, requestId: bad }), false, String(bad));
   }
   assert.equal(authorizeHeaders({}, { ...base, requestId: 'a'.repeat(64) })['x-request-id'], 'a'.repeat(64));
+});
+
+test('the client User-Agent is bounded like the trace copy: 200 printable-ASCII characters or nothing', () => {
+  assert.equal(authorizeHeaders({ 'user-agent': 'a'.repeat(500) }, base)['x-ppq-client-user-agent'], 'a'.repeat(200));
+  assert.equal('x-ppq-client-user-agent' in authorizeHeaders({ 'user-agent': 'line\r\nx-enclave-secret: forged' }, base), false);
+  assert.equal('x-ppq-client-user-agent' in authorizeHeaders({ 'user-agent': 'caf\u00e9' }, base), false);
+  assert.equal('x-ppq-client-user-agent' in authorizeHeaders({}, base), false);
+  // A client cannot set the forwarded header directly.
+  assert.equal('x-ppq-client-user-agent' in authorizeHeaders({ 'x-ppq-client-user-agent': 'forged' }, base), false);
 });
