@@ -130,6 +130,15 @@ proxy, which the enclave cannot see. To raise it, change the number on the
 `9462` line of `scripts/run-host.sh` and run a cutover; check the thread budget
 above first, since each added worker is one more task.
 
+**The Respan tunnel (`gateway.respan.ai`, vsock 9463) also starts at 256
+workers.** Unlike Abliteration AI it can carry a large share of traffic: every
+Claude request horse-power offers it first. 256 is sized for a partial
+rollout. Before Respan takes most Claude traffic, compare its in-flight
+requests at peak with 256 and raise the number on the `9463` line of
+`scripts/run-host.sh` (the Anthropic tunnel, which carried that traffic before,
+has 1024). The symptom of too few is the same: Claude requests slow to start
+with a healthy provider and no enclave errors.
+
 ## Load balancers
 
 | NLB | Target group | Port | Client IP | Health check |

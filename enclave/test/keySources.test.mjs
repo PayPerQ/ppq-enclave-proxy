@@ -29,6 +29,7 @@ test('reports the marker boot.sh exported, per secret', () => {
     DEEPGRAM_KEY_SOURCE: 'absent',
     ELEVENLABS_KEY_SOURCE: 'init-plaintext',
     ABLITERATION_KEY_SOURCE: 'kms',
+    RESPAN_KEY_SOURCE: 'kms-failed',
     OPENAI_MODERATION_KEY_SOURCE: 'kms',
   });
   assert.deepEqual(s, {
@@ -43,6 +44,7 @@ test('reports the marker boot.sh exported, per secret', () => {
     deepgram: 'absent',
     elevenlabs: 'init-plaintext',
     abliteration: 'kms',
+    respan: 'kms-failed',
     openai_moderation: 'kms',
   });
 });
@@ -63,6 +65,7 @@ test('an unset marker is `unknown`, never `absent`', () => {
     deepgram: 'unknown',
     elevenlabs: 'unknown',
     abliteration: 'unknown',
+    respan: 'unknown',
     openai_moderation: 'unknown',
   });
   assert.equal(keySources({ OPENROUTER_KEY_SOURCE: '' }).openrouter, 'unknown');
@@ -105,6 +108,7 @@ test('carries nothing derived from a secret', () => {
     DEEPGRAM_KEY_SOURCE: 'kms',
     ELEVENLABS_KEY_SOURCE: 'absent',
     ABLITERATION_KEY_SOURCE: 'init-plaintext',
+    RESPAN_KEY_SOURCE: 'kms',
     OPENAI_MODERATION_KEY_SOURCE: 'init-plaintext',
   }));
   for (const v of values) {

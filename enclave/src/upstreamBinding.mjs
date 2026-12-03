@@ -50,7 +50,10 @@ const UNIVERSAL = 'openrouter.ai';
  */
 export const FAMILY_BINDINGS = Object.freeze({
   // Anthropic models go direct to Anthropic's Messages API, or via OpenRouter.
-  'anthropic/': ['api.anthropic.com'],
+  // `gateway.respan.ai` is Respan's gateway to the same API (horse-power
+  // #1462); FAMILY_HOST_PROVIDERS and the `respan` provider binding below hold
+  // it to model ids that name Anthropic as the upstream.
+  'anthropic/': ['api.anthropic.com', 'gateway.respan.ai'],
   // OpenAI frontier models are served from Bedrock's OpenAI-Responses surface
   // (bedrock-mantle), the only endpoint that carries them. Two regions are
   // provisioned, so both are legitimate.
@@ -118,6 +121,7 @@ export const MODEL_BINDINGS = Object.freeze({
  */
 export const FAMILY_HOST_PROVIDERS = Object.freeze({
   'openai/': Object.freeze({ 'ppq-foundry.services.ai.azure.com': Object.freeze(['azure']) }),
+  'anthropic/': Object.freeze({ 'gateway.respan.ai': Object.freeze(['respan']) }),
 });
 
 /**
@@ -265,6 +269,18 @@ export const PROVIDER_BINDINGS = Object.freeze({
     api_style: 'openai',
   }),
   anthropic: Object.freeze({ hosts: Object.freeze(['api.anthropic.com']), key_ref: 'anthropic', api_style: 'anthropic' }),
+  // Respan's gateway (horse-power #1462), on the Messages wire with its own
+  // key. The gateway chooses among upstreams for a bare model id and serves
+  // the named one for a prefixed id (probed 2026-12-03), so only ids that
+  // name Anthropic are accepted: the model family cannot be served from
+  // another provider behind the gateway. Another family is added by widening
+  // this pattern and FAMILY_BINDINGS together.
+  respan: Object.freeze({
+    hosts: Object.freeze(['gateway.respan.ai']),
+    key_ref: 'respan',
+    api_style: 'anthropic',
+    upstream_model: /^anthropic\/claude-[a-z0-9.-]+$/,
+  }),
   // SigV4 with the host-delivered STS credentials (bedrock.mjs reads the
   // holder, not UPSTREAM_KEYS); hp still names the ref, so it is still bound.
   bedrock: Object.freeze({

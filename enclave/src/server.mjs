@@ -156,6 +156,7 @@ import {
   createTunnelFetch,
   ABLITERATION_HOST,
   FOUNDRY_HOST,
+  RESPAN_HOST,
   OPENAI_HOST,
   isOpenRouter,
   normalizeCandidates,
@@ -345,6 +346,8 @@ const UPSTREAM_PORTS = {
   [ELEVENLABS_HOST]: Number(process.env.ELEVENLABS_PORT || 0),
   // Abliteration AI direct (horse-power #1371).
   [ABLITERATION_HOST]: Number(process.env.ABLITERATION_PORT || 0),
+  // Respan's gateway (horse-power #1462).
+  [RESPAN_HOST]: Number(process.env.RESPAN_PORT || 0),
   // Legacy provider-name fallback (pre-host-keyed hp payloads).
   openrouter: cfg.orPort,
   fireworks: Number(process.env.FIREWORKS_PORT || 0),
@@ -362,6 +365,7 @@ const UPSTREAM_KEYS = {
   deepgram: process.env.DEEPGRAM_API_KEY || '',
   elevenlabs: process.env.ELEVENLABS_API_KEY || '',
   abliteration: process.env.ABLITERATION_API_KEY || '',
+  respan: process.env.RESPAN_API_KEY || '',
 };
 
 // Lab moderation (horse-power ADR 0005; moderation/). The moderators this

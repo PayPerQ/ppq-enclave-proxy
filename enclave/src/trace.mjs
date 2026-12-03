@@ -78,6 +78,8 @@ export const ROUTE_PROVIDERS = Object.freeze([
   'venice',
   // Abliteration AI direct (horse-power #1371).
   'abliteration',
+  // Respan's gateway (horse-power #1462).
+  'respan',
 ]);
 
 /** How a response ended, from the enclave's point of view. */

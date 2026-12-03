@@ -116,6 +116,9 @@ ELEVENLABS_PLAINTEXT="${ELEVENLABS_KEY_PLAINTEXT:-}"
 # Abliteration AI key (horse-power #1371) — OPTIONAL. Same two delivery modes.
 ABLITERATION_CIPHERTEXT="${ABLITERATION_KEY_CIPHERTEXT:-}"
 ABLITERATION_PLAINTEXT="${ABLITERATION_KEY_PLAINTEXT:-}"
+# Respan gateway key (horse-power #1462) — OPTIONAL. Same two delivery modes.
+RESPAN_CIPHERTEXT="${RESPAN_KEY_CIPHERTEXT:-}"
+RESPAN_PLAINTEXT="${RESPAN_KEY_PLAINTEXT:-}"
 # OpenAI moderation key (horse-power ADR 0005) — OPTIONAL. Same two delivery modes.
 OPENAI_MODERATION_CIPHERTEXT="${OPENAI_MODERATION_KEY_CIPHERTEXT:-}"
 OPENAI_MODERATION_PLAINTEXT="${OPENAI_MODERATION_KEY_PLAINTEXT:-}"
@@ -153,7 +156,7 @@ BOX_ID=$(curl -s -m 2 -H "X-aws-ec2-metadata-token: $TOK" \
       http://169.254.169.254/latest/meta-data/instance-id || true)
 
 AKID="" ; SECRET="" ; TOKEN=""
-if [ -n "$CIPHERTEXT" ] || [ -n "$FW_CIPHERTEXT" ] || [ -n "$BR_CIPHERTEXT" ] || [ -n "$ANTH_CIPHERTEXT" ] || [ -n "$VENICE_CIPHERTEXT" ] || [ -n "$FOUNDRY_CIPHERTEXT" ] || [ -n "$OPENAI_CIPHERTEXT" ] || [ -n "$DEEPGRAM_CIPHERTEXT" ] || [ -n "$ELEVENLABS_CIPHERTEXT" ] || [ -n "$ABLITERATION_CIPHERTEXT" ] || [ -n "$OPENAI_MODERATION_CIPHERTEXT" ] || [ -n "$VERTEX_CIPHERTEXT" ] || [ -n "$TINFOIL_CIPHERTEXT" ]; then
+if [ -n "$CIPHERTEXT" ] || [ -n "$FW_CIPHERTEXT" ] || [ -n "$BR_CIPHERTEXT" ] || [ -n "$ANTH_CIPHERTEXT" ] || [ -n "$VENICE_CIPHERTEXT" ] || [ -n "$FOUNDRY_CIPHERTEXT" ] || [ -n "$OPENAI_CIPHERTEXT" ] || [ -n "$DEEPGRAM_CIPHERTEXT" ] || [ -n "$ELEVENLABS_CIPHERTEXT" ] || [ -n "$ABLITERATION_CIPHERTEXT" ] || [ -n "$RESPAN_CIPHERTEXT" ] || [ -n "$OPENAI_MODERATION_CIPHERTEXT" ] || [ -n "$VERTEX_CIPHERTEXT" ] || [ -n "$TINFOIL_CIPHERTEXT" ]; then
   echo ">> fetching IMDS role credentials for in-enclave KMS decrypt"
   ROLE=$(curl -s -H "X-aws-ec2-metadata-token: $TOK" \
         http://169.254.169.254/latest/meta-data/iam/security-credentials/)
@@ -181,6 +184,7 @@ BLOB=$(BL_REGION="$REGION" BL_SETTLE_HOST="$SETTLE_HOST" \
   BL_DEEPGRAM_CT="$DEEPGRAM_CIPHERTEXT" BL_DEEPGRAM_PT="$DEEPGRAM_PLAINTEXT" \
   BL_ELEVENLABS_CT="$ELEVENLABS_CIPHERTEXT" BL_ELEVENLABS_PT="$ELEVENLABS_PLAINTEXT" \
   BL_ABLITERATION_CT="$ABLITERATION_CIPHERTEXT" BL_ABLITERATION_PT="$ABLITERATION_PLAINTEXT" \
+  BL_RESPAN_CT="$RESPAN_CIPHERTEXT" BL_RESPAN_PT="$RESPAN_PLAINTEXT" \
   BL_OAIMOD_CT="$OPENAI_MODERATION_CIPHERTEXT" BL_OAIMOD_PT="$OPENAI_MODERATION_PLAINTEXT" \
   BL_VERTEX_CT="$VERTEX_CIPHERTEXT" BL_VERTEX_PT="$VERTEX_PLAINTEXT" \
   BL_TINFOIL_CT="$TINFOIL_CIPHERTEXT" BL_TINFOIL_PT="$TINFOIL_PLAINTEXT" \
@@ -209,6 +213,7 @@ BLOB=$(BL_REGION="$REGION" BL_SETTLE_HOST="$SETTLE_HOST" \
     deepgram_key_ciphertext: env.BL_DEEPGRAM_CT, deepgram_key_plaintext: env.BL_DEEPGRAM_PT,
     elevenlabs_key_ciphertext: env.BL_ELEVENLABS_CT, elevenlabs_key_plaintext: env.BL_ELEVENLABS_PT,
     abliteration_key_ciphertext: env.BL_ABLITERATION_CT, abliteration_key_plaintext: env.BL_ABLITERATION_PT,
+    respan_key_ciphertext: env.BL_RESPAN_CT, respan_key_plaintext: env.BL_RESPAN_PT,
     openai_moderation_key_ciphertext: env.BL_OAIMOD_CT, openai_moderation_key_plaintext: env.BL_OAIMOD_PT,
     vertex_sa_key_ciphertext: env.BL_VERTEX_CT, vertex_sa_key_plaintext: env.BL_VERTEX_PT,
     tinfoil_key_ciphertext: env.BL_TINFOIL_CT, tinfoil_key_plaintext: env.BL_TINFOIL_PT,
