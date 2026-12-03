@@ -72,3 +72,17 @@ test('dialect dispatch by name; unknown dialects name nothing', () => {
   assert.equal(dialectReasoningEffort('responses', { reasoning: { effort: 'low' } }), 'low');
   assert.equal(dialectReasoningEffort('decisions', { reasoning: { effort: 'low' } }), undefined);
 });
+
+test('messages: the last message-level output_config.effort is the effort, ahead of the request-level one', () => {
+  const turn = (effort) => ({ role: 'system', content: 'x', output_config: { effort } });
+  const user = { role: 'user', content: 'hi' };
+  assert.equal(messagesReasoningEffort({ output_config: { effort: 'low' }, messages: [user, turn('high')] }), 'high');
+  assert.equal(messagesReasoningEffort({ output_config: { effort: 'low' }, messages: [turn('high'), user, turn('max'), user] }), 'max');
+  assert.equal(messagesReasoningEffort({ messages: [user, turn('medium')] }), 'medium');
+  // A message-level config with no effort, or not an object, names nothing of its own.
+  assert.equal(messagesReasoningEffort({ output_config: { effort: 'low' }, messages: [user, { role: 'system', content: 'x', output_config: {} }] }), 'low');
+  assert.equal(messagesReasoningEffort({ output_config: { effort: 'low' }, messages: [user, { role: 'system', content: 'x', output_config: 'high' }, null, 3] }), 'low');
+  // Out of vocabulary names nothing, and does not fall back to the request level.
+  assert.equal(messagesReasoningEffort({ output_config: { effort: 'low' }, messages: [user, turn('turbo')] }), undefined);
+  assert.equal(messagesReasoningEffort({ output_config: { effort: 'low' }, messages: 'nope' }), 'low');
+});

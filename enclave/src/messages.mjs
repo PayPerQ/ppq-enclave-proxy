@@ -21,7 +21,7 @@
  */
 import { loadTokenizer, measureInput, TOKENIZE_SLICE_CHARS } from './inputEstimate.mjs';
 import { ERROR_CODES } from './errorReport.mjs';
-import { ANTHROPIC_WIRE_PROVIDERS, projectAllowedFields } from './eligibility.mjs';
+import { ANTHROPIC_WIRE_PROVIDERS, hasMessageOutputConfig, hasToolAdditionBlock, projectAllowedFields } from './eligibility.mjs';
 import { applyAnthropicWireParameters } from './anthropic.mjs';
 import { messagesToResponsesRequest, ResponsesToMessagesSse, ResponsesJsonToMessages } from './responsesMessages.mjs';
 import { messagesToChatRequest, ChatToMessagesSse, ChatJsonToMessages } from './chatMessages.mjs';
@@ -647,6 +647,33 @@ export function applyMessagesSafetyIdentifier(body, creditId, secret) {
  * every dialect-specific decision in one object, so the relay itself holds
  * only what needs the tunnels, EHBP, hp and the settle queue.
  */
+/** True when an `anthropic-beta` header value names a beta that starts with one of the prefixes. */
+export function namesBeta(header, ...prefixes) {
+  if (typeof header !== 'string') return false;
+  return header.split(',').some((b) => prefixes.some((p) => b.trim().startsWith(p)));
+}
+
+/** True when an `anthropic-beta` header value names a `dangerous-tool-use-*` beta. */
+export function requestsSafeguardsBeta(header) {
+  return namesBeta(header, 'dangerous-tool-use-');
+}
+
+/**
+ * A shape the gate admitted for Anthropic's wire that the upstream answers
+ * 400 without its beta (eligibility.mjs isToolAdditionBlock): the candidate
+ * is skipped, under the reason the gate gave before these were admitted, and
+ * OpenRouter serves as it did. Undefined when the body may go.
+ */
+export function missingBetaSkip(body, betaHeader) {
+  if (hasMessageOutputConfig(body?.messages) && !namesBeta(betaHeader, 'per-turn-control-')) {
+    return { skip: 'unsupported_message_field', offendingField: 'output_config' };
+  }
+  if (hasToolAdditionBlock(body?.messages) && !namesBeta(betaHeader, 'mid-conversation-tool-changes-', 'inline-tools-')) {
+    return { skip: 'non_text_content' };
+  }
+  return undefined;
+}
+
 export const MESSAGES_DIALECT = Object.freeze({
   name: 'messages',
   path: MESSAGES_PATH,
@@ -718,7 +745,7 @@ export const MESSAGES_DIALECT = Object.freeze({
   // under its /messages rules, then the Messages allowlist projection — sent
   // as is to a native speaker (Fireworks), translated for OpenAI.
   directGatePath: '/messages',
-  directProject: (body, row, { creditId, safetySecret, candidate } = {}) => {
+  directProject: (body, row, { creditId, safetySecret, candidate, headers } = {}) => {
     const projected = projectAllowedFields(body, row, '/messages');
     if (MESSAGES_CHAT_TRANSLATED_PROVIDERS.has(row.provider)) {
       const chat = messagesToChatRequest(projected);
@@ -734,8 +761,23 @@ export const MESSAGES_DIALECT = Object.freeze({
     }
     // Azure OpenAI (ppq-foundry) is the same Responses translation.
     if (row.provider !== 'openai' && row.provider !== 'azure') {
+      if (ANTHROPIC_WIRE_PROVIDERS.has(row.provider)) {
+        const missing = missingBetaSkip(body, headers?.['anthropic-beta']);
+        if (missing) return missing;
+      }
+      // Anthropic `safeguards`: forwarded only to a provider on Anthropic's
+      // own wire, and only with the beta that enables it (without it the
+      // field is answered 400, by Anthropic and through Respan alike; probed
+      // 2026-12-03). Dropped everywhere else by the projection.
+      const safeguards =
+        ANTHROPIC_WIRE_PROVIDERS.has(row.provider) &&
+        body.safeguards !== undefined &&
+        requestsSafeguardsBeta(headers?.['anthropic-beta'])
+          ? { safeguards: body.safeguards }
+          : null;
+      if (!safeguards && row.provider !== 'respan') return { body: projected };
       // A copy when a field is added: `projected` may share the caller's body.
-      return { body: row.provider === 'respan' ? applyAnthropicWireParameters({ ...projected }, row.provider) : projected };
+      return { body: applyAnthropicWireParameters({ ...projected, ...safeguards }, row.provider) };
     }
     const translated = messagesToResponsesRequest(projected);
     if (translated.skip) return translated;

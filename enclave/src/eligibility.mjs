@@ -234,6 +234,49 @@ export const ALLOWED_MESSAGE_FIELDS = new Set([
   'cot_id',
 ]);
 
+// Anthropic `safeguards`: an array of objects, each naming its `type`.
+export function isSafeguardsArray(value) {
+  return (
+    Array.isArray(value) &&
+    value.every((s) => s !== null && typeof s === 'object' && !Array.isArray(s) && typeof s.type === 'string' && s.type !== '')
+  );
+}
+
+// Two shapes Claude Code sends on /v1/messages (2.1.x, captured 2026-12-03),
+// each enabled by an `anthropic-beta` and answered 400 without it, by
+// Anthropic and through Respan alike:
+//  - a message-level `output_config` (beta `per-turn-control-*`): the output
+//    settings for the turns after that message, on a mid-conversation
+//    `system` message;
+//  - a `tool_addition` content block (beta `mid-conversation-tool-changes-*`
+//    or `inline-tools-*`): a tool made available from that point on.
+// Admitted here for a provider on Anthropic's own wire only, where the
+// projection sends `messages` as is. The gate does not see headers: the
+// Messages relay skips the candidate when the beta is missing (messages.mjs).
+// Any other provider has neither and keeps bailing.
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** A `tool_addition` block: a `tool` object naming its `type`. */
+function isToolAdditionBlock(block) {
+  if (!isPlainObject(block.tool) || typeof block.tool.type !== 'string' || block.tool.type === '') return false;
+  return block.cache_control === undefined || isEphemeralCacheControl(block.cache_control);
+}
+
+/** True when any message carries its own `output_config`. */
+export function hasMessageOutputConfig(messages) {
+  return Array.isArray(messages) && messages.some((m) => isPlainObject(m) && m.output_config !== undefined);
+}
+
+/** True when any message content holds a `tool_addition` block. */
+export function hasToolAdditionBlock(messages) {
+  return (
+    Array.isArray(messages) &&
+    messages.some((m) => Array.isArray(m?.content) && m.content.some((b) => b?.type === 'tool_addition'))
+  );
+}
+
 // The only cache_control shape Anthropic documents: {type:'ephemeral'},
 // optionally with ttl '5m'/'1h'. Anything else keeps bailing.
 export function isEphemeralCacheControl(value) {
@@ -577,9 +620,11 @@ function isSupportedAnthropicImageBlock(block) {
 }
 
 /** One Anthropic content block, validated by its type discriminator. */
-function isSupportedAnthropicBlock(block, allowImages) {
+function isSupportedAnthropicBlock(block, allowImages, allowToolAdditions = false) {
   if (!block || typeof block !== 'object') return false;
   switch (block.type) {
+    case 'tool_addition':
+      return allowToolAdditions && isToolAdditionBlock(block);
     case 'text':
       return typeof block.text === 'string';
     case 'thinking':
@@ -605,10 +650,10 @@ function isSupportedAnthropicBlock(block, allowImages) {
 }
 
 /** True when `/messages` content is within the supported Anthropic block vocabulary. */
-function isSupportedAnthropicContent(content, allowImages) {
+function isSupportedAnthropicContent(content, allowImages, allowToolAdditions = false) {
   if (typeof content === 'string') return true;
   if (Array.isArray(content)) {
-    return content.length > 0 && content.every((b) => isSupportedAnthropicBlock(b, allowImages));
+    return content.length > 0 && content.every((b) => isSupportedAnthropicBlock(b, allowImages, allowToolAdditions));
   }
   return false;
 }
@@ -1140,6 +1185,15 @@ export function evaluateDirectEligibility({ payload, path, modelSuffixes, row })
       if (check.bailMember !== undefined) return bail('unmappable_field', check.bailMember);
       continue;
     }
+    // Anthropic `safeguards` (server-side tool-use classifier, beta
+    // `dangerous-tool-use-*`): admitted on the /messages dialect in its
+    // documented shape. projectAllowedFields drops it (not allowlisted); the
+    // Messages relay re-attaches it for an anthropic row when the caller sent
+    // the beta (messages.mjs). Any other provider has no such parameter.
+    if (key === 'safeguards' && isMessagesDialect) {
+      if (!isSafeguardsArray(payload.safeguards)) return bail('unmappable_field', 'safeguards');
+      continue;
+    }
     // A `provider` the row already honors — `zdr: true`, an `ignore` list
     // that does not name the row's provider, an `order`/`only` that names it
     // — is absorbed and never forwarded (`provider` is not allowlisted). Any
@@ -1158,7 +1212,11 @@ export function evaluateDirectEligibility({ payload, path, modelSuffixes, row })
     const allowedMessageFields = isMessagesDialect
       ? ALLOWED_MESSAGES_MESSAGE_FIELDS
       : ALLOWED_MESSAGE_FIELDS;
+    // On Anthropic's own wire a message may carry its own `output_config`
+    // and `tool_addition` blocks (see isToolAdditionBlock).
+    const anthropicWire = isMessagesDialect && row !== undefined && ANTHROPIC_WIRE_PROVIDERS.has(row.provider);
     for (const key of Object.keys(message)) {
+      if (key === 'output_config' && anthropicWire && isPlainObject(message.output_config)) continue;
       if (!allowedMessageFields.has(key)) {
         return bail('unsupported_message_field', key);
       }
@@ -1195,7 +1253,7 @@ export function evaluateDirectEligibility({ payload, path, modelSuffixes, row })
         row !== undefined &&
         row.supportsImageInput === true &&
         IMAGE_DIRECT_PROVIDERS.has(row.provider);
-      if (!isSupportedAnthropicContent(message.content, allowImageBlocks)) {
+      if (!isSupportedAnthropicContent(message.content, allowImageBlocks, anthropicWire)) {
         return bail('non_text_content');
       }
       // Aggregate cap across the payload, mirroring the chat branch.
