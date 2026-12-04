@@ -66,6 +66,17 @@ function frozenBody(text, name) {
 const QUOTED = /['"]([a-z][a-z0-9_]*)['"]/g;
 
 /**
+ * Source without the comments that start a line (`//` lines and block
+ * comments, JSDoc included), so a code named only in a comment does not count
+ * as emitted. Trailing comments after code are left alone: telling them apart
+ * from a regex literal needs a tokenizer, and keeping them only errs
+ * toward reporting a code as still emitted.
+ */
+export function stripComments(text) {
+  return text.replace(/^[ \t]*\/\*[\s\S]*?\*\//gm, '').replace(/^[ \t]*\/\/.*$/gm, '');
+}
+
+/**
  * String codes the source emits:
  * - `code: 'literal'` properties (error bodies, stream error events);
  * - `const SOMETHING_CODE = 'literal'` (this codebase's named codes);
@@ -73,35 +84,6 @@ const QUOTED = /['"]([a-z][a-z0-9_]*)['"]/g;
  *   `LAB_REFUSAL_CODES`. `ERROR_CODES` (errorReport.mjs) is the enclave's
  *   telemetry to hp, never a client body, so it is not read.
  */
-/**
- * Source with comments blanked, so a code named only in a comment does not
- * count as emitted. Walks string and template literals so `//` inside a
- * string (a URL) is kept.
- */
-export function stripComments(text) {
-  let out = '';
-  for (let i = 0; i < text.length; ) {
-    const c = text[i];
-    if (c === "'" || c === '"' || c === '`') {
-      let j = i + 1;
-      while (j < text.length && text[j] !== c) j += text[j] === '\\' ? 2 : 1;
-      out += text.slice(i, j + 1);
-      i = j + 1;
-    } else if (c === '/' && text[i + 1] === '/') {
-      const j = text.indexOf('\n', i);
-      i = j === -1 ? text.length : j;
-    } else if (c === '/' && text[i + 1] === '*') {
-      const j = text.indexOf('*/', i + 2);
-      i = j === -1 ? text.length : j + 2;
-      out += ' ';
-    } else {
-      out += c;
-      i++;
-    }
-  }
-  return out;
-}
-
 export function emittedCodes(source) {
   const text = stripComments(source);
   const codes = new Set();
@@ -145,12 +127,16 @@ test('emittedCodes finds literals, named constants and the code collections', ()
   assert.deepEqual([...emittedCodes(src)].sort(), ['zz_lab', 'zz_literal', 'zz_named', 'zz_pii']);
 });
 
-test('a code named only in a comment is not emitted; strings keep their //', () => {
+test('a code named only in a comment is not emitted; code after a regex or URL is', () => {
   const src = `
     // error.code: 'zz_line_comment'
+    /**
+     * error.code: 'zz_jsdoc'
+     */
     /* sendJson(res, 400, { error: { code: 'zz_block' } }); */
-    const url = 'https://example.test/x'; sendJson(res, 400, { error: { code: 'zz_real' } });`;
-  assert.deepEqual([...emittedCodes(src)], ['zz_real']);
+    const url = 'https://example.test/x'; sendJson(res, 400, { error: { code: 'zz_after_url' } });
+    const slash = /\\//; const e = { error: { code: 'zz_after_regex' } };`;
+  assert.deepEqual([...emittedCodes(src)].sort(), ['zz_after_regex', 'zz_after_url']);
 });
 
 test('inherited object keys are not treated as listed codes', () => {
