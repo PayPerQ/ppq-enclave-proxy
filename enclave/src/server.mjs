@@ -830,6 +830,9 @@ function authorizeWithHorsepower(reqHeaders, model, maxTokens, inputBytes, input
       ...(Number.isInteger(n) && n > 1 ? { n } : {}),
       ...(piiRedaction === true ? { pii_redaction: true } : {}),
       ...(typeof reasoningEffort === 'string' && reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+      // Says the body was rebuilt by titleRequest.mjs; hp bills a title to
+      // PayPerQ only when it reads this.
+      ...(titleIntent === true ? { title_rebuilt: true } : {}),
       input_bytes: Number.isFinite(inputBytes) ? inputBytes : undefined,
       ...(inputMeasure ?? {}),
     });
@@ -1288,18 +1291,6 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
   // counts, routing directives; never content). hp #997.
   traceRec.setRequestShape(describeRequestShape(payload));
 
-  // A title request is served from an allow-list of its own body
-  // (titleRequest.mjs); the shape above stays the one the client sent.
-  const titleIntent = hasTitleIntent(req.headers);
-  if (titleIntent) {
-    const rebuilt = rebuildTitlePayload(payload);
-    if (!rebuilt) {
-      finalize(ERROR_CODES.REQUEST_UNREADABLE);
-      return sendJson(res, 400, { error: { message: 'A title request needs a model and message text', code: 400 } });
-    }
-    payload = rebuilt;
-  }
-
   const querySource = req.headers['x-query-source'] === 'ui' ? 'ui' : 'api';
 
   // `pii_redaction`, by value (pii/pipeline.mjs): removed here whenever it is
@@ -1313,6 +1304,23 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
     return sendJson(res, 400, piiErrorBody(PII_ERRORS.INVALID));
   }
   const piiOn = piiFlag === 'on';
+
+  // A title request is served from an allow-list of its own body
+  // (titleRequest.mjs); the shape traced above stays the one the client sent.
+  // After the flag is read, so `pii_redaction: true` is refused, never dropped.
+  const titleIntent = hasTitleIntent(req.headers);
+  if (titleIntent) {
+    if (piiOn) {
+      finalize(PII_ERRORS.UNSUPPORTED_ENDPOINT);
+      return sendJson(res, 400, piiErrorBody(PII_ERRORS.UNSUPPORTED_ENDPOINT));
+    }
+    const rebuilt = rebuildTitlePayload(payload);
+    if (!rebuilt) {
+      finalize(ERROR_CODES.REQUEST_UNREADABLE);
+      return sendJson(res, 400, { error: { message: 'A title request needs a model and message text', code: 400 } });
+    }
+    payload = rebuilt;
+  }
 
   // Enclave-local resolution first: object->string + reject unsupported models.
   // (Full slug/alias resolution can't happen here — it needs the live catalog a

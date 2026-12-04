@@ -166,6 +166,7 @@ test('a title request reaches the upstream as model, message text and an output 
   }), TITLE);
   assert.equal(status, 200);
   assert.equal(authorize.intent, 'title', 'hp is told this is a title request');
+  assert.equal(authorize.body.title_rebuilt, true, 'and that the body was rebuilt');
   assert.equal(authorize.body.max_tokens, 1);
   assert.equal('n' in authorize.body, false);
   assert.equal('reasoning_effort' in authorize.body, false);
@@ -195,12 +196,28 @@ test('a title request with no message text is refused before authorize', { skip:
   assert.equal(env.hp.authorizes.length, before);
 });
 
+test('pii_redaction: true on a title request is refused, not dropped; false is served', { skip: SKIP }, async () => {
+  const before = env.hp.authorizes.length;
+  const refused = await post('/v1/chat/completions', (id) => ({
+    model: 'openai/gpt-4o-mini', messages: [{ role: 'user', content: id }], max_tokens: 30, pii_redaction: true,
+  }), TITLE);
+  assert.equal(refused.status, 400);
+  assert.match(refused.text, /pii_redaction_unsupported_endpoint/);
+  assert.equal(env.hp.authorizes.length, before, 'nothing is authorized or sent upstream');
+  const served = await post('/v1/chat/completions', (id) => ({
+    model: 'openai/gpt-4o-mini', messages: [{ role: 'user', content: id }], max_tokens: 30, pii_redaction: false,
+  }), TITLE);
+  assert.equal(served.status, 200);
+  assert.equal('pii_redaction' in served.sent, false);
+});
+
 test('control: without the header the body is forwarded as before and no intent reaches hp', { skip: SKIP }, async () => {
   const { status, authorize, sent } = await post('/v1/chat/completions', (id) => ({
     model: 'openai/gpt-4o-mini', messages: [{ role: 'user', content: id }], max_tokens: 500, n: 2,
   }));
   assert.equal(status, 200);
   assert.equal(authorize.intent, undefined);
+  assert.equal('title_rebuilt' in authorize.body, false);
   assert.equal(sent.max_tokens, 500);
   assert.equal(sent.n, 2);
 });
@@ -212,4 +229,5 @@ test('the header is not forwarded from the dialect routes', { skip: SKIP }, asyn
   const seen = env.hp.authorizes.slice(before);
   assert.ok(seen.length >= 2, `both dialect requests reach authorize (saw ${seen.length})`);
   for (const a of seen) assert.equal(a.intent, undefined, 'x-ppq-intent must not reach hp from a dialect route');
+  for (const a of seen) assert.equal('title_rebuilt' in a.body, false);
 });

@@ -62,7 +62,7 @@ test('message content is reduced to text; other parts and roles are dropped', ()
     model: 'm',
     messages: [
       { role: 'system', content: 'sys' },
-      { role: 'user', content: [{ type: 'text', text: 'a' }, { type: 'image_url', image_url: { url: 'data:x' } }, { type: 'text', text: 'b', cache_control: {} }] },
+      { role: 'user', content: [{ type: 'text', text: 'a' }, { type: 'image_url', image_url: { url: 'data:x' } }, { type: 'text', text: '' }, { type: 'text', text: 'b', cache_control: {} }] },
       { role: 'assistant', content: 'reply' },
       { role: 'tool', content: 'tool output', tool_call_id: 't' },
       { role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:x' } }] },
@@ -93,6 +93,7 @@ test('null when there is nothing to title', () => {
   assert.equal(rebuildTitlePayload({ model: 'm', messages: 'hi' }), null);
   assert.equal(rebuildTitlePayload({ model: 'm', messages: [{ role: 'user', content: '' }] }), null);
   assert.equal(rebuildTitlePayload({ model: 'm', input: 'responses-style' }), null);
+  assert.equal(rebuildTitlePayload({ model: 'm', messages: [{ role: 'user', content: [{ type: 'text', text: '' }, { type: 'text', text: '' }] }] }), null);
 });
 
 test('the client body is not mutated', () => {

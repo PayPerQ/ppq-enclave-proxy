@@ -27,7 +27,7 @@ function textOf(content) {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
   return content
-    .filter((part) => part && part.type === 'text' && typeof part.text === 'string')
+    .filter((part) => part && part.type === 'text' && typeof part.text === 'string' && part.text !== '')
     .map((part) => part.text)
     .join('\n');
 }
