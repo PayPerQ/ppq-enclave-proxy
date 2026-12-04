@@ -22,7 +22,7 @@
 import { loadTokenizer, measureInput, TOKENIZE_SLICE_CHARS } from './inputEstimate.mjs';
 import { ERROR_CODES } from './errorReport.mjs';
 import { ANTHROPIC_WIRE_PROVIDERS, hasMessageOutputConfig, hasToolAdditionBlock, projectAllowedFields } from './eligibility.mjs';
-import { applyAnthropicWireParameters } from './anthropic.mjs';
+import { applyAnthropicWireParameters, dropRejectedSamplingParams, hasRejectedSamplingParams } from './anthropic.mjs';
 import { messagesToResponsesRequest, ResponsesToMessagesSse, ResponsesJsonToMessages } from './responsesMessages.mjs';
 import { messagesToChatRequest, ChatToMessagesSse, ChatJsonToMessages } from './chatMessages.mjs';
 import { buildMessagesChatBody, MESSAGES_CHAT_TRANSLATED_PROVIDERS } from './upstreams.mjs';
@@ -775,9 +775,15 @@ export const MESSAGES_DIALECT = Object.freeze({
         requestsSafeguardsBeta(headers?.['anthropic-beta'])
           ? { safeguards: body.safeguards }
           : null;
-      if (!safeguards && row.provider !== 'respan') return { body: projected };
-      // A copy when a field is added: `projected` may share the caller's body.
-      return { body: applyAnthropicWireParameters({ ...projected, ...safeguards }, row.provider) };
+      // Sampling knobs the model no longer takes are dropped for a provider
+      // on Anthropic's wire (anthropic.mjs rejectsSamplingParams): sent as
+      // is, they are answered 400 by both, and OpenRouter served the request.
+      const dropSampling = ANTHROPIC_WIRE_PROVIDERS.has(row.provider) && hasRejectedSamplingParams(projected);
+      if (!safeguards && !dropSampling && row.provider !== 'respan') return { body: projected };
+      // A copy when a field is added or removed: `projected` may share the caller's body.
+      const out = { ...projected, ...safeguards };
+      if (dropSampling) dropRejectedSamplingParams(out);
+      return { body: applyAnthropicWireParameters(out, row.provider) };
     }
     const translated = messagesToResponsesRequest(projected);
     if (translated.skip) return translated;

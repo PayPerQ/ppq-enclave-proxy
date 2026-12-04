@@ -110,6 +110,8 @@ const ADAPTIVE_ONLY_THINKING = new Set([
   // WITH the swap (mirrors hp's set) rather than after a rerun of the
   // launch-day schema-fallback stream that produced this list.
   'claude-fable-5-1',
+  // Fable 5.2 was in hp's set and missing here.
+  'claude-fable-5-2',
   // Opus 5.5 and Sonnet 5.5 replaced Opus 5 / Sonnet 5 in hp's popular
   // catalog (horse-power#956, #990) and were added to hp's set WITH those
   // swaps; this mirror missed both, so a 5.5 thinking request through the
@@ -462,8 +464,9 @@ export function toMessagesRequest(projected) {
     } else {
       body.thinking = { type: 'enabled', budget_tokens: thinkingBudget };
     }
-  } else {
-    // Sampling knobs are only valid when thinking is OFF.
+  } else if (!rejectsSamplingParams(body.model)) {
+    // Sampling knobs are only valid when thinking is OFF, and only on a model
+    // that still takes them (rejectsSamplingParams).
     if (typeof projected.temperature === 'number') body.temperature = projected.temperature;
     if (typeof projected.top_p === 'number') body.top_p = projected.top_p;
     if (typeof projected.top_k === 'number') body.top_k = projected.top_k;
@@ -570,6 +573,38 @@ export function toMessagesRequest(projected) {
  */
 export function anthropicModelKey(model) {
   return typeof model === 'string' && model.startsWith('anthropic/') ? model.slice('anthropic/'.length) : model;
+}
+
+/**
+ * Models that answer 400 to `temperature`, `top_p` and `top_k`
+ * ("`temperature` is deprecated for this model"). Probed on
+ * api.anthropic.com on 2026-12-04, one model at a time: every model in
+ * ADAPTIVE_ONLY_THINKING rejects all three (`temperature: 1` alone is taken),
+ * and Opus 4.6, Sonnet 4.6, Opus 4.5 and Haiku 4.5 take them. The two lists
+ * are the same generation boundary, so one set serves both.
+ *
+ * The knobs are DROPPED for these models, not a reason to skip: the upstream
+ * no longer has them, so there is nothing to honour, and OpenRouter (where a
+ * 400 on both direct candidates sent the request) drops them too. Mirror of
+ * hp anthropicChatTranslator.ts.
+ */
+export function rejectsSamplingParams(model) {
+  return ADAPTIVE_ONLY_THINKING.has(anthropicModelKey(model));
+}
+
+const SAMPLING_PARAMS = ['temperature', 'top_p', 'top_k'];
+
+/** True when a Messages body for this model carries a sampling knob it rejects. */
+export function hasRejectedSamplingParams(body) {
+  return rejectsSamplingParams(body?.model) && SAMPLING_PARAMS.some((k) => body[k] !== undefined);
+}
+
+/** Removes them, in place. Returns the body it was given. */
+export function dropRejectedSamplingParams(body) {
+  if (rejectsSamplingParams(body?.model)) {
+    for (const key of SAMPLING_PARAMS) delete body[key];
+  }
+  return body;
 }
 
 /**

@@ -4709,6 +4709,12 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
   }
   const { stream } = validation.value;
   traceRec.setStreaming(stream);
+  // Routing shape of the body as the client sent it, as on the chat route
+  // (trace.mjs describeRequestShape: member names, counts, and the bounded
+  // routing values listed there, such as the sampling knobs and effort; never
+  // content). Without it a request this relay's direct candidates answered
+  // 400 could not be told from any other.
+  traceRec.setRequestShape(describeRequestShape(body));
 
   // `pii_redaction`, by value (pii/pipeline.mjs), as on the chat path: removed
   // here whenever it is present, so OpenRouter never sees it; `false` means no
