@@ -30,16 +30,20 @@
 import { enclaveClientIpMac } from './passthrough.mjs';
 import { clientRequestId, userAgent } from './trace.mjs';
 
-// Cleartext credential + intent headers hp parses with the same precedence as
-// /chat/completions. `x-ppq-intent` is deliberately forwarded (title requests
-// billed to PayPerQ; hp caps model and length, which is what makes it safe).
+// Cleartext credential headers hp parses with the same precedence as
+// /chat/completions.
 export const AUTHORIZE_FORWARDED_HEADERS = Object.freeze([
   'authorization',
   'x-api-key',
   'x-credit-id',
   'x-query-source',
-  'x-ppq-intent',
 ]);
+
+/**
+ * Forwarded only when the caller passes `titleIntent` (titleRequest.mjs): the
+ * chat-completions path, after it rebuilt the body. No other path forwards it.
+ */
+export const TITLE_INTENT_HEADER = 'x-ppq-intent';
 
 /** The header the caller's bounded User-Agent rides to hp under. */
 export const CLIENT_USER_AGENT_HEADER = 'x-ppq-client-user-agent';
@@ -52,9 +56,10 @@ export const CLIENT_USER_AGENT_HEADER = 'x-ppq-client-user-agent';
  * @param {string} [opts.clientIp]  address from the PROXY listener, if any
  * @param {string} [opts.secret]    settle secret; sent as x-enclave-secret, and keys the MAC pair; empty disables both
  * @param {string} [opts.requestId] the id the enclave resolved for this request
+ * @param {boolean} [opts.titleIntent] forward the client's x-ppq-intent (title requests only)
  * @param {number} [opts.now]       ms since epoch (injectable for tests)
  */
-export function authorizeHeaders(reqHeaders, { host, bodyLength, clientIp, secret, requestId, now = Date.now() }) {
+export function authorizeHeaders(reqHeaders, { host, bodyLength, clientIp, secret, requestId, titleIntent = false, now = Date.now() }) {
   const headers = {
     'content-type': 'application/json',
     'content-length': bodyLength,
@@ -63,6 +68,10 @@ export function authorizeHeaders(reqHeaders, { host, bodyLength, clientIp, secre
   for (const name of AUTHORIZE_FORWARDED_HEADERS) {
     const v = reqHeaders?.[name];
     if (typeof v === 'string' && v) headers[name] = v;
+  }
+  if (titleIntent === true) {
+    const intent = reqHeaders?.[TITLE_INTENT_HEADER];
+    if (typeof intent === 'string' && intent) headers[TITLE_INTENT_HEADER] = intent;
   }
   // The caller's User-Agent, in the bounded form the trace has always carried
   // (trace.mjs userAgent: the first 200 printable-ASCII characters), so hp can

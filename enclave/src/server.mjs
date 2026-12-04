@@ -180,6 +180,7 @@ import { EhbpRecipient } from './ehbp-server.mjs';
 import { MSG, isMessage, workerCount } from './clusterProto.mjs';
 import { createPassthrough, routeDecision } from './passthrough.mjs';
 import { authorizeHeaders } from './authorizeHeaders.mjs';
+import { hasTitleIntent, rebuildTitlePayload } from './titleRequest.mjs';
 import {
   createBalanceBackoff,
   isBalanceBackoffRefusal,
@@ -797,7 +798,7 @@ function authorizeWithHorsepower(reqHeaders, model, maxTokens, inputBytes, input
   // sizes the hold for n * max_tokens rather than one completion. Sent only
   // when it would change the bound (an integer above 1); older hp ignores it,
   // and applySpendCap bounds it enclave-side against the cap hp answers with.
-  const { localBalanceBackoff = true, settleId, n, piiRedaction = false, reasoningEffort } = opts;
+  const { localBalanceBackoff = true, settleId, n, piiRedaction = false, reasoningEffort, titleIntent = false } = opts;
   return new Promise((resolve) => {
     if (!cfg.settleHost) {
       // No horse-power reachable — fail closed, do not spend the key.
@@ -834,10 +835,8 @@ function authorizeWithHorsepower(reqHeaders, model, maxTokens, inputBytes, input
     });
     // Credentials (authorization / x-api-key / x-credit-id — hp parses all
     // three with the same precedence as /chat/completions), x-query-source,
-    // and x-ppq-intent (lets the browser declare a conversation-title request
-    // so hp can bill it to PayPerQ rather than the user, horse-power
-    // titleIntent.ts; forwarded, not interpreted: hp caps the model and output
-    // length, which is what makes the header safe to accept from a client).
+    // and, only when the caller passes `titleIntent` (chat completions, after
+    // the body was rebuilt by titleRequest.mjs), x-ppq-intent.
     // Plus the enclave's own MAC'd client address when the socket has one, and
     // the request's resolved correlation id as `x-request-id`.
     const headers = authorizeHeaders(reqHeaders, {
@@ -846,6 +845,7 @@ function authorizeWithHorsepower(reqHeaders, model, maxTokens, inputBytes, input
       clientIp,
       secret: cfg.settleSecret,
       requestId,
+      titleIntent,
     });
     // The PII gate on proxied routes names the request it is about to forward
     // (passthrough.mjs), so authorize and the signed count share one id.
@@ -1288,6 +1288,18 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
   // counts, routing directives; never content). hp #997.
   traceRec.setRequestShape(describeRequestShape(payload));
 
+  // A title request is served from an allow-list of its own body
+  // (titleRequest.mjs); the shape above stays the one the client sent.
+  const titleIntent = hasTitleIntent(req.headers);
+  if (titleIntent) {
+    const rebuilt = rebuildTitlePayload(payload);
+    if (!rebuilt) {
+      finalize(ERROR_CODES.REQUEST_UNREADABLE);
+      return sendJson(res, 400, { error: { message: 'A title request needs a model and message text', code: 400 } });
+    }
+    payload = rebuilt;
+  }
+
   const querySource = req.headers['x-query-source'] === 'ui' ? 'ui' : 'api';
 
   // `pii_redaction`, by value (pii/pipeline.mjs): removed here whenever it is
@@ -1362,7 +1374,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
     // the 443 path and for anything a client could put in a header.
     req.socket?.clientIp,
     requestId,
-    { settleId, n: payload.n, piiRedaction: piiOn, reasoningEffort: chatReasoningEffort(payload) },
+    { settleId, n: payload.n, piiRedaction: piiOn, reasoningEffort: chatReasoningEffort(payload), titleIntent },
   );
   traceRec.mark('authorized');
   if (!auth.ok) {
