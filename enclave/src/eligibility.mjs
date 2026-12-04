@@ -619,12 +619,41 @@ function isSupportedAnthropicImageBlock(block) {
   );
 }
 
+/**
+ * One block inside a `tool_result`'s content. Text on any row. On Anthropic's
+ * own wire, where `messages` is sent as is, also the three other blocks Claude
+ * Code puts there (2.1.x, captured 2026-12-04; each answered 200 by Anthropic
+ * and through Respan with no beta): an image a tool read, a PDF a tool read,
+ * and a `tool_reference` naming a deferred tool a search loaded.
+ */
+function isSupportedToolResultBlock(block, allowImages, anthropicWire) {
+  if (!block || typeof block !== 'object') return false;
+  switch (block.type) {
+    case 'text':
+      return typeof block.text === 'string';
+    case 'image':
+      return anthropicWire && allowImages && isSupportedAnthropicImageBlock(block);
+    case 'document':
+      return (
+        anthropicWire &&
+        block.source?.type === 'base64' &&
+        block.source.media_type === 'application/pdf' &&
+        typeof block.source.data === 'string' &&
+        isCanonicalBase64(block.source.data)
+      );
+    case 'tool_reference':
+      return anthropicWire && typeof block.tool_name === 'string' && block.tool_name !== '';
+    default:
+      return false;
+  }
+}
+
 /** One Anthropic content block, validated by its type discriminator. */
-function isSupportedAnthropicBlock(block, allowImages, allowToolAdditions = false) {
+function isSupportedAnthropicBlock(block, allowImages, anthropicWire = false) {
   if (!block || typeof block !== 'object') return false;
   switch (block.type) {
     case 'tool_addition':
-      return allowToolAdditions && isToolAdditionBlock(block);
+      return anthropicWire && isToolAdditionBlock(block);
     case 'text':
       return typeof block.text === 'string';
     case 'thinking':
@@ -638,7 +667,7 @@ function isSupportedAnthropicBlock(block, allowImages, allowToolAdditions = fals
         block.content === undefined ||
         typeof block.content === 'string' ||
         (Array.isArray(block.content) &&
-          block.content.every((b) => b?.type === 'text' && typeof b.text === 'string'))
+          block.content.every((b) => isSupportedToolResultBlock(b, allowImages, anthropicWire)))
       );
     case 'image':
       // Native base64 image blocks, admitted only where the row-aware gate
@@ -650,21 +679,23 @@ function isSupportedAnthropicBlock(block, allowImages, allowToolAdditions = fals
 }
 
 /** True when `/messages` content is within the supported Anthropic block vocabulary. */
-function isSupportedAnthropicContent(content, allowImages, allowToolAdditions = false) {
+function isSupportedAnthropicContent(content, allowImages, anthropicWire = false) {
   if (typeof content === 'string') return true;
   if (Array.isArray(content)) {
-    return content.length > 0 && content.every((b) => isSupportedAnthropicBlock(b, allowImages, allowToolAdditions));
+    return content.length > 0 && content.every((b) => isSupportedAnthropicBlock(b, allowImages, anthropicWire));
   }
   return false;
 }
 
-/** Sum of base64 image-source chars in one /messages content array (0 for non-arrays). */
+/** Sum of base64 image-source chars in one /messages content array, tool results included (0 for non-arrays). */
 function anthropicImageBlockChars(content) {
   if (!Array.isArray(content)) return 0;
   let total = 0;
   for (const block of content) {
     if (block?.type === 'image' && typeof block?.source?.data === 'string') {
       total += block.source.data.length;
+    } else if (block?.type === 'tool_result') {
+      total += anthropicImageBlockChars(block.content);
     }
   }
   return total;
