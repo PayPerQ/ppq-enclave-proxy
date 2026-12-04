@@ -934,6 +934,14 @@ test('temperature, top_p and top_k are dropped for a model that rejects them, ke
     const { body } = toMessagesRequest({ model, messages: [{ role: 'user', content: 'hi' }], stream: true, ...knobs });
     assert.deepEqual({ temperature: body.temperature, top_p: body.top_p, top_k: body.top_k }, knobs, model);
   }
+  // A dated snapshot id is the same model, with or without the prefix.
+  for (const dated of ['claude-opus-5-5-20260921', 'anthropic/claude-opus-5-5-20260921']) {
+    assert.equal(rejectsSamplingParams(dated), true, dated);
+    const { body } = toMessagesRequest({ model: dated, messages: [{ role: 'user', content: 'hi' }], stream: true, ...knobs, reasoning_effort: 'high', max_tokens: 8000 });
+    assert.equal('temperature' in body, false, dated);
+    assert.deepEqual(body.thinking, { type: 'adaptive' }, `${dated}: the adaptive rule reads the same key`);
+  }
+  assert.equal(rejectsSamplingParams('claude-sonnet-4-6-20260115'), false);
   // The Messages-body helpers the relay uses.
   assert.equal(hasRejectedSamplingParams({ model: 'anthropic/claude-opus-5-5', temperature: 1 }), true);
   assert.equal(hasRejectedSamplingParams({ model: 'claude-opus-5-5', max_tokens: 5 }), false);

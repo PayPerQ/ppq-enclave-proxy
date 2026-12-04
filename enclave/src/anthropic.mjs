@@ -569,10 +569,14 @@ export function toMessagesRequest(projected) {
 /**
  * Anthropic's own id for a wire model. Respan's rows name the upstream in the
  * id (`anthropic/claude-opus-5-5`, upstreamBinding.mjs); the per-model rules
- * here are keyed by Anthropic's id, so the prefix is dropped before a lookup.
+ * here are keyed by Anthropic's undated id, so the prefix and a snapshot date
+ * are dropped before a lookup.
  */
 export function anthropicModelKey(model) {
-  return typeof model === 'string' && model.startsWith('anthropic/') ? model.slice('anthropic/'.length) : model;
+  if (typeof model !== 'string') return model;
+  const bare = model.startsWith('anthropic/') ? model.slice('anthropic/'.length) : model;
+  // A dated snapshot (`claude-opus-5-5-20260921`) is the same model.
+  return bare.replace(/-\d{8}$/, '');
 }
 
 /**
