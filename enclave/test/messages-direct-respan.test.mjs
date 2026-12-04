@@ -310,6 +310,25 @@ test('Respan serves Claude on the Messages wire ahead of Anthropic; Anthropic an
     assert.deepEqual(noBetaSettle.trace?.route?.skipped?.map((s) => [s.provider, s.reason]), [['respan', 'unsupported_message_field'], ['anthropic', 'unsupported_message_field']]);
     assert.deepEqual([rs.seen.length, an.seen.length, or.seen.length], [seenBefore[0], seenBefore[1], seenBefore[2] + 1]);
 
+    // Sampling knobs the model no longer takes are dropped before the request
+    // leaves, on both dialects, so it is served here instead of being answered
+    // 400 by both direct candidates.
+    const knobbed = await post(inboundPort, '/v1/messages', REQ({ stream: false, temperature: 0.7, top_p: 0.9, top_k: 40 }), { 'x-request-id': 'req-respan-knobs' });
+    assert.equal(knobbed.status, 200, knobbed.body);
+    for (const k of ['temperature', 'top_p', 'top_k']) assert.equal(k in rs.seen.at(-1).body, false, k);
+    assert.equal(rs.seen.at(-1).body.disable_log, true);
+    const knobSettle = await waitFor(() => hp.settles.find((s) => s.request_id === 'req-respan-knobs'), `the knobs settle\n${logs}`);
+    assert.equal(knobSettle.provider, 'respan');
+    // The client's field names ride the trace on this route too.
+    assert.ok(knobSettle.trace?.request_shape?.fields?.includes('temperature'), JSON.stringify(knobSettle.trace?.request_shape));
+    const knobbedChat = await post(inboundPort, '/v1/chat/completions', {
+      model: SLUG, stream: true, max_tokens: 200, temperature: 0.2, top_p: 0.5, messages: [{ role: 'user', content: 'Say OK.' }],
+    }, { 'x-request-id': 'req-respan-knobs-chat', authorization: 'Bearer ppq-test-key', 'x-api-key': undefined, 'anthropic-version': undefined });
+    assert.equal(knobbedChat.status, 200, knobbedChat.body);
+    for (const k of ['temperature', 'top_p', 'top_k']) assert.equal(k in rs.seen.at(-1).body, false, `chat ${k}`);
+    assert.equal((await waitFor(() => hp.settles.find((s) => s.request_id === 'req-respan-knobs-chat'), `the chat knobs settle\n${logs}`)).provider, 'respan');
+    assert.equal(an.seen.length, 0);
+
     // 4. Respan refuses (403, its answer to a bad key): Anthropic serves the
     // same request with its own key and without Respan's field.
     rs.setMode(403);

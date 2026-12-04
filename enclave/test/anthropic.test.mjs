@@ -914,3 +914,38 @@ test('no caller marks: our tail mark lands on the LAST tool_result block of an a
   assert.equal(last.content[0].cache_control, undefined);
   assert.equal(countMarks(body), 3);
 });
+
+// ---------------------------------------------------------------------------
+// Sampling knobs on models that no longer take them
+// ---------------------------------------------------------------------------
+
+test('temperature, top_p and top_k are dropped for a model that rejects them, kept for one that takes them', async () => {
+  const { rejectsSamplingParams, hasRejectedSamplingParams, dropRejectedSamplingParams } = await import('../src/anthropic.mjs');
+  const knobs = { temperature: 0.7, top_p: 0.9, top_k: 40 };
+  for (const model of ['claude-fable-5-2', 'claude-fable-5-1', 'claude-fable-5', 'claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5-5', 'claude-sonnet-5', 'claude-haiku-5-5', 'claude-opus-4-8', 'claude-opus-4-7']) {
+    assert.equal(rejectsSamplingParams(model), true, model);
+    assert.equal(rejectsSamplingParams(`anthropic/${model}`), true, `anthropic/${model}`);
+    const { body, skip } = toMessagesRequest({ model, messages: [{ role: 'user', content: 'hi' }], stream: true, ...knobs });
+    assert.equal(skip, undefined, model);
+    for (const k of Object.keys(knobs)) assert.equal(k in body, false, `${model} ${k}`);
+  }
+  for (const model of ['claude-sonnet-4-6', 'claude-opus-4-6', 'claude-opus-4-5', 'claude-haiku-4-5']) {
+    assert.equal(rejectsSamplingParams(model), false, model);
+    const { body } = toMessagesRequest({ model, messages: [{ role: 'user', content: 'hi' }], stream: true, ...knobs });
+    assert.deepEqual({ temperature: body.temperature, top_p: body.top_p, top_k: body.top_k }, knobs, model);
+  }
+  // A dated snapshot id is the same model, with or without the prefix.
+  for (const dated of ['claude-opus-5-5-20260921', 'anthropic/claude-opus-5-5-20260921']) {
+    assert.equal(rejectsSamplingParams(dated), true, dated);
+    const { body } = toMessagesRequest({ model: dated, messages: [{ role: 'user', content: 'hi' }], stream: true, ...knobs, reasoning_effort: 'high', max_tokens: 8000 });
+    assert.equal('temperature' in body, false, dated);
+    assert.deepEqual(body.thinking, { type: 'adaptive' }, `${dated}: the adaptive rule reads the same key`);
+  }
+  assert.equal(rejectsSamplingParams('claude-sonnet-4-6-20260115'), false);
+  // The Messages-body helpers the relay uses.
+  assert.equal(hasRejectedSamplingParams({ model: 'anthropic/claude-opus-5-5', temperature: 1 }), true);
+  assert.equal(hasRejectedSamplingParams({ model: 'claude-opus-5-5', max_tokens: 5 }), false);
+  assert.equal(hasRejectedSamplingParams({ model: 'claude-sonnet-4-6', temperature: 0.2 }), false);
+  assert.deepEqual(dropRejectedSamplingParams({ model: 'claude-opus-5-5', max_tokens: 5, ...knobs }), { model: 'claude-opus-5-5', max_tokens: 5 });
+  assert.deepEqual(dropRejectedSamplingParams({ model: 'claude-sonnet-4-6', ...knobs }), { model: 'claude-sonnet-4-6', ...knobs });
+});
