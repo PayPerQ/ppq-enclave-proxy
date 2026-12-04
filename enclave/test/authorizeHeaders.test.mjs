@@ -7,7 +7,7 @@ const base = { host: 'hp.example', bodyLength: 42 };
 // 2026-09-17T12:00:30Z → unix minute 29827800
 const NOW = 29_827_800 * 60_000 + 30_000;
 
-test('carries the credential/intent allow-list and the fixed envelope', () => {
+test('carries the credential allow-list and the fixed envelope; the intent header only for a title request', () => {
   const h = authorizeHeaders(
     {
       authorization: 'Bearer sk-1',
@@ -18,7 +18,7 @@ test('carries the credential/intent allow-list and the fixed envelope', () => {
       'user-agent': 'pentest-harness/1.0',
       cookie: 'not forwarded',
     },
-    base,
+    { ...base, titleIntent: true },
   );
   assert.deepEqual(h, {
     'content-type': 'application/json',
@@ -32,7 +32,16 @@ test('carries the credential/intent allow-list and the fixed envelope', () => {
     // The caller's User-Agent rides under its own name, bounded (below).
     'x-ppq-client-user-agent': 'pentest-harness/1.0',
   });
-  assert.deepEqual([...AUTHORIZE_FORWARDED_HEADERS], ['authorization', 'x-api-key', 'x-credit-id', 'x-query-source', 'x-ppq-intent']);
+  assert.deepEqual([...AUTHORIZE_FORWARDED_HEADERS], ['authorization', 'x-api-key', 'x-credit-id', 'x-query-source']);
+});
+
+test('x-ppq-intent is dropped unless the caller declares a title request', () => {
+  const client = { 'x-credit-id': 'c-3', 'x-ppq-intent': 'title' };
+  assert.equal('x-ppq-intent' in authorizeHeaders(client, base), false);
+  assert.equal('x-ppq-intent' in authorizeHeaders(client, { ...base, titleIntent: false }), false);
+  assert.equal('x-ppq-intent' in authorizeHeaders(client, { ...base, titleIntent: 'yes' }), false);
+  assert.equal(authorizeHeaders(client, { ...base, titleIntent: true })['x-ppq-intent'], 'title');
+  assert.equal('x-ppq-intent' in authorizeHeaders({ 'x-credit-id': 'c-3' }, { ...base, titleIntent: true }), false);
 });
 
 test('adds the MAC pair only when BOTH the socket address and the secret are present', () => {
