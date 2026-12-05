@@ -7,7 +7,7 @@ import {
   applyWebPluginDirective,
   exaWebPluginRequested,
   parseAutoRouter,
-  webSearchEngineOf, applyHardProviderPin, applySafetyIdentifier, mayReachOpenAi, mayReachGemini,
+  webSearchEngineOf, openRouterBilledSearchToolRequested, applyHardProviderPin, applySafetyIdentifier, mayReachOpenAi, mayReachGemini,
   dropShadowedReasoningEffort } from '../src/routing.mjs';
 import { canonicalizeReasoningObject } from '../src/eligibility.mjs';
 import { messagesHasWebSearch } from '../src/messages.mjs';
@@ -336,7 +336,11 @@ test('web_search_engine: the Exa plugin on the FINAL body is "exa", exactly as h
 
 test('web_search_engine: a provider-native search is "native", no search at all is undefined', () => {
   assert.equal(webSearchEngineOf({ plugins: [{ id: 'web' }] }), 'native', 'engine-less plugin: the provider resolves it');
-  assert.equal(webSearchEngineOf({ tools: [{ type: 'openrouter:web_search' }] }), 'native');
+  assert.equal(
+    webSearchEngineOf({ tools: [{ type: 'openrouter:web_search', parameters: { engine: 'native' } }] }),
+    'native',
+    'the server tool pinned to the provider\'s own search',
+  );
   assert.equal(webSearchEngineOf({ tools: [{ type: 'openrouter:web_search' }], tool_choice: 'none' }), undefined, 'a tool that cannot run is not a search');
   assert.equal(webSearchEngineOf({ model: 'm', messages: [] }), undefined);
   // A dialect judges "asks for search" with its own test on the same body.
@@ -344,7 +348,7 @@ test('web_search_engine: a provider-native search is "native", no search at all 
   assert.equal(webSearchEngineOf({ tools: [{ type: 'web_search_20250305', name: 'web_search' }] }), undefined, 'the chat test does not know the dated tool');
 });
 
-test('web_search_engine: follows the transforms, so the :online directive is "exa" except where the #676 swap makes it native, and the free strip makes it undefined', () => {
+test('web_search_engine: follows the transforms, so the :online directive is "exa" except where the #676 swap makes it the OpenRouter-billed tool, and the free strip makes it undefined', () => {
   const online = { model: 'deepseek/deepseek-v4-flash', messages: [] };
   applyWebPluginDirective(online); transformPayload(online);
   assert.equal(webSearchEngineOf(online), 'exa');
@@ -354,10 +358,53 @@ test('web_search_engine: follows the transforms, so the :online directive is "ex
   const claude = { model: '~anthropic/claude-fable-latest', messages: [] };
   applyWebPluginDirective(claude); transformPayload(claude);
   assert.equal(claude.plugins, undefined, 'swapped onto the server tool');
-  assert.equal(webSearchEngineOf(claude), 'native');
+  assert.equal(webSearchEngineOf(claude), 'openrouter', 'an engine-less tool: OpenRouter picks the engine and bills it');
   const free = { model: 'ppq/free', messages: [], plugins: [{ id: 'web', engine: 'exa' }], tools: [{ type: 'openrouter:web_search' }] };
   applyFreeModelStrip(free);
   assert.equal(webSearchEngineOf(free), undefined, 'nothing left to search with');
+});
+
+// ── the OpenRouter-billed server tool (horse-power billing-leak fix) ─────────
+// Claude's searches through the API go out as the engine-less server tool.
+// OpenRouter ran them on Exa at $0.007 each, inside the `cost` a BYOK row
+// discards, while the settle called them 'native' and nothing billed them.
+
+test('web_search_engine: the server tool on any engine but native is "openrouter"', () => {
+  assert.equal(webSearchEngineOf({ tools: [{ type: 'openrouter:web_search' }] }), 'openrouter');
+  assert.equal(webSearchEngineOf({ tools: [{ type: 'openrouter:web_search', parameters: {} }] }), 'openrouter');
+  for (const engine of ['auto', 'exa', 'parallel', 'firecrawl', 'perplexity']) {
+    assert.equal(webSearchEngineOf({ tools: [{ type: 'openrouter:web_search', parameters: { engine } }] }), 'openrouter', engine);
+  }
+  // The Exa plugin still wins when a body carries both, as hp judges it.
+  assert.equal(
+    webSearchEngineOf({ plugins: [{ id: 'web', engine: 'exa' }], tools: [{ type: 'openrouter:web_search' }] }),
+    'exa',
+  );
+});
+
+test('openRouterBilledSearchToolRequested: only a callable tool, on the body actually sent', () => {
+  const TOOL = { type: 'openrouter:web_search' };
+  assert.equal(openRouterBilledSearchToolRequested({ tools: [TOOL] }), true);
+  assert.equal(openRouterBilledSearchToolRequested({ tools: [TOOL], tool_choice: 'auto' }), true);
+  assert.equal(openRouterBilledSearchToolRequested({ tools: [TOOL], tool_choice: { type: 'openrouter:web_search' } }), true);
+  assert.equal(openRouterBilledSearchToolRequested({ tools: [TOOL], tool_choice: 'none' }), false);
+  assert.equal(
+    openRouterBilledSearchToolRequested({
+      tools: [TOOL, { type: 'function', function: { name: 'foo' } }],
+      tool_choice: { type: 'function', function: { name: 'foo' } },
+    }),
+    false,
+  );
+  assert.equal(openRouterBilledSearchToolRequested({ tools: [{ ...TOOL, parameters: { engine: 'native' } }] }), false);
+  assert.equal(openRouterBilledSearchToolRequested({ tools: [{ type: 'function', function: { name: 'web_search' } }] }), false);
+  assert.equal(openRouterBilledSearchToolRequested({ tools: 'x' }), false);
+  assert.equal(openRouterBilledSearchToolRequested(null), false);
+});
+
+test('web_search_engine: the neutral alias becomes the OpenRouter-billed tool after transformPayload', () => {
+  const p = { model: 'anthropic/claude-sonnet-5.5', messages: [], tools: [{ type: 'web_search' }] };
+  transformPayload(p);
+  assert.equal(webSearchEngineOf(p), 'openrouter');
 });
 
 // ── `enabled: false` web plugin (horse-power #1094) ─────────────────────────

@@ -76,16 +76,24 @@ function fakeOpenRouter(tls) {
     res.writeHead(200, { 'content-type': 'application/json' });
     // A `byok/*` model plays a BYOK generation: OpenRouter reports is_byok and
     // the provider's inference cost beside a `cost` the extractors discard.
-    const cost = String(body.model).startsWith('byok/')
+    // A model ending in `-byok` does the same while keeping its namespace, so
+    // a Claude model keeps its server tool (the #2550 collapse skips it).
+    const model = String(body.model);
+    const cost = model.startsWith('byok/') || model.endsWith('-byok')
       ? { is_byok: true, cost: 0.0009, cost_details: { upstream_inference_cost: 0.0001 } }
       : { cost: 0.0001 };
+    // A body carrying OpenRouter's server tool plays a turn where the model
+    // searched twice: OpenRouter counts them in server_tool_use_details
+    // (Anthropic's server_tool_use on Messages).
+    const searched = Array.isArray(body.tools) && body.tools.some((t) => t?.type === 'openrouter:web_search');
+    const searches = searched ? { server_tool_use_details: { tool_calls_requested: 2, tool_calls_executed: 2, web_search_requests: 2 } } : {};
     if (req.url === '/api/v1/responses') {
-      return res.end(JSON.stringify({ id: 'gen-r', object: 'response', model: body.model, status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'OK' }] }], usage: { input_tokens: 3, output_tokens: 1, total_tokens: 4, ...cost } }));
+      return res.end(JSON.stringify({ id: 'gen-r', object: 'response', model: body.model, status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'OK' }] }], usage: { input_tokens: 3, output_tokens: 1, total_tokens: 4, ...cost, ...searches } }));
     }
     if (req.url === '/api/v1/messages') {
-      return res.end(JSON.stringify({ id: 'gen-m', type: 'message', role: 'assistant', model: body.model, content: [{ type: 'text', text: 'OK' }], stop_reason: 'end_turn', usage: { input_tokens: 3, output_tokens: 1, ...cost } }));
+      return res.end(JSON.stringify({ id: 'gen-m', type: 'message', role: 'assistant', model: body.model, content: [{ type: 'text', text: 'OK' }], stop_reason: 'end_turn', usage: { input_tokens: 3, output_tokens: 1, ...cost, ...(searched ? { server_tool_use: { web_search_requests: 2 } } : {}) } }));
     }
-    return res.end(JSON.stringify({ id: 'gen-c', object: 'chat.completion', model: body.model, choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'OK' } }], usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4, ...cost } }));
+    return res.end(JSON.stringify({ id: 'gen-c', object: 'chat.completion', model: body.model, choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'OK' } }], usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4, ...cost, ...searches } }));
   });
   return { server, seen };
 }
@@ -262,7 +270,7 @@ test('messages: a declared search tool is kept as the only one', { skip: SKIP },
 // The fee's two inputs ride every OpenRouter settle: the cost regime the usage
 // frame reported, and which engine the body actually sent runs its search on.
 
-test('settle: the engine is judged on the body sent (exa for the plugin, native after the Claude swap or the dated tool, absent without a search)', { skip: SKIP }, async () => {
+test('settle: the engine is judged on the body sent (exa for the plugin, openrouter after the Claude swap, native for the dated tool, absent without a search)', { skip: SKIP }, async () => {
   const exa = await chat('deepseek/deepseek-v4-flash:online');
   assert.equal(exa.settle.web_search_engine, 'exa');
   assert.equal(exa.settle.is_byok, false, 'OpenRouter’s cost was billed, Exa included');
@@ -271,7 +279,11 @@ test('settle: the engine is judged on the body sent (exa for the plugin, native 
   const sonnet = await chat('anthropic/claude-sonnet-4.6:online');
   assert.equal(sonnet.settle.web_search_engine, 'exa');
   const claude = await chat('~anthropic/claude-fable-latest:online');
-  assert.equal(claude.settle.web_search_engine, 'native', 'the swapped server tool is the provider’s own search');
+  // The swapped tool is engine-less, so OpenRouter picks the engine (its
+  // workspace default, Exa in the billing-leak test) and bills each search to
+  // our credits: hp charges the fee per search (horse-power billing-leak fix).
+  assert.equal(claude.settle.web_search_engine, 'openrouter', 'the swapped server tool is OpenRouter-billed');
+  assert.equal(claude.settle.web_search_calls, 2, 'the searches OpenRouter counted ride the settle');
   const plain = await chat('deepseek/deepseek-v4-flash');
   assert.equal(plain.settle.web_search_engine, undefined);
   assert.equal(plain.settle.is_byok, false);
@@ -298,6 +310,30 @@ test('settle: a disabled web plugin is not a search (horse-power #1094): offline
   const r = await responses('openai/gpt-5.5', { plugins: [{ id: 'web', enabled: false }] });
   assert.equal(r.settle.is_online, false);
   assert.equal(r.settle.web_search_engine, undefined);
+});
+
+// horse-power billing-leak fix: Claude's searches through the API go out as
+// the engine-less server tool, which OpenRouter bills per search to our
+// credits, outside a BYOK row's settled cost. The settle now says so
+// ('openrouter') and carries the count, so hp can charge the fee per search.
+test('settle: the OpenRouter-billed tool reports its label and the searches OpenRouter counted', { skip: SKIP }, async () => {
+  const c = await chat('anthropic/claude-sonnet-5.5-byok', { tools: [{ type: 'web_search' }] });
+  assert.deepEqual(c.sent.body.tools, [{ type: 'openrouter:web_search' }], 'the alias is normalized and the tool kept');
+  assert.equal(c.settle.is_online, true);
+  assert.equal(c.settle.is_byok, true);
+  assert.equal(c.settle.web_search_engine, 'openrouter');
+  assert.equal(c.settle.web_search_calls, 2);
+  const r = await responses('anthropic/claude-sonnet-5.5-byok', { tools: [{ type: 'openrouter:web_search' }] });
+  assert.equal(r.settle.web_search_engine, 'openrouter');
+  assert.equal(r.settle.web_search_calls, 2);
+  // Pinned to the provider's own search: still counted, but labelled native,
+  // so hp charges no fee on top of the provider's.
+  const pinned = await chat('anthropic/claude-sonnet-5.5-byok', { tools: [{ type: 'web_search', parameters: { engine: 'native' } }] });
+  assert.equal(pinned.settle.web_search_engine, 'native');
+  assert.equal(pinned.settle.web_search_calls, 2);
+  // No search ran: a known 0.
+  const plain = await chat('deepseek/deepseek-v4-flash');
+  assert.equal(plain.settle.web_search_calls, 0);
 });
 
 test('settle: a BYOK usage frame marks is_byok on every dialect, with the engine beside it', { skip: SKIP }, async () => {

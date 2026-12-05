@@ -15,6 +15,41 @@ const MIN_COST = { input: 0.0000003, output: 0.000001 };
 // Re-exported so existing imports from cost.mjs keep working.
 export { providerName };
 
+/**
+ * The searches a usage block says ran, or undefined when it says nothing usable.
+ *
+ * OpenRouter reports its server tools' searches in
+ * `usage.server_tool_use_details.web_search_requests` on chat completions and
+ * Responses, and in Anthropic's `usage.server_tool_use.web_search_requests` on
+ * Messages (openrouter.ai/docs/guides/features/server-tools, "Usage
+ * Tracking"); Abliteration AI sends the second on chat completions. Reading
+ * only the second left every OpenRouter search on chat completions uncounted,
+ * so hp could not bill the searches OpenRouter charges to our credits outside
+ * a BYOK provider's inference cost (horse-power billing-leak fix: Claude's
+ * searches through the server tool ran Exa and were never billed). The
+ * OpenRouter field wins when both are usable; a malformed count is no count.
+ * Mirrors horse-power utils/streamParser.ts webSearchRequestsOf.
+ */
+export function webSearchRequestsOf(usage) {
+  for (const n of [usage?.server_tool_use_details?.web_search_requests, usage?.server_tool_use?.web_search_requests]) {
+    if (Number.isSafeInteger(n) && n >= 0) return n;
+  }
+  return undefined;
+}
+
+/**
+ * The `web_search_calls` an OpenRouter-served settle reports: the searches the
+ * usage frame counted, 0 when a usage frame was read without a count
+ * (OpenRouter omits `server_tool_use_details` when no server-side search ran),
+ * and undefined when no usage frame priced the row at all, the same condition
+ * that leaves the settle's `is_byok` absent. hp reads absent as "unknown" and
+ * charges no per-search fee on a guess.
+ */
+export function openRouterSearchCount(usage) {
+  if (usage?.isByok === undefined) return undefined;
+  return usage.webSearchRequests ?? 0;
+}
+
 function parseCostingChunk(line) {
   try {
     if (!line.includes('"usage"')) return null;
@@ -62,10 +97,11 @@ function parseCostingChunk(line) {
       const reasoningTokens =
         usage.completion_tokens_details?.reasoning_tokens ??
         usage.output_tokens_details?.reasoning_tokens;
-      // Searches the provider ran and charges for, where it reports them
-      // (Abliteration AI on chat completions). A whole, non-negative number
-      // or nothing: hp multiplies it by a price.
-      const webSearchRequests = usage.server_tool_use?.web_search_requests;
+      // Searches the upstream ran, where it reports them: OpenRouter's server
+      // tools, or a direct provider that charges per search (Abliteration AI
+      // on chat completions). A whole, non-negative number or nothing: hp
+      // multiplies it by a price.
+      const webSearchRequests = webSearchRequestsOf(usage);
       return {
         model,
         totalCost,
@@ -86,8 +122,7 @@ function parseCostingChunk(line) {
           typeof cacheWriteTokens === 'number' ? cacheWriteTokens : undefined,
         reasoningTokens:
           typeof reasoningTokens === 'number' ? reasoningTokens : undefined,
-        webSearchRequests:
-          Number.isSafeInteger(webSearchRequests) && webSearchRequests >= 0 ? webSearchRequests : undefined,
+        webSearchRequests,
         provider: providerName(provider),
       };
     };

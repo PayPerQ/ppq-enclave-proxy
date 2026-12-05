@@ -28,6 +28,7 @@ import { messagesToChatRequest, ChatToMessagesSse, ChatJsonToMessages } from './
 import { buildMessagesChatBody, MESSAGES_CHAT_TRANSLATED_PROVIDERS } from './upstreams.mjs';
 import { directResponseRewriter, ModelKeyRewriter } from './rebrand.mjs';
 import { computeSafetyIdentifier, fitThinkingBudget, mayReachOpenAi } from './routing.mjs';
+import { webSearchRequestsOf } from './cost.mjs';
 import { providerName } from './providerName.mjs';
 
 /** Where the client posts, and where OpenRouter serves it. */
@@ -288,6 +289,12 @@ function usageFields(usage) {
     // branch that supplied `totalCost`. The settle reports it as `is_byok`.
     out.isByok = byokCost;
   }
+  // The searches the upstream ran this turn (cost.mjs webSearchRequestsOf),
+  // for the settle's `web_search_calls`: hp bills OpenRouter's own searches
+  // per search on a BYOK row, and adds a Gemini row's Google searches back
+  // after its token re-price.
+  const searches = webSearchRequestsOf(usage);
+  if (searches !== undefined) out.webSearchRequests = searches;
   return out;
 }
 

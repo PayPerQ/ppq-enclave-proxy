@@ -453,3 +453,17 @@ test('identity: metadata.user_id = HMAC(credit) on a body that may reach OpenAI;
   applyMessagesSafetyIdentifier(noSecret, 'credit-1', '');
   assert.equal(noSecret.metadata, undefined);
 });
+
+// horse-power billing-leak fix: the searches OpenRouter's usage frame counted
+// reach the settle's `web_search_calls`, for the per-search fee and the
+// Gemini re-price add-back. Messages keeps Anthropic's `server_tool_use`.
+test('webSearchRequests: the cumulative count on message_delta, absent while none is reported', () => {
+  const x = new MessagesUsageExtractor();
+  x.feed(sse({ type: 'message_start', message: { id: 'gen-1', model: 'anthropic/claude-sonnet-5.5', usage: { input_tokens: 3, output_tokens: 1, server_tool_use: null } } }));
+  assert.equal(x.result.webSearchRequests, undefined, 'message_start carries server_tool_use: null');
+  x.feed(sse({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 9, cost: 0.002, server_tool_use: { web_search_requests: 2 } } }));
+  x.feed(sse({ type: 'message_stop' }));
+  assert.equal(x.result.webSearchRequests, 2);
+  assert.equal(messagesUsage({ id: 'gen-2', usage: { input_tokens: 1, output_tokens: 1, cost: 0.001, server_tool_use: { web_search_requests: 1 } } }).webSearchRequests, 1);
+  assert.equal(messagesUsage({ id: 'gen-3', usage: { input_tokens: 1, output_tokens: 1, cost: 0.001 } }).webSearchRequests, undefined);
+});

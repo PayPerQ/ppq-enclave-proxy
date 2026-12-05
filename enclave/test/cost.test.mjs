@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { CostExtractor, MAX_LINE_CHARS, providerName } from '../src/cost.mjs';
+import { CostExtractor, MAX_LINE_CHARS, providerName, openRouterSearchCount, webSearchRequestsOf } from '../src/cost.mjs';
 
 const chunk = (obj) => Buffer.from(`data: ${JSON.stringify(obj)}\n\n`);
 
@@ -306,4 +306,43 @@ test('Abliteration AI: the searches the provider reports are read from the usage
     none.feed(chunk({ id: 'chatcmpl-7', model: 'abliterated-model', choices: [], usage }));
     assert.equal(none.finish().webSearchRequests, undefined, JSON.stringify(usage));
   }
+});
+
+// horse-power billing-leak fix: OpenRouter reports its server tools' searches
+// in `server_tool_use_details` on chat completions; reading only
+// `server_tool_use` left Claude's searches uncounted and unbilled.
+test('OpenRouter: the searches its server tool ran are read from server_tool_use_details', () => {
+  const x = new CostExtractor();
+  x.feed(chunk({ id: 'gen-s1', model: 'anthropic/claude-sonnet-5.5', choices: [{ index: 0, delta: { content: 'hi' } }] }));
+  x.feed(chunk({
+    id: 'gen-s1', model: 'anthropic/claude-sonnet-5.5', provider: 'Anthropic', choices: [],
+    usage: {
+      prompt_tokens: 9000, completion_tokens: 900, is_byok: true, cost: 0.0161,
+      cost_details: { upstream_inference_cost: 0.0405 },
+      server_tool_use_details: { tool_calls_requested: 2, tool_calls_executed: 2, web_search_requests: 2 },
+    },
+  }));
+  const r = x.finish();
+  assert.equal(r.webSearchRequests, 2);
+  assert.equal(r.isByok, true);
+  assert.equal(r.totalCost, 0.0405);
+  assert.equal(openRouterSearchCount(r), 2);
+});
+
+test('webSearchRequestsOf: OpenRouter\'s field wins, a malformed one falls back, nothing usable is undefined', () => {
+  assert.equal(webSearchRequestsOf({ server_tool_use_details: { web_search_requests: 4 }, server_tool_use: { web_search_requests: 1 } }), 4);
+  assert.equal(webSearchRequestsOf({ server_tool_use_details: { web_search_requests: -1 }, server_tool_use: { web_search_requests: 1 } }), 1);
+  for (const usage of [null, undefined, {}, { server_tool_use: null }, { server_tool_use_details: null }, { server_tool_use_details: { web_search_requests: '2' } }]) {
+    assert.equal(webSearchRequestsOf(usage), undefined, JSON.stringify(usage));
+  }
+});
+
+test('openRouterSearchCount: 0 for a usage frame without a count, undefined without a usage frame', () => {
+  const x = new CostExtractor();
+  x.feed(chunk({ id: 'gen-s2', model: 'anthropic/claude-sonnet-5.5', choices: [], usage: { prompt_tokens: 5, completion_tokens: 1, cost: 0.001 } }));
+  assert.equal(openRouterSearchCount(x.finish()), 0, 'OpenRouter omits the object when no server-side search ran');
+  const aborted = new CostExtractor();
+  aborted.feed(chunk({ id: 'gen-s3', model: 'anthropic/claude-sonnet-5.5', choices: [{ index: 0, delta: { content: 'hi' } }] }));
+  assert.equal(openRouterSearchCount(aborted.finish()), undefined, 'no usage frame: unknown, never a guessed 0');
+  assert.equal(openRouterSearchCount(undefined), undefined);
 });

@@ -24,6 +24,14 @@ import {
 export const WEB_SEARCH_ENGINE_EXA = 'exa';
 
 /**
+ * The engine label the settle reports when the body carries the
+ * `openrouter:web_search` server tool on an engine OpenRouter runs and bills
+ * itself (webSearchEngineOf). Mirrors horse-power services/webSearchFee.ts
+ * WEB_SEARCH_ENGINE_OPENROUTER.
+ */
+export const WEB_SEARCH_ENGINE_OPENROUTER = 'openrouter';
+
+/**
  * OpenRouter provider slugs no request may land on, merged into every
  * outbound `provider.ignore`: Venice (platform-wide since hp #997) and Amazon
  * Bedrock (#453; the credit grant behind the Bedrock BYOK pin is spent, and
@@ -96,29 +104,73 @@ export function exaWebPluginRequested(payload) {
 }
 
 /**
+ * Whether an outbound body carries a CALLABLE `openrouter:web_search` server
+ * tool whose engine is anything but `native`: unset, `auto`, `exa`, or another
+ * third-party engine. OpenRouter runs those searches itself and bills them to
+ * our credits, per search, outside a BYOK provider's inference cost.
+ *
+ * Why an engine-less tool counts (horse-power billing-leak fix): the tool
+ * left on a fast-native model (Claude; horse-power PPQdotAI#2550 removed its
+ * engine for latency) runs on the OpenRouter workspace's Default engine when
+ * one is set (openrouter.ai/docs/guides/features/server-tools/web-search,
+ * "Engine Selection"). A live run through the API showed Claude's searches
+ * running on Exa at $0.007 each, inside the `cost` a BYOK row discards, while
+ * the settle called them 'native' and nothing billed them.
+ *
+ * Callable means the same as webSearchToolActive: `tool_choice: 'none'` and a
+ * choice forced onto another tool leave no search to run. Mirrors horse-power
+ * services/webSearchFee.ts openRouterBilledSearchToolRequested.
+ */
+export function openRouterBilledSearchToolRequested(payload) {
+  if (!Array.isArray(payload?.tools)) return false;
+  const tool = payload.tools.find((t) => t?.type === 'openrouter:web_search');
+  if (!tool) return false;
+  const choice = payload.tool_choice;
+  if (choice === 'none') return false;
+  if (
+    choice &&
+    typeof choice === 'object' &&
+    choice.type !== 'openrouter:web_search' &&
+    choice.function?.name !== 'openrouter:web_search'
+  ) {
+    return false;
+  }
+  return tool.parameters?.engine !== 'native';
+}
+
+/**
  * Which engine the web search on an outbound body runs on, for the settle's
  * `web_search_engine` (horse-power #1088; Oct 17-19 security reports, hel's
- * paid-fee finding, Matt's item 9):
+ * paid-fee finding, Matt's item 9). What hp needs from it is WHO BILLS the
+ * search, because that decides whether a BYOK row's settled cost has it:
  *
- *   'exa'    the `web` plugin with engine `exa`: OpenRouter runs Exa before
- *            inference and bills it outside a BYOK provider's inference cost,
- *            so a BYOK row's settled cost excludes it and hp adds the
- *            published fee;
- *   'native' any other search the body asks for (the `openrouter:web_search`
- *            server tool, Anthropic's dated tool, OpenAI's web_search_preview,
- *            Perplexity's engine-less plugin): the PROVIDER runs and bills it,
- *            inside its inference cost, so no fee applies;
- *   undefined when the body asks for no search at all (a free model after the
- *            strip, or a request that never asked).
+ *   'exa'        the `web` plugin with engine `exa`: OpenRouter runs Exa once
+ *                before inference and bills it outside a BYOK provider's
+ *                inference cost, so hp adds the published fee;
+ *   'openrouter' the `openrouter:web_search` server tool on any engine but
+ *                `native` (openRouterBilledSearchToolRequested): OpenRouter
+ *                bills each search the model chose to run, outside a BYOK
+ *                provider's inference cost, so hp adds the fee per search,
+ *                from the count the settle's `web_search_calls` carries;
+ *   'native'     any other search the body asks for (the server tool pinned to
+ *                `native`, Anthropic's dated tool, OpenAI's
+ *                web_search_preview, Perplexity's engine-less plugin): the
+ *                PROVIDER runs and bills it, inside its inference cost, so no
+ *                fee applies;
+ *   undefined    when the body asks for no search at all (a free model after
+ *                the strip, or a request that never asked).
  *
  * `hasSearch` is the dialect's own "asks for search" test (the chat path's
  * hasWebSearch, or a dialect descriptor's hasWebSearch), judged on the SAME
- * final body, so this never says 'native' for a request the settle reports
- * as offline.
+ * final body, so this never labels a request the settle reports as offline.
+ *
+ * An hp that predates 'openrouter' treats it as it treated 'native' (no fee),
+ * so the label is safe to ship before or after hp learns it.
  */
 export function webSearchEngineOf(payload, hasSearch = hasWebSearch) {
   if (exaWebPluginRequested(payload)) return WEB_SEARCH_ENGINE_EXA;
-  return hasSearch(payload) ? 'native' : undefined;
+  if (!hasSearch(payload)) return undefined;
+  return openRouterBilledSearchToolRequested(payload) ? WEB_SEARCH_ENGINE_OPENROUTER : 'native';
 }
 
 export function resolveModel(payload) {

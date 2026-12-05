@@ -412,6 +412,9 @@ test('/v1/responses is served in-enclave: verbatim frames, a settle hp can price
     assert.equal(paidSettle.is_online, true);
     assert.equal(paidSettle.web_search_engine, 'native', 'a caller’s engine-less plugin is not Exa (horse-power #1088)');
     assert.equal(paidSettle.is_byok, false);
+    // OpenRouter's usage frame carried no server-tool search: a known 0, not
+    // an unknown (horse-power billing-leak fix).
+    assert.equal(paidSettle.web_search_calls, 0);
     // A free alias hp did not mark is_free (resolution failure) is refused, not served on the paid path.
     const unauthorizedFree = await post(inboundPort, '/v1/responses', REQ({ model: 'openrouter/free', ...PAID_TOOLS }), { 'x-request-id': 'req-free-unauth' });
     assert.equal(unauthorizedFree.status, 400, unauthorizedFree.body);
