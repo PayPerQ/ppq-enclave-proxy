@@ -466,7 +466,9 @@ test('bails tools when the row does not support them', () => {
 });
 
 test('non-chat path bails', () => {
-  assert.equal(evaluateDirectEligibility({ payload: { model: 'm', messages: msgs }, path: '/responses', modelSuffixes: [], row: row() }).reason, 'endpoint_not_chat_completions');
+  assert.equal(evaluateDirectEligibility({ payload: { model: 'm', messages: msgs }, path: '/responses', modelSuffixes: [], row: row({ provider: 'foundry' }) }).reason, 'endpoint_not_chat_completions');
+  // A Responses speaker judges the body by the Responses vocabulary (horse-power #1457).
+  assert.equal(evaluateDirectEligibility({ payload: { model: 'm', messages: msgs }, path: '/responses', modelSuffixes: [], row: row() }).reason, 'unsupported_field');
 });
 
 // ── projectAllowedFields ─────────────────────────────────────────────────────
@@ -916,7 +918,7 @@ test('provider sets match horse-power (services/directProviders/types.ts)', () =
   assert.deepEqual([...IMAGE_DIRECT_PROVIDERS].sort(), ['abliteration', 'anthropic', 'azure', 'bedrock', 'fireworks', 'foundry', 'openai', 'respan', 'venice', 'vertex']);
   assert.deepEqual([...DATA_COLLECTION_DENY_PROVIDERS].sort(), ['anthropic', 'azure', 'bedrock', 'fireworks', 'openai', 'vertex']);
   assert.deepEqual([...VERBOSITY_DIRECT_PROVIDERS].sort(), ['azure', 'bedrock', 'openai']);
-  assert.deepEqual([...RESPONSES_DIRECT_PROVIDERS].sort(), ['azure', 'bedrock', 'openai']);
+  assert.deepEqual([...RESPONSES_DIRECT_PROVIDERS].sort(), ['azure', 'bedrock', 'fireworks', 'openai']);
   assert.deepEqual([...FIREWORKS_WIRE_PROVIDERS].sort(), ['fireworks', 'foundry']);
   assert.deepEqual([...ANTHROPIC_WIRE_PROVIDERS].sort(), ['anthropic', 'respan']);
 });
@@ -1173,7 +1175,7 @@ test('responses gate: an openai row serves a streaming Responses request; the pr
   const evalR = (payload, r = openai) => evaluateDirectEligibility({ payload, path: '/responses', modelSuffixes: [], row: r });
   assert.deepEqual(evalR(p()), { eligible: true });
   // Only RESPONSES_DIRECT_PROVIDERS rows speak the dialect — whatever the shape.
-  assert.equal(evalR(p(), row({ provider: 'fireworks' })).reason, 'endpoint_not_chat_completions');
+  assert.equal(evalR(p(), row({ provider: 'foundry' })).reason, 'endpoint_not_chat_completions');
   assert.equal(evalR(p(), null).reason, 'endpoint_not_chat_completions');
   // Allowed shapes.
   assert.deepEqual(evalR(p({ instructions: 'be brief', reasoning: { effort: 'low', summary: 'auto' }, text: { verbosity: 'low', format: { type: 'json_object' } }, prompt_cache_key: 'k', parallel_tool_calls: true })), { eligible: true });
@@ -1212,6 +1214,48 @@ test('responses gate: stateful features, stored material, unknown members, web s
   assert.equal(evalR(p({ input: [{ role: 'user', content: [{ type: 'input_image', image_url: 'data:image/png;base64,QUJD' }] }] })).reason, 'non_text_content');
   assert.equal(evalR(p({ input: '' })).reason, 'malformed_messages');
   assert.equal(evalR(p({ input: [] })).reason, 'malformed_messages');
+});
+
+test('responses gate + projection: a fireworks row is an open-weight speaker with stricter rules (horse-power #1457)', () => {
+  const fw = row({ provider: 'fireworks', upstreamModelId: 'accounts/fireworks/models/deepseek-v4p1-flash-1017', supportsImageInput: true });
+  const openai = row({ provider: 'openai', upstreamModelId: 'gpt-5.5', supportsImageInput: true });
+  const p = (extra = {}) => ({ model: 'deepseek/deepseek-v4.1-flash-1017', stream: true, input: 'hi', ...extra });
+  const evalR = (payload, r = fw) => evaluateDirectEligibility({ payload, path: '/responses', modelSuffixes: [], row: r });
+  const fn = { type: 'function', name: 'f', parameters: { type: 'object' }, strict: true };
+  assert.deepEqual(evalR(p()), { eligible: true });
+  assert.deepEqual(evalR(p({ instructions: 'x', reasoning: { effort: 'none', summary: 'auto' }, text: { format: { type: 'json_schema' } }, tools: [fn], tool_choice: { type: 'function', name: 'f' }, temperature: 0.2, top_p: 0.9, prompt_cache_key: 'k', user: 'u', metadata: {} })), { eligible: true });
+  assert.deepEqual(evalR(p({ input: [{ role: 'user', content: 'hi' }, { type: 'function_call', call_id: 'c', name: 'f', arguments: '{}' }, { type: 'function_call_output', call_id: 'c', output: 'ok' }] })), { eligible: true });
+  // Accepted-but-ignored on this wire: refused here, still fine on the OpenAI wire.
+  const custom = { type: 'custom', name: 'apply_patch', description: 'd' };
+  const ns = { type: 'namespace', name: 'ns', description: 'd', tools: [fn] };
+  for (const [extra, field] of [
+    [{ tools: [custom] }, 'tools.custom'],
+    [{ tools: [fn, ns] }, 'tools.namespace'],
+    [{ tool_choice: { type: 'custom', name: 'apply_patch' } }, 'tool_choice'],
+    [{ text: { verbosity: 'low' } }, 'text.verbosity'],
+    [{ temperature: 'hot' }, 'temperature'],
+    [{ top_p: '1' }, 'top_p'],
+    [{ reasoning: { effort: 'max' } }, 'reasoning.effort'],
+    [{ parallel_tool_calls: 'yes' }, 'parallel_tool_calls'],
+    [{ input: [{ type: 'custom_tool_call', call_id: 'c', name: 'apply_patch', input: 'x' }] }, 'input.custom_tool_call'],
+    [{ input: [{ type: 'custom_tool_call_output', call_id: 'c', output: 'ok' }] }, 'input.custom_tool_call_output'],
+    [{ input: [{ type: 'function_call', call_id: 'c', name: 'f', arguments: '{}', namespace: 'ns' }] }, 'input.function_call.namespace'],
+  ]) {
+    const v = evalR(p(extra));
+    assert.equal(v.reason, 'unmappable_field', JSON.stringify(extra));
+    assert.equal(v.offendingField, field);
+  }
+  assert.deepEqual(evalR(p({ tools: [custom, ns], tool_choice: { type: 'custom', name: 'apply_patch' }, text: { verbosity: 'low' }, model: 'openai/gpt-5.5' }), openai), { eligible: true });
+  const image = { input: [{ role: 'user', content: [{ type: 'input_image', image_url: 'data:image/png;base64,QUJD' }] }] };
+  assert.equal(evalR(p(image)).reason, 'non_text_content');
+  assert.deepEqual(evalR(p({ ...image, model: 'openai/gpt-5.5' }), openai), { eligible: true });
+
+  // Projection: sampling fields ride, no minimum cap, a tiered row skips.
+  const projected = projectResponsesRequest(p({ temperature: 0.2, top_p: 0.9, max_output_tokens: 5, user: 'u', safety_identifier: 's', metadata: {} }), fw);
+  assert.deepEqual(projected.body, { model: fw.upstreamModelId, stream: true, store: false, input: 'hi', max_output_tokens: 5, temperature: 0.2, top_p: 0.9 });
+  assert.equal('temperature' in projectResponsesRequest(p({ temperature: null }), fw).body, false);
+  assert.equal('temperature' in projectResponsesRequest(p({ temperature: 0.2, model: 'openai/gpt-5.5' }), openai).body, false);
+  assert.deepEqual(projectResponsesRequest(p(), { ...fw, serviceTier: 'priority' }), { skip: 'unmappable_field', offendingField: 'service_tier' });
 });
 
 test('responses projection: the row’s wire model, store off, forwarded fields only; non-streaming rides with stream:false (horse-power #1159)', () => {

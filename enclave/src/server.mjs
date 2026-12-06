@@ -5284,7 +5284,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
     // #286: keep a conversation on the replica that holds its prompt cache.
     // Fireworks' dialect only — the same scoping as buildDirectRequest.
     if (FIREWORKS_WIRE_PROVIDERS.has(cand.provider)) {
-      const affinity = computeSessionAffinity(billedCreditId, body.messages);
+      const affinity = computeSessionAffinity(billedCreditId, d.affinityMessages ? d.affinityMessages(body) : body.messages);
       if (affinity) directHeaders['x-session-affinity'] = affinity;
     }
     // The dialect's surface beside the candidate's chat path; a candidate
