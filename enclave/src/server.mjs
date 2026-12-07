@@ -60,7 +60,7 @@ import {
   handlerFailureFields,
   RESPONSE_SEAL_FAILED,
 } from './errorReport.mjs';
-import { CostExtractor, openRouterSearchCount } from './cost.mjs';
+import { CostExtractor, openRouterSearchCount, openRouterServerToolCalls } from './cost.mjs';
 import { Rebrander, directResponseRewriter, ModelKeyRewriter } from './rebrand.mjs';
 import {
   MAX_ERROR_BODY_BYTES,
@@ -3044,6 +3044,13 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
             ? (usage?.webSearchRequests ?? 0)
             : undefined
           : openRouterSearchCount(usage),
+      // Beside it on an OpenRouter row, the tool calls OpenRouter ran itself
+      // (server_tool_use_details.tool_calls_requested), which leave out a
+      // provider's native search: hp charges the per-search fee only for the
+      // searches OpenRouter ran and billed to our credits, so a Claude search
+      // on Anthropic's own engine is not charged twice. Same absent / 0 rule
+      // as above; absent on every direct route.
+      server_tool_calls: veniceCitations || chosenDirect ? undefined : openRouterServerToolCalls(usage),
       // The web-search fee's two inputs (horse-power #1088; Oct 17-19 security
       // reports, hel's paid-fee finding, Matt's item 9), OpenRouter rows only:
       // a direct provider prices its own searches (web_search_calls above) and
@@ -5941,6 +5948,9 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
         // per-search fee and the Gemini re-price add-back; see the chat
         // settle. A direct upstream on these dialects reports none.
         web_search_calls: chosenDirect ? undefined : openRouterSearchCount(usage),
+        // The tool calls OpenRouter ran itself, beside the count; see the
+        // chat settle.
+        server_tool_calls: chosenDirect ? undefined : openRouterServerToolCalls(usage),
         // The web-search fee's inputs (horse-power #1088), judged on the body
         // this relay actually sent (after the `:online` injection and the
         // strips) and on the usage the dialect reported; see the chat settle.

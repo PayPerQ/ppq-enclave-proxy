@@ -323,9 +323,12 @@ test('settle: the OpenRouter-billed tool reports its label and the searches Open
   assert.equal(c.settle.is_byok, true);
   assert.equal(c.settle.web_search_engine, 'openrouter');
   assert.equal(c.settle.web_search_calls, 2);
+  // OpenRouter ran both itself (tool_calls_requested), so hp charges both.
+  assert.equal(c.settle.server_tool_calls, 2);
   const r = await responses('anthropic/claude-sonnet-5.5-byok', { tools: [{ type: 'openrouter:web_search' }] });
   assert.equal(r.settle.web_search_engine, 'openrouter');
   assert.equal(r.settle.web_search_calls, 2);
+  assert.equal(r.settle.server_tool_calls, 2);
   // Pinned to the provider's own search: still counted, but labelled native,
   // so hp charges no fee on top of the provider's.
   const pinned = await chat('anthropic/claude-sonnet-5.5-byok', { tools: [{ type: 'web_search', parameters: { engine: 'native' } }] });
@@ -334,6 +337,7 @@ test('settle: the OpenRouter-billed tool reports its label and the searches Open
   // No search ran: a known 0.
   const plain = await chat('deepseek/deepseek-v4-flash');
   assert.equal(plain.settle.web_search_calls, 0);
+  assert.equal(plain.settle.server_tool_calls, 0);
 });
 
 test('settle: a BYOK usage frame marks is_byok on every dialect, with the engine beside it', { skip: SKIP }, async () => {

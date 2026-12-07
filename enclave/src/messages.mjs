@@ -28,7 +28,7 @@ import { messagesToChatRequest, ChatToMessagesSse, ChatJsonToMessages } from './
 import { buildMessagesChatBody, MESSAGES_CHAT_TRANSLATED_PROVIDERS } from './upstreams.mjs';
 import { directResponseRewriter, ModelKeyRewriter } from './rebrand.mjs';
 import { computeSafetyIdentifier, fitThinkingBudget, mayReachOpenAi } from './routing.mjs';
-import { webSearchRequestsOf } from './cost.mjs';
+import { serverToolCallsOf, webSearchRequestsOf } from './cost.mjs';
 import { providerName } from './providerName.mjs';
 
 /** Where the client posts, and where OpenRouter serves it. */
@@ -295,6 +295,11 @@ function usageFields(usage) {
   // after its token re-price.
   const searches = webSearchRequestsOf(usage);
   if (searches !== undefined) out.webSearchRequests = searches;
+  // The tool calls OpenRouter ran itself (cost.mjs serverToolCallsOf), for
+  // the settle's `server_tool_calls`: hp charges the fee only for those
+  // searches, not for a native one the provider billed.
+  const serverToolCalls = serverToolCallsOf(usage);
+  if (serverToolCalls !== undefined) out.serverToolCalls = serverToolCalls;
   return out;
 }
 

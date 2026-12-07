@@ -466,4 +466,8 @@ test('webSearchRequests: the cumulative count on message_delta, absent while non
   assert.equal(x.result.webSearchRequests, 2);
   assert.equal(messagesUsage({ id: 'gen-2', usage: { input_tokens: 1, output_tokens: 1, cost: 0.001, server_tool_use: { web_search_requests: 1 } } }).webSearchRequests, 1);
   assert.equal(messagesUsage({ id: 'gen-3', usage: { input_tokens: 1, output_tokens: 1, cost: 0.001 } }).webSearchRequests, undefined);
+  // The tool calls OpenRouter ran itself ride beside the count.
+  assert.equal(x.result.serverToolCalls, 0, 'a count without tool_calls_requested: the provider searched');
+  assert.equal(messagesUsage({ id: 'gen-4', usage: { input_tokens: 1, output_tokens: 1, cost: 0.001, server_tool_use: { web_search_requests: 2, tool_calls_requested: 2 } } }).serverToolCalls, 2);
+  assert.equal(messagesUsage({ id: 'gen-5', usage: { input_tokens: 1, output_tokens: 1, cost: 0.001, server_tool_use: null } }).serverToolCalls, undefined);
 });

@@ -25,9 +25,9 @@ export const WEB_SEARCH_ENGINE_EXA = 'exa';
 
 /**
  * The engine label the settle reports when the body carries the
- * `openrouter:web_search` server tool on an engine OpenRouter runs and bills
- * itself (webSearchEngineOf). Mirrors horse-power services/webSearchFee.ts
- * WEB_SEARCH_ENGINE_OPENROUTER.
+ * `openrouter:web_search` server tool on any engine but `native`, so
+ * OpenRouter picks or runs the engine (webSearchEngineOf). Mirrors
+ * horse-power services/webSearchFee.ts WEB_SEARCH_ENGINE_OPENROUTER.
  */
 export const WEB_SEARCH_ENGINE_OPENROUTER = 'openrouter';
 
@@ -149,9 +149,12 @@ export function openRouterBilledSearchToolRequested(payload) {
  *                inference cost, so hp adds the published fee;
  *   'openrouter' the `openrouter:web_search` server tool on any engine but
  *                `native` (openRouterBilledSearchToolRequested): OpenRouter
- *                bills each search the model chose to run, outside a BYOK
- *                provider's inference cost, so hp adds the fee per search,
- *                from the count the settle's `web_search_calls` carries;
+ *                picks the engine. An engine-less tool runs the workspace's
+ *                Default engine, which may be the provider's own search, so
+ *                hp charges the fee only for the searches OpenRouter ran
+ *                itself, outside a BYOK provider's inference cost: the
+ *                settle's `web_search_calls` capped by its `server_tool_calls`
+ *                (cost.mjs serverToolCallsOf);
  *   'native'     any other search the body asks for (the server tool pinned to
  *                `native`, Anthropic's dated tool, OpenAI's
  *                web_search_preview, Perplexity's engine-less plugin): the

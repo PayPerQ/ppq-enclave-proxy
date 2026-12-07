@@ -20,7 +20,7 @@ import { applyWebSearchEngine, swapWebPluginForServerTool, webPluginBreaksModel,
 import { projectResponsesRequest } from './eligibility.mjs';
 import { ModelKeyRewriter } from './rebrand.mjs';
 import { computeSafetyIdentifier, mayReachOpenAi } from './routing.mjs';
-import { webSearchRequestsOf } from './cost.mjs';
+import { serverToolCallsOf, webSearchRequestsOf } from './cost.mjs';
 
 /** Where the client posts (both spellings hp registers), and where OpenRouter serves it. */
 export const RESPONSES_PATHS = Object.freeze(['/v1/responses', '/responses']);
@@ -347,6 +347,11 @@ function usageFields(usage) {
   // after its token re-price.
   const searches = webSearchRequestsOf(usage);
   if (searches !== undefined) out.webSearchRequests = searches;
+  // The tool calls OpenRouter ran itself (cost.mjs serverToolCallsOf), for
+  // the settle's `server_tool_calls`: hp charges the fee only for those
+  // searches, not for a native one the provider billed.
+  const serverToolCalls = serverToolCallsOf(usage);
+  if (serverToolCalls !== undefined) out.serverToolCalls = serverToolCalls;
   return out;
 }
 
