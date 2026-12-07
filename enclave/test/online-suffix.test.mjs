@@ -315,7 +315,8 @@ test('settle: a disabled web plugin is not a search (horse-power #1094): offline
 // horse-power billing-leak fix: Claude's searches through the API go out as
 // the engine-less server tool, which OpenRouter bills per search to our
 // credits, outside a BYOK row's settled cost. The settle now says so
-// ('openrouter') and carries the count, so hp can charge the fee per search.
+// ('openrouter') and carries the counts, so hp can charge the fee when
+// OpenRouter ran a search itself.
 test('settle: the OpenRouter-billed tool reports its label and the searches OpenRouter counted', { skip: SKIP }, async () => {
   const c = await chat('anthropic/claude-sonnet-5.5-byok', { tools: [{ type: 'web_search' }] });
   assert.deepEqual(c.sent.body.tools, [{ type: 'openrouter:web_search' }], 'the alias is normalized and the tool kept');
@@ -329,11 +330,24 @@ test('settle: the OpenRouter-billed tool reports its label and the searches Open
   assert.equal(r.settle.web_search_engine, 'openrouter');
   assert.equal(r.settle.web_search_calls, 2);
   assert.equal(r.settle.server_tool_calls, 2);
-  // Pinned to the provider's own search: still counted, but labelled native,
-  // so hp charges no fee on top of the provider's.
+  // Pinned to the provider's own search: the same label, since `native` falls
+  // back to Exa on a model without native search. The tool-call count tells
+  // hp which searches OpenRouter ran.
   const pinned = await chat('anthropic/claude-sonnet-5.5-byok', { tools: [{ type: 'web_search', parameters: { engine: 'native' } }] });
-  assert.equal(pinned.settle.web_search_engine, 'native');
+  assert.equal(pinned.settle.web_search_engine, 'openrouter');
   assert.equal(pinned.settle.web_search_calls, 2);
+  // Review of horse-power #1498: another OpenRouter server tool shares the
+  // tool-call count, so the settle leaves it out and hp charges no fee.
+  const mixed = await chat('anthropic/claude-sonnet-5.5-byok', {
+    tools: [{ type: 'web_search' }, { type: 'openrouter:datetime' }],
+  });
+  assert.deepEqual(mixed.sent.body.tools, [{ type: 'openrouter:web_search' }, { type: 'openrouter:datetime' }]);
+  assert.equal(mixed.settle.web_search_engine, 'openrouter');
+  assert.equal(mixed.settle.web_search_calls, 2);
+  assert.equal(mixed.settle.server_tool_calls, undefined);
+  // Pinned to an engine hp does not price.
+  const parallel = await chat('anthropic/claude-sonnet-5.5-byok', { tools: [{ type: 'web_search', parameters: { engine: 'parallel' } }] });
+  assert.equal(parallel.settle.web_search_engine, 'unpriced');
   // No search ran: a known 0.
   const plain = await chat('deepseek/deepseek-v4-flash');
   assert.equal(plain.settle.web_search_calls, 0);

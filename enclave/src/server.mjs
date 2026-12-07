@@ -47,6 +47,7 @@ import {
   applyRelayProviderPolicy,
   applyProviderDirective,
   webSearchEngineOf,
+  openRouterSearchAttributable,
   normalizeWebSearchToolAlias,
 } from './routing.mjs';
 import { FIREWORKS_WIRE_PROVIDERS, evaluateDirectEligibility, projectAllowedFields, refusesUnauthorizedFree } from './eligibility.mjs';
@@ -3049,8 +3050,14 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
       // provider's native search: hp charges the per-search fee only for the
       // searches OpenRouter ran and billed to our credits, so a Claude search
       // on Anthropic's own engine is not charged twice. Same absent / 0 rule
-      // as above; absent on every direct route.
-      server_tool_calls: veniceCitations || chosenDirect ? undefined : openRouterServerToolCalls(usage),
+      // as above; absent on every direct route. Also absent when the body
+      // carries another OpenRouter server tool (openRouterSearchAttributable):
+      // its calls land in the same count, so hp could not tell them from
+      // searches and would charge a native search twice.
+      server_tool_calls:
+        veniceCitations || chosenDirect || !openRouterSearchAttributable(payload)
+          ? undefined
+          : openRouterServerToolCalls(usage),
       // The web-search fee's two inputs (horse-power #1088; Oct 17-19 security
       // reports, hel's paid-fee finding, Matt's item 9), OpenRouter rows only:
       // a direct provider prices its own searches (web_search_calls above) and
@@ -5948,9 +5955,10 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
         // per-search fee and the Gemini re-price add-back; see the chat
         // settle. A direct upstream on these dialects reports none.
         web_search_calls: chosenDirect ? undefined : openRouterSearchCount(usage),
-        // The tool calls OpenRouter ran itself, beside the count; see the
-        // chat settle.
-        server_tool_calls: chosenDirect ? undefined : openRouterServerToolCalls(usage),
+        // The tool calls OpenRouter ran itself, beside the count, and absent
+        // when another OpenRouter server tool shares it; see the chat settle.
+        server_tool_calls:
+          chosenDirect || !openRouterSearchAttributable(body) ? undefined : openRouterServerToolCalls(usage),
         // The web-search fee's inputs (horse-power #1088), judged on the body
         // this relay actually sent (after the `:online` injection and the
         // strips) and on the usage the dialect reported; see the chat settle.

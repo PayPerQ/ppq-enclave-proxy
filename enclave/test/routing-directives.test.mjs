@@ -7,7 +7,7 @@ import {
   applyWebPluginDirective,
   exaWebPluginRequested,
   parseAutoRouter,
-  webSearchEngineOf, openRouterBilledSearchToolRequested, applyHardProviderPin, applySafetyIdentifier, mayReachOpenAi, mayReachGemini,
+  webSearchEngineOf, openRouterBilledSearchToolRequested, openRouterSearchAttributable, applyHardProviderPin, applySafetyIdentifier, mayReachOpenAi, mayReachGemini,
   dropShadowedReasoningEffort } from '../src/routing.mjs';
 import { canonicalizeReasoningObject } from '../src/eligibility.mjs';
 import { messagesHasWebSearch } from '../src/messages.mjs';
@@ -336,11 +336,7 @@ test('web_search_engine: the Exa plugin on the FINAL body is "exa", exactly as h
 
 test('web_search_engine: a provider-native search is "native", no search at all is undefined', () => {
   assert.equal(webSearchEngineOf({ plugins: [{ id: 'web' }] }), 'native', 'engine-less plugin: the provider resolves it');
-  assert.equal(
-    webSearchEngineOf({ tools: [{ type: 'openrouter:web_search', parameters: { engine: 'native' } }] }),
-    'native',
-    'the server tool pinned to the provider\'s own search',
-  );
+  assert.equal(webSearchEngineOf({ plugins: [{ id: 'web', engine: 'native' }] }), 'native', 'the plugin pinned to the provider\'s own search');
   assert.equal(webSearchEngineOf({ tools: [{ type: 'openrouter:web_search' }], tool_choice: 'none' }), undefined, 'a tool that cannot run is not a search');
   assert.equal(webSearchEngineOf({ model: 'm', messages: [] }), undefined);
   // A dialect judges "asks for search" with its own test on the same body.
@@ -369,10 +365,12 @@ test('web_search_engine: follows the transforms, so the :online directive is "ex
 // OpenRouter ran them on Exa at $0.007 each, inside the `cost` a BYOK row
 // discards, while the settle called them 'native' and nothing billed them.
 
-test('web_search_engine: the server tool on any engine but native is "openrouter"', () => {
+test('web_search_engine: the server tool on an unset, auto, exa or native engine is "openrouter"', () => {
   assert.equal(webSearchEngineOf({ tools: [{ type: 'openrouter:web_search' }] }), 'openrouter');
   assert.equal(webSearchEngineOf({ tools: [{ type: 'openrouter:web_search', parameters: {} }] }), 'openrouter');
-  for (const engine of ['auto', 'exa', 'parallel', 'firecrawl', 'perplexity']) {
+  // `native` falls back to Exa on a model without native search; the usage
+  // frame says which ran.
+  for (const engine of ['auto', 'exa', 'native']) {
     assert.equal(webSearchEngineOf({ tools: [{ type: 'openrouter:web_search', parameters: { engine } }] }), 'openrouter', engine);
   }
   // The Exa plugin still wins when a body carries both, as hp judges it.
@@ -395,10 +393,44 @@ test('openRouterBilledSearchToolRequested: only a callable tool, on the body act
     }),
     false,
   );
-  assert.equal(openRouterBilledSearchToolRequested({ tools: [{ ...TOOL, parameters: { engine: 'native' } }] }), false);
+  assert.equal(openRouterBilledSearchToolRequested({ tools: [{ ...TOOL, parameters: { engine: 'native' } }] }), true);
+  assert.equal(openRouterBilledSearchToolRequested({ tools: [{ ...TOOL, parameters: { engine: 'parallel' } }] }), false);
   assert.equal(openRouterBilledSearchToolRequested({ tools: [{ type: 'function', function: { name: 'web_search' } }] }), false);
   assert.equal(openRouterBilledSearchToolRequested({ tools: 'x' }), false);
   assert.equal(openRouterBilledSearchToolRequested(null), false);
+});
+
+// Review of horse-power #1498: Gemini 2.5 pinned to Parallel Turbo was priced
+// as Google's search on the plugin and as Exa on the tool, for a search
+// OpenRouter lists at $0.001. An engine with its own rate is 'unpriced'.
+test('web_search_engine: a plugin or tool pinned to an engine hp does not price is "unpriced"', () => {
+  for (const engine of ['parallel', 'firecrawl', 'perplexity', 'something-new']) {
+    assert.equal(webSearchEngineOf({ tools: [{ type: 'openrouter:web_search', parameters: { engine } }] }), 'unpriced', engine);
+    assert.equal(webSearchEngineOf({ model: 'google/gemini-2.5-flash', plugins: [{ id: 'web', engine }] }), 'unpriced', engine);
+  }
+  // An unpriced plugin wins over the tool; a disabled one is ignored.
+  const TOOL = { type: 'openrouter:web_search' };
+  assert.equal(webSearchEngineOf({ plugins: [{ id: 'web', engine: 'parallel' }], tools: [TOOL] }), 'unpriced');
+  assert.equal(webSearchEngineOf({ plugins: [{ id: 'web', engine: 'parallel', enabled: false }], tools: [TOOL] }), 'openrouter');
+  // A caller's pin survives the transforms on the body actually sent.
+  const p = { model: 'google/gemini-2.5-flash', messages: [], plugins: [{ id: 'web', engine: 'parallel', mode: 'turbo' }] };
+  transformPayload(p);
+  assert.equal(webSearchEngineOf(p), 'unpriced');
+});
+
+// Review of horse-power #1498: tool_calls_requested counts every OpenRouter
+// server tool with no per-tool breakdown, so one native search plus one
+// datetime call reads exactly like one Exa search.
+test('openRouterSearchAttributable: false when another OpenRouter server tool shares the count', () => {
+  const TOOL = { type: 'openrouter:web_search' };
+  assert.equal(openRouterSearchAttributable({ tools: [TOOL] }), true);
+  assert.equal(openRouterSearchAttributable({ tools: [TOOL, { type: 'function', function: { name: 'f' } }] }), true);
+  assert.equal(openRouterSearchAttributable({ tools: [TOOL, { type: 'web_search_20250305', name: 'web_search' }] }), true);
+  assert.equal(openRouterSearchAttributable({}), true);
+  assert.equal(openRouterSearchAttributable(null), true);
+  for (const type of ['openrouter:datetime', 'openrouter:web_fetch', 'openrouter:image_generation']) {
+    assert.equal(openRouterSearchAttributable({ tools: [TOOL, { type }] }), false, type);
+  }
 });
 
 test('web_search_engine: the neutral alias becomes the OpenRouter-billed tool after transformPayload', () => {
