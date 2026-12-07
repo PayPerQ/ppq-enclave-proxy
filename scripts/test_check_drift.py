@@ -235,10 +235,12 @@ class SelfCheck(unittest.TestCase):
 CUR, NEW, NEW2, OLD = "c" * 96, "a" * 96, "b" * 96, "d" * 96
 
 
-class AcceptListOverflow(unittest.TestCase):
-    """The record must fit what deployed clients honour: `current` plus one.
-    Stacked pre-accepts on 2026-11-23/24, 11-26 and 11-30 had the web client
-    drop the measurement the fleet was running."""
+class RecordRefusal(unittest.TestCase):
+    """The record must be usable by deployed clients: `current` plus at most
+    one other measurement, with `current` listed. The web client reads the
+    first two accepted entries and refuses the whole record when `current` is
+    not among them; stacked pre-accepts on 2026-11-23/24, 11-26 and 11-30 did
+    exactly that."""
 
     def test_every_step_of_a_normal_rotation_passes(self):
         for name, current, accepted in (
@@ -248,18 +250,21 @@ class AcceptListOverflow(unittest.TestCase):
             ("publish, outgoing still listed", NEW, [NEW, CUR]),
             ("publish and prune", NEW, [NEW]),
             ("swap of the pending entry (#541)", CUR, [NEW2, CUR]),
-            ("current not repeated in the list", CUR, [NEW]),
+            ("no accept-list at all (older shape)", CUR, []),
             ("duplicates and case", CUR, [NEW.upper(), NEW, CUR]),
+            ("an invalid entry is skipped, as the client does", CUR, ["x", NEW, CUR]),
         ):
             with self.subTest(name):
-                self.assertIsNone(cd.accept_list_overflow(current, accepted))
+                self.assertIsNone(cd.record_refusal(current, accepted))
+                self.assertIsNotNone(cd.web_client_pins(current, accepted))
 
     def test_a_second_pre_accept_is_refused(self):
         # 3567e67 (2026-11-26) and 6e484d9 (2026-11-30) had this shape.
-        msg = cd.accept_list_overflow(CUR, [NEW2, NEW, CUR])
-        self.assertIsNotNone(msg)
+        kind, msg = cd.record_refusal(CUR, [NEW2, NEW, CUR])
+        self.assertEqual(kind, "stacked")
         self.assertIn("lists 3 measurements", msg)
-        self.assertIn(f"clients would DROP : {NEW[:8]}", msg)
+        self.assertIn("REFUSE THE WHOLE RECORD", msg)
+        self.assertIn("inlined at its build", msg)
         self.assertIn("publish the pending measurement first", msg)
         self.assertIn("swap", msg)
         self.assertIn(cd.STACK_OVERRIDE_FLAG, msg)
@@ -267,20 +272,37 @@ class AcceptListOverflow(unittest.TestCase):
 
     def test_five_wide_list_is_refused(self):
         # 74bf350 (2026-11-24): four pending entries ahead of current.
-        self.assertIsNotNone(
-            cd.accept_list_overflow(CUR, [NEW, NEW2, OLD, "e" * 96, CUR])
-        )
+        kind, _ = cd.record_refusal(CUR, [NEW, NEW2, OLD, "e" * 96, CUR])
+        self.assertEqual(kind, "stacked")
 
-    def test_client_honoured_mirrors_the_web_client(self):
-        # current first, then the first listed entry that is not current.
-        self.assertEqual(cd.client_honoured(CUR, [CUR]), [CUR])
-        self.assertEqual(cd.client_honoured(CUR, [NEW, CUR]), [CUR, NEW])
-        self.assertEqual(cd.client_honoured(CUR, [CUR, NEW]), [CUR, NEW])
-        # The outage: the pending build the fleet runs (NEW) is dropped.
-        self.assertEqual(cd.client_honoured(CUR, [NEW2, NEW, CUR]), [CUR, NEW2])
-        # The web client cuts the list to two BEFORE putting current in front,
-        # so with current listed first only one other entry survives.
-        self.assertEqual(cd.client_honoured(CUR, [CUR, NEW, NEW2]), [CUR, NEW])
+    def test_stacked_with_current_in_the_first_two_is_still_refused(self):
+        # The web client would use this record (and ignore NEW2), but the
+        # limit is current plus one; the message says what clients do with it.
+        kind, msg = cd.record_refusal(CUR, [CUR, NEW, NEW2])
+        self.assertEqual(kind, "stacked")
+        self.assertNotIn("REFUSE THE WHOLE RECORD", msg)
+        self.assertIn(f"ignore {NEW2[:8]}", msg)
+
+    def test_two_wide_record_that_does_not_list_current_is_refused(self):
+        # Within the width limit, yet the web client refuses it all the same.
+        kind, msg = cd.record_refusal(CUR, [NEW])
+        self.assertEqual(kind, "unlisted")
+        self.assertIn("does not list `current`", msg)
+        self.assertEqual(cd.record_refusal("not-a-pcr0", [CUR])[0], "unlisted")
+
+    def test_web_client_pins_mirrors_pinsFrom(self):
+        self.assertEqual(cd.web_client_pins(CUR, [CUR]), [CUR])
+        self.assertEqual(cd.web_client_pins(CUR, []), [CUR])
+        # Order does not matter for a two-entry list.
+        self.assertEqual(cd.web_client_pins(CUR, [NEW, CUR]), [CUR, NEW])
+        self.assertEqual(cd.web_client_pins(CUR, [CUR, NEW]), [CUR, NEW])
+        # The outage: the list is cut to its first two entries, `current` is
+        # not among them, and the whole record is refused.
+        self.assertIsNone(cd.web_client_pins(CUR, [NEW2, NEW, CUR]))
+        self.assertIsNone(cd.web_client_pins(CUR, [NEW]))
+        # Current within the first two: used, and the third entry is ignored.
+        self.assertEqual(cd.web_client_pins(CUR, [CUR, NEW, NEW2]), [CUR, NEW])
+        self.assertEqual(cd.web_client_pins(CUR, [NEW, CUR, OLD]), [CUR, NEW])
 
     def _record(self, current, accepted):
         import json
@@ -309,6 +331,11 @@ class AcceptListOverflow(unittest.TestCase):
         status, out = self._quiet(cd.check_record, stacked, allow_stacked=True)
         self.assertEqual(status, 0)
         self.assertIn("WARNING", out)
+        # The override is for stacking only.
+        unlisted = self._record(CUR, [NEW])
+        self.assertEqual(
+            self._quiet(cd.check_record, unlisted, allow_stacked=True)[0], 1
+        )
 
     def test_the_committed_record_passes(self):
         path = os.path.join(REPO, cd.PUBLISHED)

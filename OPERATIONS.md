@@ -244,18 +244,24 @@ operational notes are:
 - The cutover **refuses to run** unless the incoming `PCR0` is already in
   `accepted_pcr0` alongside the current one. Do the pre-accept PR first.
 - **One pending measurement at a time.** The record may hold `current` plus
-  one other entry, never more. Deployed clients do not read the whole list:
-  the web app keeps `current` and the first other `accepted_pcr0` entry
-  (PPQdotAI `utils/app/enclavePin.ts`, `MAX_ACCEPTED_PINS = 2`), and the npm
-  proxy and the reference clients under `client/` pin one value. A second
-  pre-accept merged before the first is published therefore replaces the
-  pending entry on clients instead of adding to it: with
-  `[new2, new1, current]` a browser honours `{current, new2}` and drops
-  `new1`. When the fleet was already running the pending build, web users
-  failed with `pin_mismatch` until the next cutover. This happened on
-  2026-11-23/24 (up to five entries), 2026-11-26 and 2026-11-30. A newer web
-  client may hold more, but tabs loaded before it and the published npm
-  client keep the old behaviour, so the limit stays.
+  one other entry, never more, and `accepted_pcr0` must list `current`.
+  Deployed web clients (PPQdotAI `utils/app/enclavePin.ts`) read only the
+  first two `accepted_pcr0` entries (`MAX_ACCEPTED_PINS = 2`) and, if
+  `current` is not among them, refuse the whole record as self-inconsistent.
+  The list is newest first with `current` last, so a second pre-accept merged
+  before the first is published, `[new2, new1, current]`, is read as
+  `[new2, new1]` and refused. `/api/enclave-pin` goes through the same
+  function and is refused too, which leaves each tab with the single
+  measurement inlined at its build: no rollover overlap, and `pin_mismatch`
+  for every tab whose build-time pin is not what the fleet runs, whichever
+  build that is. This happened on 2026-11-23/24 (up to five entries),
+  2026-11-26 and 2026-11-30. The verifier (`utils/crypto/nitroVerify.mjs`,
+  `MAX_ACCEPTED_PCR0 = 2`) cuts the list to two again.
+  PayPerQ/PPQdotAI#3321 raises the web client's bound to 8 and stops the
+  refusal, but the limit stays: tabs loaded before that fix keep the old
+  behaviour until they reload, and the npm proxy (`current.pcr0` only) and
+  the reference clients under `client/` pin one measurement and never honour
+  a wider list.
   Instead of stacking, either
   - **publish first**: finish the rotation in flight (make the pending
     measurement `current`, prune the outgoing entry), then pre-accept the
@@ -267,10 +273,12 @@ operational notes are:
   Check before opening the PR: `python3 scripts/check-drift.py --record-only`
   (reads the file only, no AWS). The `Published record check` workflow runs
   the same on every pull request that touches the record and fails a stacked
-  one; the six-hourly drift check reports a stacked record too, as drift when
-  clients drop the running measurement. For a deliberate exception pass
-  `--allow-stacked` locally and put the `allow-stacked-accept-list` label on
-  the pull request; both turn the refusal into a warning.
+  one. For a deliberate exception pass `--allow-stacked` locally and put the
+  `allow-stacked-accept-list` label on the pull request; both turn the
+  refusal into a warning. The override does not quiet the six-hourly drift
+  check, which reports any stacked record as drift whatever the fleet is
+  running, and it does not cover a record whose `accepted_pcr0` omits
+  `current`.
 - After the swap it delivers Bedrock credentials, verifies the measurement,
   prunes the KMS allow-list to {running, previous}, and smoke-tests before
   dispatching the fleet refresh.

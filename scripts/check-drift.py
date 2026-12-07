@@ -104,94 +104,161 @@ def note(msg: str) -> None:
 # in a day is stuck, which IS the condition the check exists to catch.
 ROLLOVER_GRACE_H = 24
 
-# How many measurements a deployed client holds at once: `current` plus ONE
-# more. The web app reduces the record to `current` and the first
-# `accepted_pcr0` entry that differs from it (PPQdotAI utils/app/enclavePin.ts,
-# MAX_ACCEPTED_PINS = 2) and ignores the rest; the npm proxy and the reference
-# clients under client/ are narrower still (one value). So the record may be
-# as wide as it likes, but clients only ever honour two entries of it.
+# What deployed clients do with the record, and why it may hold `current`
+# plus ONE other measurement and no more.
 #
-# Stacking a second pre-accept on top of an unpublished one therefore does not
-# widen what clients accept, it REPLACES the pending entry: with
-# accepted = [new2, new1, current] a browser keeps {current, new2} and drops
-# new1. If the fleet has already cut over to new1, every web request fails
-# with `pin_mismatch` until the next cutover. That happened three times:
-# 2026-11-23/24 (up to five entries), 2026-11-26 and 2026-11-30.
+# The web app (PPQdotAI utils/app/enclavePin.ts, pinsFrom/normalizePins, as
+# deployed before PayPerQ/PPQdotAI#3321):
+#   1. keeps only the FIRST TWO valid, distinct entries of `accepted_pcr0`
+#      (MAX_ACCEPTED_PINS = 2);
+#   2. if that capped list does not contain `current`, REFUSES THE WHOLE
+#      RECORD as self-inconsistent. /api/enclave-pin serves the same record
+#      through the same function and is refused too, so the tab is left with
+#      the single measurement inlined into its bundle at build time;
+#   3. otherwise accepts `current` plus the one other entry of the capped list.
+# utils/crypto/nitroVerify.mjs cuts the list to two again at the verifier
+# (MAX_ACCEPTED_PCR0 = 2).
 #
-# A later web client may hold more, but tabs loaded before it and the
-# published npm client keep the old behaviour, so the record is held to the
-# narrowest deployed reader.
+# The record lists newest first with `current` LAST. So a second pre-accept
+# stacked on an unpublished one, accepted = [new2, new1, current], is capped
+# to [new2, new1], which does not name `current`, and step 2 throws the whole
+# published record away. Clients do not "keep two of the three": they stop
+# reading the record at all. The rollover overlap is gone, and a tab attests
+# only if its build-time pin happens to be what the fleet runs; every other
+# tab fails with `pin_mismatch`. That happened three times: 2026-11-23/24 (up
+# to five entries), 2026-11-26 and 2026-11-30.
+#
+# PPQdotAI#3321 raises the web client's bound to 8 and stops the refusal. The
+# guard stays anyway: tabs loaded before that fix keep the behaviour above
+# until they reload, and the single-measurement clients (the npm proxy reads
+# `current.pcr0` only; client/verify.mjs, browser-verify.mjs and
+# nitro-secure-fetch.mjs take one expected value) never honour a wider list.
 CLIENT_MAX_PINS = 2
+PCR0_RE = re.compile(r"^[0-9a-f]{96}$", re.IGNORECASE)
 STACK_OVERRIDE_FLAG = "--allow-stacked"
 STACK_OVERRIDE_LABEL = "allow-stacked-accept-list"
 
 
-def _distinct(values) -> list[str]:
+def _normalize_pins(values, cap: int | None = CLIENT_MAX_PINS) -> list[str]:
+    """normalizePins: valid measurements, lowercased, de-duplicated, and cut to
+    the first `cap` (None for no cap)."""
     out: list[str] = []
     for v in values:
-        v = str(v).lower()
+        if not isinstance(v, str) or not PCR0_RE.match(v):
+            continue
+        v = v.lower()
         if v not in out:
             out.append(v)
+        if cap is not None and len(out) == cap:
+            break
     return out
 
 
-def client_honoured(current: str, accepted: list[str]) -> list[str]:
-    """The measurements a deployed web client keeps from the record, mirroring
-    pinsFrom/normalizePins in PPQdotAI utils/app/enclavePin.ts: the list is
-    de-duplicated and cut to CLIENT_MAX_PINS, then `current` is put in front
-    and the result is cut to CLIENT_MAX_PINS again."""
-    listed = _distinct(accepted)[:CLIENT_MAX_PINS]
-    return _distinct([current, *listed])[:CLIENT_MAX_PINS]
-
-
-def accept_list_overflow(current: str, accepted: list[str]) -> str | None:
-    """None when the record fits what deployed clients honour (`current` plus
-    at most one other measurement); otherwise the refusal, as text.
-
-    A function of the file alone, so it can run on a pull request. It passes
-    every step of a normal rotation: steady state ([cur]), pre-accept
-    ([new, cur]), publish (current = new, with or without the outgoing entry
-    still listed) and a swap of the pending entry ([new2, cur], as #541)."""
-    everything = _distinct([current, *accepted])
-    if len(everything) <= CLIENT_MAX_PINS:
+def web_client_pins(current, accepted) -> list[str] | None:
+    """What a deployed web client (before PPQdotAI#3321) accepts from the
+    record, mirroring pinsFrom: None when it refuses the record outright and
+    falls back to its build-time pin, otherwise `current` first plus at most
+    one other measurement."""
+    pin = _normalize_pins([current])
+    if not pin:
         return None
-    kept = client_honoured(current, accepted)
-    dropped = [p for p in everything if p not in kept]
-    short = lambda ps: ", ".join(p[:8] for p in ps)  # noqa: E731
-    return (
-        f"{PUBLISHED} lists {len(everything)} measurements "
-        f"({short(everything)}); deployed clients honour {CLIENT_MAX_PINS}: "
-        "`current` plus the first other `accepted_pcr0` entry.\n"
-        f"  clients would keep : {short(kept)}\n"
-        f"  clients would DROP : {short(dropped)}\n"
-        "If the fleet is running, or is cut over to, a dropped measurement, "
-        "web users fail with `pin_mismatch` until the next cutover "
-        "(2026-11-23/24, 2026-11-26, 2026-11-30).\n"
-        "Do not stack pre-accepts. Either publish the pending measurement "
-        "first (make it `current`, prune the outgoing entry), or swap: replace "
-        "the pending entry with the new one so the list is [incoming, current].\n"
-        f"Deliberate exception: `{STACK_OVERRIDE_FLAG}` on the command line, "
-        f"or the `{STACK_OVERRIDE_LABEL}` label on the pull request."
+    listed = _normalize_pins(accepted)
+    if listed and pin[0] not in listed:
+        return None
+    return _normalize_pins([pin[0], *listed])
+
+
+def record_refusal(current, accepted) -> tuple[str, str] | None:
+    """None when deployed clients can use the record as written; otherwise
+    (kind, text). A function of the file alone, so it can gate a pull request.
+
+    kind "stacked": more than `current` plus one other measurement. The
+    override applies to this one only.
+    kind "unlisted": two wide or less, but the web client still refuses it,
+    because `accepted_pcr0` does not name `current` (or `current` is not a
+    measurement). Never legitimate, so not overridable.
+
+    Order does not matter for a two-entry list: [new, cur] and [cur, new] both
+    name `current` within the first two. Every step of a normal rotation
+    passes: steady state ([cur]), pre-accept ([new, cur]), publish (current =
+    new, with or without the outgoing entry still listed) and a swap of the
+    pending entry ([new2, cur], as #541)."""
+    short = lambda ps: ", ".join(p[:8] for p in ps) or "<none>"  # noqa: E731
+    cur = _normalize_pins([current])
+    everything = _normalize_pins([*cur, *accepted], cap=None)
+    pins = web_client_pins(current, accepted)
+    head = _normalize_pins(accepted)
+    refused_text = (
+        f"Deployed web clients read only the first {CLIENT_MAX_PINS} "
+        f"`accepted_pcr0` entries ({short(head)}); `current` "
+        f"({short(cur)}) is not among them, so they REFUSE THE WHOLE RECORD "
+        "as self-inconsistent (/api/enclave-pin is refused the same way) and "
+        "each tab falls back to the one measurement inlined at its build. "
+        "There is no rollover overlap, and every tab whose build-time pin is "
+        "not what the fleet runs fails with `pin_mismatch`"
     )
+    if len(everything) > CLIENT_MAX_PINS:
+        if pins is None:
+            effect = (
+                refused_text
+                + " for as long as the record stays like this (2026-11-23/24, "
+                "2026-11-26, 2026-11-30)."
+            )
+        else:
+            ignored = [p for p in everything if p not in pins]
+            effect = (
+                f"Deployed web clients read only the first {CLIENT_MAX_PINS} "
+                f"`accepted_pcr0` entries: they accept {short(pins)} and "
+                f"ignore {short(ignored)}. Listed current-last, as this "
+                "record normally is, the same width makes them refuse the "
+                "whole record."
+            )
+        return (
+            "stacked",
+            f"{PUBLISHED} lists {len(everything)} measurements "
+            f"({short(everything)}); it may hold `current` plus one other.\n"
+            + effect + "\n"
+            "The npm proxy and the client/ verifiers pin one measurement and "
+            "never honour a wider list either.\n"
+            "Do not stack pre-accepts. Either publish the pending measurement "
+            "first (make it `current`, prune the outgoing entry), or swap: "
+            "replace the pending entry with the new one so the list is "
+            "[incoming, current].\n"
+            f"Deliberate exception: `{STACK_OVERRIDE_FLAG}` on the command "
+            f"line, or the `{STACK_OVERRIDE_LABEL}` label on the pull request.",
+        )
+    if pins is None:
+        if not cur:
+            return ("unlisted", f"{PUBLISHED}: `current.pcr0` is not a 96-hex "
+                    "measurement; deployed clients refuse the record.")
+        return (
+            "unlisted",
+            f"{PUBLISHED}: `accepted_pcr0` does not list `current`.\n"
+            + refused_text + ".\n"
+            "List `current` in `accepted_pcr0` (last, after the incoming "
+            "measurement). There is no override for this.",
+        )
+    return None
 
 
 def check_record(path: str = PUBLISHED, allow_stacked: bool = False) -> int:
     """`--record-only`: validate the published record on its own — no AWS, no
     network — so it can gate the pull request that edits it. Exit status."""
     doc = json.load(open(path))
-    current = doc["current"]["pcr0"].lower()
-    accepted = [p.lower() for p in doc.get("accepted_pcr0", [])]
-    print(f"published current : {current[:8]}")
-    print(f"published accepted: {', '.join(p[:8] for p in accepted) or '<none>'}")
-    overflow = accept_list_overflow(current, accepted)
-    if overflow is None:
-        print(f"ok:    the record fits what deployed clients honour "
-              f"({CLIENT_MAX_PINS} measurements)")
+    current = doc["current"]["pcr0"]
+    accepted = doc.get("accepted_pcr0", [])
+    print(f"published current : {str(current)[:8]}")
+    print(f"published accepted: {', '.join(str(p)[:8] for p in accepted) or '<none>'}")
+    refusal = record_refusal(current, accepted)
+    if refusal is None:
+        print("ok:    deployed clients can use the record as written "
+              "(`current` plus at most one other measurement, `current` listed)")
         return 0
-    if allow_stacked:
-        print(f"WARNING (overridden by {STACK_OVERRIDE_FLAG}): {overflow}")
+    kind, text = refusal
+    if kind == "stacked" and allow_stacked:
+        print(f"WARNING (overridden by {STACK_OVERRIDE_FLAG}): {text}")
         return 0
-    print(f"REFUSED: {overflow}")
+    print(f"REFUSED: {text}")
     return 1
 
 
@@ -614,20 +681,17 @@ def main() -> int:
     # action. Asserting the wrong one trains people to disbelieve the check,
     # which is worse than naming both.
     #
-    # Before the width-over-time question: is the list wider than clients
-    # honour at all (see CLIENT_MAX_PINS)? No grace period — a stacked
-    # pre-accept takes effect on clients within the route's cache TTL. It is
-    # drift when the running measurement is one they drop (an outage now), and
-    # a note otherwise (one cutover away from it).
-    overflow = accept_list_overflow(current, accepted)
-    if overflow:
-        if running and running not in client_honoured(current, accepted):
-            problem(
-                f"deployed clients DROP the running measurement {running[:16]}… "
-                "— web users are failing with pin_mismatch right now. " + overflow
-            )
-        else:
-            note("accept-list is stacked. " + overflow)
+    # Before the width-over-time question: can deployed clients use the
+    # record at all (see CLIENT_MAX_PINS)? Always drift, with no grace period
+    # and whatever is running. A stacked record makes deployed web clients
+    # discard the published record and fall back to each tab's build-time
+    # pin, which this check cannot see — so there is no "running measurement
+    # is still honoured" case to excuse it, and it takes effect within the
+    # route's cache TTL. A deliberately overridden stack shows up here too;
+    # that is the cost of the override, not a false alarm.
+    refusal = record_refusal(doc["current"]["pcr0"], doc.get("accepted_pcr0", []))
+    if refusal:
+        problem("deployed clients cannot use the published record. " + refusal[1])
 
     if len(accepted) > 1 and running == current:
         extra = [p for p in accepted if p != current]
