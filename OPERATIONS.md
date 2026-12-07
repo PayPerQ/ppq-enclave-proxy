@@ -243,6 +243,34 @@ operational notes are:
 
 - The cutover **refuses to run** unless the incoming `PCR0` is already in
   `accepted_pcr0` alongside the current one. Do the pre-accept PR first.
+- **One pending measurement at a time.** The record may hold `current` plus
+  one other entry, never more. Deployed clients do not read the whole list:
+  the web app keeps `current` and the first other `accepted_pcr0` entry
+  (PPQdotAI `utils/app/enclavePin.ts`, `MAX_ACCEPTED_PINS = 2`), and the npm
+  proxy and the reference clients under `client/` pin one value. A second
+  pre-accept merged before the first is published therefore replaces the
+  pending entry on clients instead of adding to it: with
+  `[new2, new1, current]` a browser honours `{current, new2}` and drops
+  `new1`. When the fleet was already running the pending build, web users
+  failed with `pin_mismatch` until the next cutover. This happened on
+  2026-11-23/24 (up to five entries), 2026-11-26 and 2026-11-30. A newer web
+  client may hold more, but tabs loaded before it and the published npm
+  client keep the old behaviour, so the limit stays.
+  Instead of stacking, either
+  - **publish first**: finish the rotation in flight (make the pending
+    measurement `current`, prune the outgoing entry), then pre-accept the
+    next one; or
+  - **swap the pending entry**: if the pending build has NOT been cut over
+    to, replace it in the same PR so the list is `[incoming, current]` (as
+    #541 did). Never swap out an entry the fleet is running.
+
+  Check before opening the PR: `python3 scripts/check-drift.py --record-only`
+  (reads the file only, no AWS). The `Published record check` workflow runs
+  the same on every pull request that touches the record and fails a stacked
+  one; the six-hourly drift check reports a stacked record too, as drift when
+  clients drop the running measurement. For a deliberate exception pass
+  `--allow-stacked` locally and put the `allow-stacked-accept-list` label on
+  the pull request; both turn the refusal into a warning.
 - After the swap it delivers Bedrock credentials, verifies the measurement,
   prunes the KMS allow-list to {running, previous}, and smoke-tests before
   dispatching the fleet refresh.

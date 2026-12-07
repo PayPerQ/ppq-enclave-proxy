@@ -104,6 +104,96 @@ def note(msg: str) -> None:
 # in a day is stuck, which IS the condition the check exists to catch.
 ROLLOVER_GRACE_H = 24
 
+# How many measurements a deployed client holds at once: `current` plus ONE
+# more. The web app reduces the record to `current` and the first
+# `accepted_pcr0` entry that differs from it (PPQdotAI utils/app/enclavePin.ts,
+# MAX_ACCEPTED_PINS = 2) and ignores the rest; the npm proxy and the reference
+# clients under client/ are narrower still (one value). So the record may be
+# as wide as it likes, but clients only ever honour two entries of it.
+#
+# Stacking a second pre-accept on top of an unpublished one therefore does not
+# widen what clients accept, it REPLACES the pending entry: with
+# accepted = [new2, new1, current] a browser keeps {current, new2} and drops
+# new1. If the fleet has already cut over to new1, every web request fails
+# with `pin_mismatch` until the next cutover. That happened three times:
+# 2026-11-23/24 (up to five entries), 2026-11-26 and 2026-11-30.
+#
+# A later web client may hold more, but tabs loaded before it and the
+# published npm client keep the old behaviour, so the record is held to the
+# narrowest deployed reader.
+CLIENT_MAX_PINS = 2
+STACK_OVERRIDE_FLAG = "--allow-stacked"
+STACK_OVERRIDE_LABEL = "allow-stacked-accept-list"
+
+
+def _distinct(values) -> list[str]:
+    out: list[str] = []
+    for v in values:
+        v = str(v).lower()
+        if v not in out:
+            out.append(v)
+    return out
+
+
+def client_honoured(current: str, accepted: list[str]) -> list[str]:
+    """The measurements a deployed web client keeps from the record, mirroring
+    pinsFrom/normalizePins in PPQdotAI utils/app/enclavePin.ts: the list is
+    de-duplicated and cut to CLIENT_MAX_PINS, then `current` is put in front
+    and the result is cut to CLIENT_MAX_PINS again."""
+    listed = _distinct(accepted)[:CLIENT_MAX_PINS]
+    return _distinct([current, *listed])[:CLIENT_MAX_PINS]
+
+
+def accept_list_overflow(current: str, accepted: list[str]) -> str | None:
+    """None when the record fits what deployed clients honour (`current` plus
+    at most one other measurement); otherwise the refusal, as text.
+
+    A function of the file alone, so it can run on a pull request. It passes
+    every step of a normal rotation: steady state ([cur]), pre-accept
+    ([new, cur]), publish (current = new, with or without the outgoing entry
+    still listed) and a swap of the pending entry ([new2, cur], as #541)."""
+    everything = _distinct([current, *accepted])
+    if len(everything) <= CLIENT_MAX_PINS:
+        return None
+    kept = client_honoured(current, accepted)
+    dropped = [p for p in everything if p not in kept]
+    short = lambda ps: ", ".join(p[:8] for p in ps)  # noqa: E731
+    return (
+        f"{PUBLISHED} lists {len(everything)} measurements "
+        f"({short(everything)}); deployed clients honour {CLIENT_MAX_PINS}: "
+        "`current` plus the first other `accepted_pcr0` entry.\n"
+        f"  clients would keep : {short(kept)}\n"
+        f"  clients would DROP : {short(dropped)}\n"
+        "If the fleet is running, or is cut over to, a dropped measurement, "
+        "web users fail with `pin_mismatch` until the next cutover "
+        "(2026-11-23/24, 2026-11-26, 2026-11-30).\n"
+        "Do not stack pre-accepts. Either publish the pending measurement "
+        "first (make it `current`, prune the outgoing entry), or swap: replace "
+        "the pending entry with the new one so the list is [incoming, current].\n"
+        f"Deliberate exception: `{STACK_OVERRIDE_FLAG}` on the command line, "
+        f"or the `{STACK_OVERRIDE_LABEL}` label on the pull request."
+    )
+
+
+def check_record(path: str = PUBLISHED, allow_stacked: bool = False) -> int:
+    """`--record-only`: validate the published record on its own — no AWS, no
+    network — so it can gate the pull request that edits it. Exit status."""
+    doc = json.load(open(path))
+    current = doc["current"]["pcr0"].lower()
+    accepted = [p.lower() for p in doc.get("accepted_pcr0", [])]
+    print(f"published current : {current[:8]}")
+    print(f"published accepted: {', '.join(p[:8] for p in accepted) or '<none>'}")
+    overflow = accept_list_overflow(current, accepted)
+    if overflow is None:
+        print(f"ok:    the record fits what deployed clients honour "
+              f"({CLIENT_MAX_PINS} measurements)")
+        return 0
+    if allow_stacked:
+        print(f"WARNING (overridden by {STACK_OVERRIDE_FLAG}): {overflow}")
+        return 0
+    print(f"REFUSED: {overflow}")
+    return 1
+
 
 def hours_since_commit(rev_range: str | None, *paths: str) -> float | None:
     """Hours since the newest commit touching `paths` (within `rev_range` when
@@ -523,6 +613,22 @@ def main() -> int:
     # incoming, cut over to it" — both are legitimate states and both need
     # action. Asserting the wrong one trains people to disbelieve the check,
     # which is worse than naming both.
+    #
+    # Before the width-over-time question: is the list wider than clients
+    # honour at all (see CLIENT_MAX_PINS)? No grace period — a stacked
+    # pre-accept takes effect on clients within the route's cache TTL. It is
+    # drift when the running measurement is one they drop (an outage now), and
+    # a note otherwise (one cutover away from it).
+    overflow = accept_list_overflow(current, accepted)
+    if overflow:
+        if running and running not in client_honoured(current, accepted):
+            problem(
+                f"deployed clients DROP the running measurement {running[:16]}… "
+                "— web users are failing with pin_mismatch right now. " + overflow
+            )
+        else:
+            note("accept-list is stacked. " + overflow)
+
     if len(accepted) > 1 and running == current:
         extra = [p for p in accepted if p != current]
         age = hours_since_commit(None, PUBLISHED)
@@ -625,4 +731,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if "--record-only" in sys.argv[1:]:
+        sys.exit(check_record(allow_stacked=STACK_OVERRIDE_FLAG in sys.argv[1:]))
     sys.exit(main())
