@@ -27,7 +27,7 @@ import { messagesToResponsesRequest, ResponsesToMessagesSse, ResponsesJsonToMess
 import { messagesToChatRequest, ChatToMessagesSse, ChatJsonToMessages } from './chatMessages.mjs';
 import { buildMessagesChatBody, MESSAGES_CHAT_TRANSLATED_PROVIDERS } from './upstreams.mjs';
 import { directResponseRewriter, ModelKeyRewriter } from './rebrand.mjs';
-import { computeSafetyIdentifier, mayReachOpenAi } from './routing.mjs';
+import { computeSafetyIdentifier, fitThinkingBudget, mayReachOpenAi } from './routing.mjs';
 import { providerName } from './providerName.mjs';
 
 /** Where the client posts, and where OpenRouter serves it. */
@@ -606,13 +606,12 @@ export function anthropicFirstPartyId(resolvedModel, upstreams) {
  * the low-balance users it exists for. Under the API's minimum budget the
  * turn runs without thinking rather than not at all.
  */
-export const THINKING_MIN_BUDGET_TOKENS = 1024;
 export function clampThinkingBudget(body) {
   const t = body?.thinking;
   if (!t || typeof t !== 'object' || t.type !== 'enabled' || !Number.isInteger(t.budget_tokens)) return;
-  if (t.budget_tokens < body.max_tokens) return;
-  const budget = body.max_tokens - 1;
-  if (budget >= THINKING_MIN_BUDGET_TOKENS) body.thinking = { ...t, budget_tokens: budget };
+  const budget = fitThinkingBudget(t.budget_tokens, body.max_tokens);
+  if (budget === t.budget_tokens) return;
+  if (budget !== null) body.thinking = { ...t, budget_tokens: budget };
   else body.thinking = { type: 'disabled' };
 }
 

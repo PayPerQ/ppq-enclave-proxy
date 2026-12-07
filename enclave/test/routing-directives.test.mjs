@@ -7,7 +7,9 @@ import {
   applyWebPluginDirective,
   exaWebPluginRequested,
   parseAutoRouter,
-  webSearchEngineOf, applyHardProviderPin, applySafetyIdentifier, mayReachOpenAi, mayReachGemini } from '../src/routing.mjs';
+  webSearchEngineOf, applyHardProviderPin, applySafetyIdentifier, mayReachOpenAi, mayReachGemini,
+  dropShadowedReasoningEffort } from '../src/routing.mjs';
+import { canonicalizeReasoningObject } from '../src/eligibility.mjs';
 import { messagesHasWebSearch } from '../src/messages.mjs';
 
 // ── applyFreeModelStrip (issue #6, driven by hp is_free) ─────────────────────
@@ -660,4 +662,77 @@ test('safety identifier: every slug OpenRouter may serve from Gemini carries our
   const off = { model: 'google/gemini-4-argon', user: 'caller' };
   applySafetyIdentifier(off, 'credit-1', '');
   assert.equal(off.user, 'caller');
+});
+
+// ── reasoning object vs legacy reasoning_effort on the OpenRouter leg ────────
+// Both used to go out verbatim; the direct path has always let the object win
+// (projectAllowedFields). Daily 400s on exactly this shape, Dec 2026.
+
+const OR_BODY = (extra) => ({ model: 'z-ai/glm-5.3-flash', messages: [{ role: 'user', content: 'hi' }], max_tokens: 64, ...extra });
+
+test('reasoning: a configuring object wins, the legacy reasoning_effort is dropped', () => {
+  for (const reasoning of [
+    { effort: 'high' },
+    { effort: 'none' },
+    { max_tokens: 4000 },
+    { enabled: true },
+    { enabled: false },
+    { effort: 'low', exclude: true },
+    { effort: 'high', summary: 'auto' }, // unknown member: OpenRouter-only shape, the object still wins
+  ]) {
+    const p = OR_BODY({ reasoning: structuredClone(reasoning), reasoning_effort: 'none' });
+    dropShadowedReasoningEffort(p);
+    assert.equal('reasoning_effort' in p, false, JSON.stringify(reasoning));
+    assert.deepEqual(p.reasoning, reasoning, 'the object itself is never edited');
+  }
+});
+
+test('reasoning: null, a non-object, {} and exclude-only configure nothing, reasoning_effort stays', () => {
+  for (const reasoning of [null, {}, { exclude: true }, { effort: null }, { max_tokens: null, enabled: null }, 'high', true, 0, ['high']]) {
+    const body = OR_BODY({ reasoning, reasoning_effort: 'none' });
+    const p = structuredClone(body);
+    dropShadowedReasoningEffort(p);
+    assert.deepEqual(p, body, JSON.stringify(reasoning));
+  }
+});
+
+test('reasoning: a body with only one of the two is left exactly as it came', () => {
+  for (const extra of [{ reasoning: { effort: 'high' } }, { reasoning: { enabled: false } }, { reasoning: null }, { reasoning_effort: 'none' }, { reasoning_effort: 'high' }, {}]) {
+    const body = OR_BODY(extra);
+    const p = structuredClone(body);
+    dropShadowedReasoningEffort(p);
+    assert.deepEqual(p, body, JSON.stringify(extra));
+  }
+});
+
+test('reasoning: same precedence as the direct path wherever the direct gate serves the shape', () => {
+  for (const reasoning of [
+    { effort: 'high' }, { effort: 'minimal' }, { max_tokens: 1 }, { max_tokens: 2048 }, { max_tokens: 50000 },
+    { enabled: true }, { enabled: true, exclude: false }, { effort: 'low', max_tokens: 9000 },
+    {}, { exclude: true }, { exclude: false },
+  ]) {
+    const canon = canonicalizeReasoningObject(reasoning);
+    assert.equal(canon.bailMember, undefined, `${JSON.stringify(reasoning)} is a shape the direct path serves`);
+    const p = OR_BODY({ reasoning, reasoning_effort: 'none' });
+    dropShadowedReasoningEffort(p);
+    // Direct: the object's effort overrides the legacy field when it has one.
+    assert.equal('reasoning_effort' in p, canon.effort === undefined, JSON.stringify(reasoning));
+  }
+  // `enabled: false` is served directly only on a `reasoning_off` row, as effort none.
+  assert.deepEqual(canonicalizeReasoningObject({ enabled: false }, { allowOff: true }), { effort: 'none' });
+});
+
+test('reasoning: transformPayload sends one directive to OpenRouter', () => {
+  const both = OR_BODY({ reasoning: { effort: 'high' }, reasoning_effort: 'none' });
+  transformPayload(both);
+  assert.deepEqual(both.reasoning, { effort: 'high' });
+  assert.equal('reasoning_effort' in both, false);
+  const legacy = OR_BODY({ reasoning: null, reasoning_effort: 'none' });
+  transformPayload(legacy);
+  assert.equal(legacy.reasoning_effort, 'none');
+  assert.equal(legacy.reasoning, null);
+  const claude = { model: 'anthropic/claude-sonnet-4.6', messages: [{ role: 'user', content: 'hi' }], reasoning: { max_tokens: 4000 }, reasoning_effort: 'low' };
+  transformPayload(claude);
+  assert.deepEqual(claude.reasoning, { max_tokens: 4000 });
+  assert.equal('reasoning_effort' in claude, false, 'the Anthropic branch ends at the same place');
 });
