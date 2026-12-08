@@ -78,6 +78,70 @@ export const BEDROCK_MAPPABLE_FIELDS = new Set([
 // upstream or silently dropping a tier the row's rates assume.
 const BEDROCK_SERVICE_TIERS = new Set(['auto', 'default', 'flex', 'priority']);
 
+/**
+ * Reasoning summaries: OpenAI's readable digest of a turn's hidden reasoning.
+ *
+ * WHY. The Responses API does not return these models' raw reasoning, and
+ * returns the summary only when the request asks for one (`reasoning.summary`).
+ * This translation used to send `reasoning: { effort }` alone, so a thinking
+ * turn on the direct route spent its reasoning tokens and the client saw none
+ * of it (measured on gpt-6.1-sol at effort high: 785 reasoning tokens, 0
+ * reasoning characters), while the same turn on OpenRouter streams the summary
+ * as `reasoning` + `reasoning_details`. Which route serves a turn varies per
+ * request, so the chat app's thinking panel came and went. A client cannot fix
+ * it by asking: the shared gate refuses a caller's `reasoning.summary` (it is
+ * not in REASONING_OBJECT_MEMBERS), so asking moves the turn to OpenRouter,
+ * which costs more. So the translators ask, and map the answer to OpenRouter's
+ * shape.
+ *
+ * WHICH UPSTREAMS. Every upstream that rides this translator has taken the
+ * field live: OpenAI first-party (its documented parameter); Azure (hp
+ * azureOpenaiSeed.ts WIRE FACTS: `reasoning {effort, summary}` accepted on
+ * ppq-foundry, probed 2026-11-24); Bedrock mantle (hp
+ * RESPONSES_DIRECT_PROVIDERS: a codex-cli request carrying
+ * `reasoning.summary` answered 200, probed 2026-09-28, and the recorded mantle
+ * streams echo a `reasoning.summary` member). Whether mantle then EMITS
+ * summaries is not probed: the recorded streams carry no reasoning items at
+ * all. Drop a provider here to stop asking it.
+ *
+ * Mirror of hp's REASONING_SUMMARY_PROVIDERS (bedrockChatTranslator.ts); hp's
+ * conformance suite pins the two.
+ */
+export const REASONING_SUMMARY_PROVIDERS = new Set(['openai', 'azure', 'bedrock']);
+
+/**
+ * Put before every summary part after the first. Each OpenAI summary part
+ * opens with a bold title line (`**Title**\n\n…`) and ends without a newline;
+ * OpenRouter glues the parts together as they come (`…accurately!**Estimating
+ * travel costs**`), which buries every title after the first mid-line. The chat
+ * app splits the reasoning on those title lines, so each must start its own.
+ */
+export const REASONING_SUMMARY_SEPARATOR = '\n\n';
+
+/** The `format` OpenRouter stamps on a `reasoning_details` entry from an OpenAI Responses summary. */
+export const REASONING_SUMMARY_FORMAT = 'openai-responses-v1';
+
+/**
+ * The `reasoning.summary` to ask `provider` for on this chat request, or
+ * undefined to ask for none. 'auto' is OpenAI's standard value (the most
+ * detailed summarizer the model supports). Nothing is asked for when the
+ * caller opted out of reasoning — OpenRouter's `reasoning.exclude: true` or
+ * its legacy `include_reasoning: false`. The gate CONSUMES both (admits them
+ * without forwarding anything), so honoring them is done here: a summary that
+ * is never requested never reaches the client. toResponsesRequest adds the
+ * value only when an effort is set (thinking on).
+ */
+export function reasoningSummaryFor(provider, payload) {
+  if (!REASONING_SUMMARY_PROVIDERS.has(provider)) return undefined;
+  if (payload?.reasoning?.exclude === true || payload?.include_reasoning === false) return undefined;
+  return 'auto';
+}
+
+/** One OpenRouter-shaped `reasoning_details` entry for a summary part's text. */
+function reasoningSummaryDetail(text, index) {
+  return { type: 'reasoning.summary', summary: text, format: REASONING_SUMMARY_FORMAT, index };
+}
+
 const skip = (reason, offendingField) =>
   offendingField ? { skip: reason, offendingField } : { skip: reason };
 
@@ -154,8 +218,12 @@ function userContentToItems(content) {
 /**
  * Projected chat-completions body → Responses API request body, or a skip
  * reason. Returns { body } | { skip, offendingField? }.
+ *
+ * `reasoningSummary` is reasoningSummaryFor(provider, payload): the
+ * projection carries only the canonical effort, so whether to ask for a
+ * summary is decided where the provider and the raw payload are known.
  */
-export function toResponsesRequest(projected) {
+export function toResponsesRequest(projected, { reasoningSummary } = {}) {
   for (const key of Object.keys(projected)) {
     if (!BEDROCK_MAPPABLE_FIELDS.has(key)) {
       return skip('bedrock_unmappable_field', key);
@@ -252,6 +320,11 @@ export function toResponsesRequest(projected) {
   }
   if (projected.reasoning_effort !== undefined) {
     body.reasoning = { effort: projected.reasoning_effort };
+    // A summary only while thinking is on: effort `none` has nothing to
+    // summarise (REASONING_SUMMARY_PROVIDERS).
+    if (reasoningSummary !== undefined && projected.reasoning_effort !== 'none') {
+      body.reasoning.summary = reasoningSummary;
+    }
   }
   if (projected.verbosity !== undefined) {
     body.text = { verbosity: projected.verbosity };
@@ -374,7 +447,9 @@ function responsesBodyFor(candidate, basePayload) {
   }
 
   const projected = projectAllowedFields(basePayload, row);
-  const responses = toResponsesRequest(projected);
+  const responses = toResponsesRequest(projected, {
+    reasoningSummary: reasoningSummaryFor(row.provider, basePayload),
+  });
   if (responses.skip) return responses;
   // A `-pro` row (OpenAI, horse-power #1156): the base model with the row's
   // reasoning mode. From the ROW, never the payload (the gate bails a caller's
@@ -466,6 +541,17 @@ export function buildOpenAIResponsesRequest({ candidate, basePayload, ports, key
  * events (response.output_item.added item.type='function_call',
  * response.function_call_arguments.delta) follow the OpenAI Responses spec —
  * not yet probed on mantle (the probe ran no tool calls).
+ *
+ * Reasoning summaries (REASONING_SUMMARY_PROVIDERS): each
+ * `response.reasoning_summary_text.delta` becomes a chunk carrying
+ * `reasoning` plus a one-entry `reasoning_details` array in OpenRouter's shape
+ * (`{type:'reasoning.summary', summary, format:'openai-responses-v1', index}`),
+ * the same text in both. A summary part is keyed by (item_id, summary_index);
+ * `index` counts parts across the whole response, and every part after the
+ * first opens with REASONING_SUMMARY_SEPARATOR so its title starts a line.
+ * Chunks go out in event order, so reasoning stays ahead of the content or
+ * tool call that follows it. The part/done events carry nothing new. Mirror
+ * of hp's ResponsesToChatSse.
  */
 export class ResponsesToChatSse {
   /**
@@ -492,6 +578,8 @@ export class ResponsesToChatSse {
     this.argsSentByIndex = new Map();
     this.toolCount = 0;
     this.sawToolCall = false;
+    // Summary part (item_id:summary_index) → its position among the parts that carried text.
+    this.summaryIndexByPart = new Map();
     this.completed = false;
     this.doneEmitted = false;
     this.fatal = false;
@@ -534,6 +622,19 @@ export class ResponsesToChatSse {
     return this._chunk({
       tool_calls: [{ index, function: { arguments: full.slice(sent.length) } }],
     });
+  }
+
+  /** One non-empty summary delta → the chat delta that carries it (see the class doc). */
+  _summaryDelta(event) {
+    const key = `${event.item_id ?? event.output_index}:${event.summary_index ?? 0}`;
+    let text = event.delta;
+    let index = this.summaryIndexByPart.get(key);
+    if (index === undefined) {
+      index = this.summaryIndexByPart.size;
+      this.summaryIndexByPart.set(key, index);
+      if (index > 0) text = REASONING_SUMMARY_SEPARATOR + text;
+    }
+    return { reasoning: text, reasoning_details: [reasoningSummaryDetail(text, index)] };
   }
 
   feed(chunk) {
@@ -632,6 +733,11 @@ export class ResponsesToChatSse {
           ? this._chunk({ content: event.delta })
           : '';
 
+      case 'response.reasoning_summary_text.delta':
+        return typeof event.delta === 'string' && event.delta !== ''
+          ? this._chunk(this._summaryDelta(event))
+          : '';
+
       case 'response.completed':
       case 'response.incomplete': {
         this.completed = true;
@@ -695,7 +801,7 @@ export class ResponsesToChatSse {
       }
 
       default:
-        return ''; // in_progress, content_part.*, output_text.done, … — no chat-chunk equivalent
+        return ''; // in_progress, content_part.*, output_text.done, reasoning_summary_part.*, … — no chat-chunk equivalent
     }
   }
 
@@ -718,10 +824,12 @@ export const MAX_JSON_BODY_BYTES = 4 * 1024 * 1024;
  * #1159). The same mapping ResponsesToChatSse applies frame by frame,
  * collapsed: output_text parts join into `message.content`, function_call
  * items become `tool_calls`, a refusal part rides `message.refusal`,
- * `status` / `incomplete_details` pick the finish reason, usage keeps the
- * subset convention under the chat names. `model` is the WIRE echo, as on the
- * streaming usage frame: the receipt and the settle read it, the rewriter
- * maps it to the public slug for the client. An `error` member, a `failed`
+ * reasoning items' `summary_text` parts become `message.reasoning` +
+ * `message.reasoning_details` (one entry per part, separated exactly as the
+ * stream separates them), `status` / `incomplete_details` pick the finish
+ * reason, usage keeps the subset convention under the chat names. `model` is
+ * the WIRE echo, as on the streaming usage frame: the receipt and the settle
+ * read it, the rewriter maps it to the public slug for the client. An `error` member, a `failed`
  * status or a non-object body become the `{"error":{…}}` envelope. Mirror of
  * hp bedrockChatTranslator.ts responsesJsonToChatCompletion.
  */
@@ -737,12 +845,21 @@ export function responsesJsonToChatCompletion(response, { upstreamModel }) {
   }
   let content = '';
   let refusal = '';
+  let reasoning = '';
+  const reasoningDetails = [];
   const toolCalls = [];
   for (const item of Array.isArray(response.output) ? response.output : []) {
     if (item?.type === 'message' && Array.isArray(item.content)) {
       for (const part of item.content) {
         if (part?.type === 'output_text' && typeof part.text === 'string') content += part.text;
         else if (part?.type === 'refusal' && typeof part.refusal === 'string') refusal += part.refusal;
+      }
+    } else if (item?.type === 'reasoning' && Array.isArray(item.summary)) {
+      for (const part of item.summary) {
+        if (part?.type !== 'summary_text' || typeof part.text !== 'string' || part.text === '') continue;
+        const text = reasoningDetails.length > 0 ? REASONING_SUMMARY_SEPARATOR + part.text : part.text;
+        reasoning += text;
+        reasoningDetails.push(reasoningSummaryDetail(text, reasoningDetails.length));
       }
     } else if (item?.type === 'function_call') {
       toolCalls.push({
@@ -762,6 +879,10 @@ export function responsesJsonToChatCompletion(response, { upstreamModel }) {
   const message = { role: 'assistant', content: content === '' ? null : content };
   if (toolCalls.length > 0) message.tool_calls = toolCalls;
   if (refusal !== '') message.refusal = refusal;
+  if (reasoning !== '') {
+    message.reasoning = reasoning;
+    message.reasoning_details = reasoningDetails;
+  }
   return {
     id: `chatcmpl-${randomBytes(8).toString('hex')}`,
     object: 'chat.completion',

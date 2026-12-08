@@ -4,6 +4,8 @@ const require = createRequire(import.meta.url);
 import assert from 'node:assert/strict';
 import {
   BEDROCK_MAPPABLE_FIELDS,
+  REASONING_SUMMARY_PROVIDERS,
+  reasoningSummaryFor,
   toResponsesRequest,
   buildBedrockRequest,
   buildOpenAIResponsesRequest,
@@ -13,6 +15,8 @@ import {
   MAX_JSON_BODY_BYTES,
 } from '../src/bedrock.mjs';
 import { CostExtractor } from '../src/cost.mjs';
+import { ChatSseToJson } from '../src/chatJson.mjs';
+import { OutputCounter } from '../src/outputCount.mjs';
 import { RESPONSES_MIN_MAX_OUTPUT_TOKENS } from '../src/eligibility.mjs';
 import { directResponseRewriter, ModelKeyRewriter } from '../src/rebrand.mjs';
 
@@ -176,6 +180,57 @@ test('max_completion_tokens wins; reasoning_effort rides reasoning.effort', () =
   );
   assert.equal(out.body.max_output_tokens, 200);
   assert.deepEqual(out.body.reasoning, { effort: 'high' });
+});
+
+// ---------------------------------------------------------------------------
+// Reasoning summaries (mirror of hp bedrockDirect.test.ts): the direct route
+// used to spend reasoning tokens and show none (785 tokens, 0 characters on
+// gpt-6.1-sol at effort high).
+// ---------------------------------------------------------------------------
+
+test('summary: asked beside the effort when the builder passes one; never without an effort or at effort none', () => {
+  assert.deepEqual(toResponsesRequest(projected({ reasoning_effort: 'high' }), { reasoningSummary: 'auto' }).body.reasoning, {
+    effort: 'high',
+    summary: 'auto',
+  });
+  assert.equal(toResponsesRequest(projected(), { reasoningSummary: 'auto' }).body.reasoning, undefined);
+  assert.deepEqual(toResponsesRequest(projected({ reasoning_effort: 'none' }), { reasoningSummary: 'auto' }).body.reasoning, {
+    effort: 'none',
+  });
+  assert.deepEqual(toResponsesRequest(projected({ reasoning_effort: 'low' })).body.reasoning, { effort: 'low' });
+});
+
+test('summary: reasoningSummaryFor asks every Responses upstream with probe evidence, honors the opt-outs the gate consumes', () => {
+  assert.deepEqual([...REASONING_SUMMARY_PROVIDERS].sort(), ['azure', 'bedrock', 'openai']);
+  for (const provider of ['openai', 'azure', 'bedrock']) assert.equal(reasoningSummaryFor(provider, basePayload()), 'auto');
+  for (const provider of ['fireworks', 'vertex', 'anthropic', 'foundry', '']) {
+    assert.equal(reasoningSummaryFor(provider, basePayload()), undefined, provider);
+  }
+  assert.equal(reasoningSummaryFor('openai', basePayload({ reasoning: { effort: 'high', exclude: true } })), undefined);
+  assert.equal(reasoningSummaryFor('openai', basePayload({ include_reasoning: false })), undefined);
+  assert.equal(reasoningSummaryFor('openai', basePayload({ reasoning: { effort: 'high', exclude: false } })), 'auto');
+  assert.equal(reasoningSummaryFor('openai', basePayload({ include_reasoning: true })), 'auto');
+  assert.equal(reasoningSummaryFor('openai', null), 'auto');
+});
+
+test('summary: every builder asks for it on a thinking turn; an opt-out or no effort asks for none; a caller summary skips', () => {
+  const openai = (overrides) =>
+    buildOpenAIResponsesRequest({ candidate: OPENAI_CANDIDATE, basePayload: basePayload(overrides), ports: OPENAI_PORTS, keys: OPENAI_KEYS });
+  const reasoningOf = (built) => JSON.parse(built.bodyStr).reasoning;
+  // The web app's flattened shape, and OpenRouter's object.
+  assert.deepEqual(reasoningOf(openai({ reasoning_effort: 'high' })), { effort: 'high', summary: 'auto' });
+  assert.deepEqual(reasoningOf(openai({ reasoning: { effort: 'medium' } })), { effort: 'medium', summary: 'auto' });
+  assert.equal(reasoningOf(openai({})), undefined);
+  assert.deepEqual(reasoningOf(openai({ reasoning: { effort: 'high', exclude: true } })), { effort: 'high' });
+  assert.deepEqual(reasoningOf(openai({ reasoning_effort: 'high', include_reasoning: false })), { effort: 'high' });
+  // Bedrock: mantle accepted `reasoning.summary` on the 2026-09-28 probe.
+  const br = buildBedrockRequest({ candidate: CANDIDATE, basePayload: basePayload({ reasoning_effort: 'low' }), ports: PORTS, creds: CREDS });
+  assert.deepEqual(reasoningOf(br), { effort: 'low', summary: 'auto' });
+  // A caller's own summary is never overwritten: the SHARED gate skips the
+  // candidate, so OpenRouter serves the turn exactly as written.
+  const own = openai({ reasoning: { effort: 'high', summary: 'detailed' } });
+  assert.equal(own.skip, 'unmappable_field');
+  assert.equal(own.offendingField, 'reasoning.summary');
 });
 
 test('unmappable projected fields skip the candidate with the field named', () => {
@@ -457,6 +512,123 @@ test('translates the probed Responses stream into chat SSE the existing pipeline
   assert.equal(text, 'It is sunny.');
   const finish = parsed.find((c) => c.choices?.[0]?.finish_reason);
   assert.equal(finish.choices[0].finish_reason, 'stop');
+});
+
+/** Summary events for `item`, part `n`. */
+const summaryEvent = (event, item, n, extra = {}) => ({
+  type: `response.reasoning_summary_${event}`,
+  item_id: item,
+  output_index: 0,
+  summary_index: n,
+  ...extra,
+});
+const summaryDelta = (text, index) => ({
+  reasoning: text,
+  reasoning_details: [{ type: 'reasoning.summary', summary: text, format: 'openai-responses-v1', index }],
+});
+
+function reasoningStream() {
+  return [
+    sse({ type: 'response.created', response: { id: 'r', model: 'gpt-6.1-sol' } }),
+    sse({ type: 'response.output_item.added', output_index: 0, item: { type: 'reasoning', id: 'rs_1', summary: [] } }),
+    sse(summaryEvent('part.added', 'rs_1', 0, { part: { type: 'summary_text', text: '' } })),
+    sse(summaryEvent('text.delta', 'rs_1', 0, { delta: '**Checking prices**\n\n' })),
+    sse(summaryEvent('text.delta', 'rs_1', 0, { delta: 'I am checking.' })),
+    sse(summaryEvent('text.delta', 'rs_1', 0, { delta: '' })),
+    sse(summaryEvent('text.done', 'rs_1', 0, { text: '**Checking prices**\n\nI am checking.' })),
+    sse(summaryEvent('part.done', 'rs_1', 0, { part: { type: 'summary_text', text: '**Checking prices**\n\nI am checking.' } })),
+    sse(summaryEvent('text.delta', 'rs_1', 1, { delta: '**Estimating travel costs**' })),
+    sse(summaryEvent('text.delta', 'rs_1', 1, { delta: '\n\nDone.' })),
+    sse({ type: 'response.output_item.done', output_index: 0, item: { type: 'reasoning', id: 'rs_1' } }),
+    sse({ type: 'response.output_item.added', output_index: 1, item: { type: 'message', id: 'msg_1' } }),
+    sse({ type: 'response.output_text.delta', item_id: 'msg_1', delta: 'About $40.' }),
+    sse({
+      type: 'response.completed',
+      response: { id: 'r', model: 'gpt-6.1-sol', usage: { input_tokens: 9, output_tokens: 50, output_tokens_details: { reasoning_tokens: 30 } } },
+    }),
+  ].join('');
+}
+
+const deltasOf = (text) =>
+  text
+    .split('\n\n')
+    .filter((f) => f.startsWith('data: {'))
+    .map((f) => JSON.parse(f.slice(6)))
+    .filter((c) => c.choices?.length)
+    .map((c) => c.choices[0].delta);
+
+test('summary stream: each delta becomes reasoning + reasoning_details with the same text; a blank line opens every later part', () => {
+  const t = new ResponsesToChatSse({ upstreamModel: 'gpt-6.1-sol', upstream: 'openai' });
+  // 5-byte strides: part boundaries and separators survive any fragmentation.
+  const wire = Buffer.from(reasoningStream(), 'utf8');
+  let out = '';
+  for (let i = 0; i < wire.length; i += 5) out += t.feed(wire.subarray(i, i + 5)).toString('utf8');
+  out += t.finish().toString('utf8');
+  assert.deepEqual(deltasOf(out), [
+    { role: 'assistant', content: '' },
+    summaryDelta('**Checking prices**\n\n', 0),
+    summaryDelta('I am checking.', 0),
+    summaryDelta('\n\n**Estimating travel costs**', 1),
+    summaryDelta('\n\nDone.', 1),
+    { content: 'About $40.' },
+    {},
+  ]);
+  assert.ok(out.endsWith('data: [DONE]\n\n'));
+  assert.equal(t.failed, false);
+});
+
+test('summary stream: later reasoning items continue the count and separators; order with content and tool calls is kept', () => {
+  const t = new ResponsesToChatSse({ upstreamModel: 'gpt-6.1-sol', upstream: 'openai' });
+  const events = [
+    { type: 'response.created', response: { id: 'r' } },
+    summaryEvent('text.delta', 'rs_1', 0, { delta: '**Plan**' }),
+    { type: 'response.output_item.added', output_index: 1, item: { type: 'message', id: 'msg_1' } },
+    { type: 'response.output_text.delta', item_id: 'msg_1', delta: 'Looking it up.' },
+    summaryEvent('text.delta', 'rs_2', 0, { output_index: 2, delta: '**Tool choice**' }),
+    { type: 'response.output_item.added', output_index: 3, item: { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup' } },
+    { type: 'response.function_call_arguments.delta', item_id: 'fc_1', delta: '{}' },
+    // A part that never carries text takes no index and no separator.
+    summaryEvent('text.delta', 'rs_3', 0, { delta: '' }),
+    summaryEvent('text.delta', 'rs_3', 1, { delta: 42 }),
+    { type: 'response.completed', response: { id: 'r', usage: { input_tokens: 1, output_tokens: 1 } } },
+  ];
+  const out = t.feed(Buffer.from(events.map(sse).join(''), 'utf8')).toString('utf8') + t.finish().toString('utf8');
+  const deltas = deltasOf(out);
+  assert.deepEqual(deltas[1], summaryDelta('**Plan**', 0));
+  assert.deepEqual(deltas[2], { content: 'Looking it up.' });
+  assert.deepEqual(deltas[3], summaryDelta('\n\n**Tool choice**', 1));
+  assert.equal(deltas[4].tool_calls[0].id, 'call_1');
+  assert.deepEqual(deltas[5], { tool_calls: [{ index: 0, function: { arguments: '{}' } }] });
+  assert.deepEqual(deltas[6], {});
+  assert.equal(deltas.length, 7);
+});
+
+test('summary stream: billing, the abort counter and the non-stream assembler read it correctly', async () => {
+  const t = new ResponsesToChatSse({ upstreamModel: 'gpt-6.1-sol', upstream: 'openai' });
+  const chat = Buffer.concat([t.feed(Buffer.from(reasoningStream(), 'utf8')), t.finish()]);
+  // Billing still comes from the usage frame alone.
+  const extractor = new CostExtractor({ isFreeModel: false });
+  extractor.feed(chat);
+  const usage = extractor.finish();
+  assert.equal(usage.inputTokens, 9);
+  assert.equal(usage.outputTokens, 50);
+  // The abort fallback counts the summary text once (from `reasoning`),
+  // never a second time from reasoning_details.
+  const counter = new OutputCounter();
+  counter.feed(chat);
+  const delivered = '**Checking prices**\n\nI am checking.\n\n**Estimating travel costs**\n\nDone.' + 'About $40.';
+  assert.equal((await counter.finish()).chars, delivered.length);
+  // A caller that asked for no stream (#411) gets one message: the reasoning
+  // joined with its separators, one reasoning_details entry per part.
+  const json = new ChatSseToJson();
+  json.feed(chat);
+  const message = JSON.parse(json.finish().toString('utf8')).choices[0].message;
+  assert.equal(message.content, 'About $40.');
+  assert.equal(message.reasoning, '**Checking prices**\n\nI am checking.\n\n**Estimating travel costs**\n\nDone.');
+  assert.deepEqual(message.reasoning_details, [
+    { type: 'reasoning.summary', summary: '**Checking prices**\n\nI am checking.', format: 'openai-responses-v1', index: 0 },
+    { type: 'reasoning.summary', summary: '\n\n**Estimating travel costs**\n\nDone.', format: 'openai-responses-v1', index: 1 },
+  ]);
 });
 
 test('function-call events become chat tool_calls deltas (Responses spec — unprobed on mantle)', () => {
@@ -840,7 +1012,7 @@ test('openai: temperature/top_p are dropped and reasoning_effort/verbosity/image
   assert.equal(body.temperature, undefined);
   assert.equal(body.top_p, undefined);
   assert.equal(body.max_output_tokens, 50);
-  assert.deepEqual(body.reasoning, { effort: 'low' });
+  assert.deepEqual(body.reasoning, { effort: 'low', summary: 'auto' });
   assert.deepEqual(body.text, { verbosity: 'low' });
   assert.deepEqual(body.input[0].content[1], { type: 'input_image', image_url: 'data:image/png;base64,iVBORw0KGgo=' });
 });
@@ -896,13 +1068,13 @@ test('openai -pro candidate: the base model with reasoning.mode pro beside the c
   assert.equal(withEffort.skip, undefined);
   let body = JSON.parse(withEffort.bodyStr);
   assert.equal(body.model, 'gpt-6-astra');
-  assert.deepEqual(body.reasoning, { effort: 'low', mode: 'pro' });
+  assert.deepEqual(body.reasoning, { effort: 'low', summary: 'auto', mode: 'pro' });
   const plain = buildOpenAIResponsesRequest({ candidate: pro, basePayload: basePayload(), ports: OPENAI_PORTS, keys: OPENAI_KEYS });
   body = JSON.parse(plain.bodyStr);
   assert.deepEqual(body.reasoning, { mode: 'pro' });
   // A plain candidate: no mode, whatever the caller sent in reasoning_effort.
   const none = buildOpenAIResponsesRequest({ candidate: OPENAI_CANDIDATE, basePayload: basePayload({ reasoning_effort: 'low' }), ports: OPENAI_PORTS, keys: OPENAI_KEYS });
-  assert.deepEqual(JSON.parse(none.bodyStr).reasoning, { effort: 'low' });
+  assert.deepEqual(JSON.parse(none.bodyStr).reasoning, { effort: 'low', summary: 'auto' });
 });
 
 
@@ -996,6 +1168,30 @@ test('responsesJsonToChatCompletion: tool calls, cuts, refusal, fallbacks', () =
   assert.equal(responsesJsonToChatCompletion([], { upstreamModel: 'gpt-5.5' }).error.code, 502);
 });
 
+test('responsesJsonToChatCompletion: summary parts become message.reasoning + reasoning_details, separated as the stream is', () => {
+  const out = responsesJsonToChatCompletion(
+    {
+      ...JSON_ANSWER,
+      output: [
+        { type: 'reasoning', id: 'rs_1', summary: [{ type: 'summary_text', text: '**Checking prices**\n\nI am checking.' }, { type: 'summary_text', text: '' }, { type: 'other', text: 'x' }] },
+        ...JSON_ANSWER.output.filter((item) => item.type !== 'reasoning'),
+        { type: 'reasoning', id: 'rs_2', summary: [{ type: 'summary_text', text: '**Estimating travel costs**\n\nDone.' }] },
+      ],
+    },
+    { upstreamModel: 'gpt-5.5' },
+  );
+  const message = out.choices[0].message;
+  assert.equal(message.content, 'pong');
+  assert.equal(message.reasoning, '**Checking prices**\n\nI am checking.\n\n**Estimating travel costs**\n\nDone.');
+  assert.deepEqual(message.reasoning_details, [
+    { type: 'reasoning.summary', summary: '**Checking prices**\n\nI am checking.', format: 'openai-responses-v1', index: 0 },
+    { type: 'reasoning.summary', summary: '\n\n**Estimating travel costs**\n\nDone.', format: 'openai-responses-v1', index: 1 },
+  ]);
+  // No summary (none asked for, or the opt-out held): no reasoning fields.
+  const plain = responsesJsonToChatCompletion(JSON_ANSWER, { upstreamModel: 'gpt-5.5' });
+  assert.deepEqual(plain.choices[0].message, { role: 'assistant', content: 'pong' });
+});
+
 test('#459 an error event names the upstream that answered and reads the nested detail; failed is set', () => {
   const openai = new ResponsesToChatSse({ upstreamModel: 'gpt-6-luna', upstream: 'openai' });
   assert.equal(openai.failed, false);
@@ -1064,7 +1260,7 @@ test('azure: the Responses body goes to the Foundry tunnel on /openai/v1/respons
   assert.equal(body.model, 'gpt-6.1-sol');
   assert.equal(body.store, false);
   assert.deepEqual(body.text, { verbosity: 'low' });
-  assert.deepEqual(body.reasoning, { effort: 'low' });
+  assert.deepEqual(body.reasoning, { effort: 'low', summary: 'auto' });
   assert.equal(body.safety_identifier, createHmac('sha256', 's3cret').update('cred_123').digest('hex'));
   assert.equal(body.user, undefined);
   // Without the Foundry tunnel or key: skipped, never sent elsewhere.
