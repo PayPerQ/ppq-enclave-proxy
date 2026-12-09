@@ -183,9 +183,7 @@ test('max_completion_tokens wins; reasoning_effort rides reasoning.effort', () =
 });
 
 // ---------------------------------------------------------------------------
-// Reasoning summaries (mirror of hp bedrockDirect.test.ts): the direct route
-// used to spend reasoning tokens and show none (785 tokens, 0 characters on
-// gpt-6.1-sol at effort high).
+// Reasoning summaries (mirror of hp bedrockDirect.test.ts)
 // ---------------------------------------------------------------------------
 
 test('summary: asked beside the effort when the builder passes one; never without an effort or at effort none', () => {
