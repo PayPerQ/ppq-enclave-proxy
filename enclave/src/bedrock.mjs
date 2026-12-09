@@ -78,6 +78,33 @@ export const BEDROCK_MAPPABLE_FIELDS = new Set([
 // upstream or silently dropping a tier the row's rates assume.
 const BEDROCK_SERVICE_TIERS = new Set(['auto', 'default', 'flex', 'priority']);
 
+/**
+ * Upstreams asked for a reasoning summary on a thinking turn: the Responses
+ * API sends one only when asked. Mirror of hp's REASONING_SUMMARY_PROVIDERS
+ */
+export const REASONING_SUMMARY_PROVIDERS = new Set(['openai', 'azure', 'bedrock']);
+
+/** Opens every summary part after the first, so each part's bold title starts its own line */
+export const REASONING_SUMMARY_SEPARATOR = '\n\n';
+
+/** The `format` OpenRouter gives an OpenAI summary in `reasoning_details` */
+export const REASONING_SUMMARY_FORMAT = 'openai-responses-v1';
+
+/**
+ * 'auto' to ask `provider` for a summary, or undefined. The gate admits the
+ * caller's opt-outs without forwarding them, so they are honored here
+ */
+export function reasoningSummaryFor(provider, payload) {
+  if (!REASONING_SUMMARY_PROVIDERS.has(provider)) return undefined;
+  if (payload?.reasoning?.exclude === true || payload?.include_reasoning === false) return undefined;
+  return 'auto';
+}
+
+/** One OpenRouter-shaped `reasoning_details` entry */
+function reasoningSummaryDetail(text, index) {
+  return { type: 'reasoning.summary', summary: text, format: REASONING_SUMMARY_FORMAT, index };
+}
+
 const skip = (reason, offendingField) =>
   offendingField ? { skip: reason, offendingField } : { skip: reason };
 
@@ -154,8 +181,9 @@ function userContentToItems(content) {
 /**
  * Projected chat-completions body → Responses API request body, or a skip
  * reason. Returns { body } | { skip, offendingField? }.
+ * `reasoningSummary` comes from reasoningSummaryFor
  */
-export function toResponsesRequest(projected) {
+export function toResponsesRequest(projected, { reasoningSummary } = {}) {
   for (const key of Object.keys(projected)) {
     if (!BEDROCK_MAPPABLE_FIELDS.has(key)) {
       return skip('bedrock_unmappable_field', key);
@@ -252,6 +280,10 @@ export function toResponsesRequest(projected) {
   }
   if (projected.reasoning_effort !== undefined) {
     body.reasoning = { effort: projected.reasoning_effort };
+    // Effort `none` has nothing to summarise
+    if (reasoningSummary !== undefined && projected.reasoning_effort !== 'none') {
+      body.reasoning.summary = reasoningSummary;
+    }
   }
   if (projected.verbosity !== undefined) {
     body.text = { verbosity: projected.verbosity };
@@ -374,7 +406,9 @@ function responsesBodyFor(candidate, basePayload) {
   }
 
   const projected = projectAllowedFields(basePayload, row);
-  const responses = toResponsesRequest(projected);
+  const responses = toResponsesRequest(projected, {
+    reasoningSummary: reasoningSummaryFor(row.provider, basePayload),
+  });
   if (responses.skip) return responses;
   // A `-pro` row (OpenAI, horse-power #1156): the base model with the row's
   // reasoning mode. From the ROW, never the payload (the gate bails a caller's
@@ -466,6 +500,9 @@ export function buildOpenAIResponsesRequest({ candidate, basePayload, ports, key
  * events (response.output_item.added item.type='function_call',
  * response.function_call_arguments.delta) follow the OpenAI Responses spec —
  * not yet probed on mantle (the probe ran no tool calls).
+ *
+ * Each `response.reasoning_summary_text.delta` becomes `reasoning` plus a
+ * one-entry `reasoning_details`, OpenRouter's shape
  */
 export class ResponsesToChatSse {
   /**
@@ -492,6 +529,8 @@ export class ResponsesToChatSse {
     this.argsSentByIndex = new Map();
     this.toolCount = 0;
     this.sawToolCall = false;
+    // Summary part → its `reasoning_details` index, counted across the response
+    this.summaryIndexByPart = new Map();
     this.completed = false;
     this.doneEmitted = false;
     this.fatal = false;
@@ -534,6 +573,18 @@ export class ResponsesToChatSse {
     return this._chunk({
       tool_calls: [{ index, function: { arguments: full.slice(sent.length) } }],
     });
+  }
+
+  _summaryDelta(event) {
+    const key = `${event.item_id ?? event.output_index}:${event.summary_index ?? 0}`;
+    let text = event.delta;
+    let index = this.summaryIndexByPart.get(key);
+    if (index === undefined) {
+      index = this.summaryIndexByPart.size;
+      this.summaryIndexByPart.set(key, index);
+      if (index > 0) text = REASONING_SUMMARY_SEPARATOR + text;
+    }
+    return { reasoning: text, reasoning_details: [reasoningSummaryDetail(text, index)] };
   }
 
   feed(chunk) {
@@ -632,6 +683,11 @@ export class ResponsesToChatSse {
           ? this._chunk({ content: event.delta })
           : '';
 
+      case 'response.reasoning_summary_text.delta':
+        return typeof event.delta === 'string' && event.delta !== ''
+          ? this._chunk(this._summaryDelta(event))
+          : '';
+
       case 'response.completed':
       case 'response.incomplete': {
         this.completed = true;
@@ -695,7 +751,7 @@ export class ResponsesToChatSse {
       }
 
       default:
-        return ''; // in_progress, content_part.*, output_text.done, … — no chat-chunk equivalent
+        return ''; // in_progress, content_part.*, output_text.done, reasoning_summary_part.*, … — no chat-chunk equivalent
     }
   }
 
@@ -718,6 +774,7 @@ export const MAX_JSON_BODY_BYTES = 4 * 1024 * 1024;
  * #1159). The same mapping ResponsesToChatSse applies frame by frame,
  * collapsed: output_text parts join into `message.content`, function_call
  * items become `tool_calls`, a refusal part rides `message.refusal`,
+ * summary parts become `message.reasoning` and `reasoning_details`,
  * `status` / `incomplete_details` pick the finish reason, usage keeps the
  * subset convention under the chat names. `model` is the WIRE echo, as on the
  * streaming usage frame: the receipt and the settle read it, the rewriter
@@ -737,12 +794,21 @@ export function responsesJsonToChatCompletion(response, { upstreamModel }) {
   }
   let content = '';
   let refusal = '';
+  let reasoning = '';
+  const reasoningDetails = [];
   const toolCalls = [];
   for (const item of Array.isArray(response.output) ? response.output : []) {
     if (item?.type === 'message' && Array.isArray(item.content)) {
       for (const part of item.content) {
         if (part?.type === 'output_text' && typeof part.text === 'string') content += part.text;
         else if (part?.type === 'refusal' && typeof part.refusal === 'string') refusal += part.refusal;
+      }
+    } else if (item?.type === 'reasoning' && Array.isArray(item.summary)) {
+      for (const part of item.summary) {
+        if (part?.type !== 'summary_text' || typeof part.text !== 'string' || part.text === '') continue;
+        const text = reasoningDetails.length > 0 ? REASONING_SUMMARY_SEPARATOR + part.text : part.text;
+        reasoning += text;
+        reasoningDetails.push(reasoningSummaryDetail(text, reasoningDetails.length));
       }
     } else if (item?.type === 'function_call') {
       toolCalls.push({
@@ -762,6 +828,10 @@ export function responsesJsonToChatCompletion(response, { upstreamModel }) {
   const message = { role: 'assistant', content: content === '' ? null : content };
   if (toolCalls.length > 0) message.tool_calls = toolCalls;
   if (refusal !== '') message.refusal = refusal;
+  if (reasoning !== '') {
+    message.reasoning = reasoning;
+    message.reasoning_details = reasoningDetails;
+  }
   return {
     id: `chatcmpl-${randomBytes(8).toString('hex')}`,
     object: 'chat.completion',
