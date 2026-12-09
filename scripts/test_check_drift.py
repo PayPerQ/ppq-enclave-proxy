@@ -331,7 +331,16 @@ class RecordRefusal(unittest.TestCase):
         status, out = self._quiet(cd.check_record, stacked, allow_stacked=True)
         self.assertEqual(status, 0)
         self.assertIn("WARNING", out)
-        # The override is for stacking only.
+        # The override is for stacking only: a list that is wide AND never
+        # names `current`, or a `current` that is not a measurement, is
+        # refused with or without it (it used to be classed as stacked).
+        for cur, acc in ((CUR, [NEW2, NEW]), (CUR, [NEW2, NEW, OLD]), ("not-a-pcr0", [NEW2, NEW, CUR])):
+            self.assertEqual(cd.record_refusal(cur, acc)[0], "unlisted", (cur, acc))
+            bad = self._record(cur, acc)
+            self.assertEqual(self._quiet(cd.check_record, bad, allow_stacked=True)[0], 1)
+            self.assertEqual(self._quiet(cd.check_record, bad)[0], 1)
+        # Stacked with `current` listed last stays the overridable case.
+        self.assertEqual(cd.record_refusal(CUR, [NEW2, NEW, CUR])[0], "stacked")
         unlisted = self._record(CUR, [NEW])
         self.assertEqual(
             self._quiet(cd.check_record, unlisted, allow_stacked=True)[0], 1

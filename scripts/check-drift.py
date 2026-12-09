@@ -197,6 +197,22 @@ def record_refusal(current, accepted) -> tuple[str, str] | None:
         "There is no rollover overlap, and every tab whose build-time pin is "
         "not what the fleet runs fails with `pin_mismatch`"
     )
+    # What no override waives comes first. Judged on the WHOLE list, not the
+    # two entries a client reads: a stacked list names `current` last, and a
+    # list that never names it must not pass as merely stacked.
+    listed_anywhere = _normalize_pins(accepted, cap=None)
+    if not cur:
+        return ("unlisted", f"{PUBLISHED}: `current.pcr0` is not a 96-hex "
+                "measurement; deployed clients refuse the record.")
+    if listed_anywhere and cur[0] not in listed_anywhere:
+        return (
+            "unlisted",
+            f"{PUBLISHED}: `accepted_pcr0` ({short(listed_anywhere)}) does not "
+            f"list `current` ({short(cur)}) anywhere. Every client refuses the "
+            "record as self-inconsistent.\n"
+            "List `current` in `accepted_pcr0` (last, after the incoming "
+            "measurement). There is no override for this.",
+        )
     if len(everything) > CLIENT_MAX_PINS:
         if pins is None:
             effect = (
