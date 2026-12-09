@@ -73,10 +73,12 @@ and holds no key that could open them.
   [Observability](#observability-what-leaves-the-enclave-about-a-request)).
   PayPerQ can therefore tie an account to a timestamp, a model, a response
   size and the client's request settings. It cannot read the text.
-- For a model from a lab that requires abuse screening (today: OpenAI's
-  models), PayPerQ also receives **moderation scores**: numbers between 0 and
-  1 for a fixed list of harm categories. OpenAI's moderation endpoint
-  produces them from the parts of the request the enclave sends it; the
+- For a model from a lab that is screened for abuse (today: OpenAI's and
+  Google's models), PayPerQ also receives **moderation scores**: numbers
+  between 0 and 1 for a fixed list of harm categories. OpenAI's moderation
+  endpoint produces them from the parts of the request the enclave sends it,
+  **including for requests bound for Google's models**, which OpenAI would
+  not otherwise see; the
   enclave keeps the highest score per category and reports that. This is
   derived from content. It is not the content, and it is the only such
   value; see
@@ -774,12 +776,17 @@ cannot read requests, so it cannot screen them anywhere but here.
 
 **Which requests.** Only those sent to a model of a lab that this build lists
 for a moderator (`enclave/src/moderation/policy.mjs`, `MODERATOR_LABS`).
-Today that is one entry: OpenAI's models (`openai/*`, on any upstream) are
-screened by OpenAI's own moderation endpoint. horse-power chooses the mode
-per lab at authorize (`off`, `observe`, `enforce`) and can tune limits, but it
-cannot widen the list: a policy naming a lab this build does not list for
-that moderator is dropped inside the enclave. So text bound for one lab is
-never sent to another lab's moderator, and that rule is measured code. A
+Today that is two entries, both screened by OpenAI's moderation endpoint:
+OpenAI's models (`openai/*` except the open-weight `gpt-oss` family, on any
+upstream) and Google's models (`google/*` except the open-weight `gemma`
+family, on any upstream). horse-power chooses the mode per lab at authorize
+(`off`, `observe`, `enforce`) and can tune limits, but it cannot widen the
+list: a policy naming a lab this build does not list for that moderator is
+dropped inside the enclave. So which labs' requests reach which moderator is
+measured code, and text bound for any other lab (Anthropic, xAI, the
+open-weight and `private/*` models) is sent to no moderator at all. A request
+that the Auto Router or a fallback list may place with a listed lab is
+screened too, once. A
 request that asked for zero data retention is screened like any other. The
 moderation call is made under PayPerQ's ordinary OpenAI API terms, so OpenAI
 may retain the screened parts for its own abuse monitoring even when the
@@ -792,9 +799,15 @@ files are not read. Each part is cut to a character budget from hp.
 
 **Where it goes.** To `api.openai.com/v1/moderations`, over the tunnel
 OpenAI inference already uses, on a separate key that can call nothing else.
-The lab that is about to receive the request is the party that screens it;
-no new party sees content. Verdicts are cached in memory by SHA-256 of the
-text for an hour; the text is not kept.
+For OpenAI's models the lab about to receive the request is the party that
+screens it, and no new party sees content. **For Google's models that is not
+so: the screened parts of a request bound for Google are also sent to
+OpenAI**, a party that request would not otherwise reach. Google offers no
+moderation endpoint with a comparable category set, and its own content
+filter reports to a reseller only after it has acted. If you do not accept
+OpenAI seeing those parts, do not use `google/gemini*` models here. Verdicts
+are cached in memory by SHA-256 of the text for an hour; the text is not
+kept.
 
 **What leaves the enclave.** One `moderation` object on the settle row (or on
 the failure report when nothing settles), rebuilt member by member at the
