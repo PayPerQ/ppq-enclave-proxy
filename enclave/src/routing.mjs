@@ -338,8 +338,51 @@ export function transformPayload(payload, opts = {}) {
   // engine default so it reads the final web-search shape.
   applyNativeSearchToolCallCap(payload);
 
+  // One reasoning directive, not two: the `reasoning` object wins over a
+  // legacy top-level `reasoning_effort`, as on the direct path.
+  dropShadowedReasoningEffort(payload);
+
   // Always ask OpenRouter to include usage so we can bill from the stream.
   payload.usage = { ...(payload.usage || {}), include: true };
+}
+
+/**
+ * OpenRouter leg: when the body carries BOTH OpenRouter's `reasoning` object
+ * and the legacy top-level `reasoning_effort`, send only the object.
+ *
+ * The direct path has always resolved the pair this way (eligibility.mjs
+ * projectAllowedFields: the object's canonical effort overrides the legacy
+ * field, "the object takes precedence per OpenRouter's docs"), but this leg
+ * forwarded both verbatim and left the upstream to reconcile them. Production
+ * showed daily 400s with nothing served on exactly that shape (usually
+ * `reasoning_effort: "none"` beside a `reasoning` object:
+ * google/gemini-3.5-flash-lite for two weeks, a 2,716-request burst on
+ * z-ai/glm-5.3-flash on 2026-12-06). The trigger is INFERRED from the request
+ * shapes; the upstream error text was not captured.
+ *
+ * Precedence, matching canonicalizeReasoningObject case for case wherever the
+ * direct path serves the request:
+ *   - the object CONFIGURES reasoning (a non-null `effort`, `max_tokens` or
+ *     `enabled`): it wins, `reasoning_effort` is dropped;
+ *   - `reasoning: null`, a non-object, `{}` or `{ exclude }` alone configure
+ *     nothing (the direct path consumes them and keeps the legacy field):
+ *     `reasoning_effort` stays.
+ * Shapes the direct gate bails on (an unknown member, `enabled: false` on a
+ * row without `reasoning_off`) reach only this leg; there the object still
+ * wins whenever it configures something. The object itself is never edited,
+ * and a body with only one of the two is left exactly as it came.
+ *
+ * Not here: per-model refusal of a VALUE (`reasoning_effort: "none"` on a
+ * deployment that rejects it). That is the per-candidate `unsupported_fields`
+ * / `unsupported_values` mechanism (enclave #387 / horse-power #1158).
+ */
+const REASONING_CONFIG_MEMBERS = ['effort', 'max_tokens', 'enabled'];
+export function dropShadowedReasoningEffort(payload) {
+  if (payload.reasoning_effort === undefined) return;
+  const r = payload.reasoning;
+  if (r === null || typeof r !== 'object' || Array.isArray(r)) return;
+  if (!REASONING_CONFIG_MEMBERS.some((k) => r[k] != null)) return;
+  delete payload.reasoning_effort;
 }
 
 // Our injected breakpoints stop at 3, not Anthropic's 4: a caller that marks
@@ -759,6 +802,39 @@ export function applyProviderFloor(payload, floor) {
 }
 
 /**
+ * The thinking budget that fits under an output length, or `null` when none
+ * does. One rule for every capped body (clampThinkingBudget on `/v1/messages`,
+ * applySpendCap on chat): a budget already below the length is kept; one at
+ * or above it becomes `maxTokens - 1` (the API needs budget < max_tokens);
+ * below the API's minimum budget there is no thinking at all.
+ */
+export const THINKING_MIN_BUDGET_TOKENS = 1024;
+export function fitThinkingBudget(budget, maxTokens) {
+  if (budget < maxTokens) return budget;
+  const fitted = maxTokens - 1;
+  return fitted >= THINKING_MIN_BUDGET_TOKENS ? fitted : null;
+}
+
+/** `reasoning.max_tokens` kept under a length the spend cap just set. */
+function clampReasoningBudget(payload, maxTokens) {
+  const r = payload.reasoning;
+  if (r === null || typeof r !== 'object' || Array.isArray(r)) return;
+  if (!Number.isInteger(r.max_tokens)) return;
+  const fitted = fitThinkingBudget(r.max_tokens, maxTokens);
+  if (fitted === r.max_tokens) return;
+  const { max_tokens: _dropped, ...rest } = r;
+  payload.reasoning = fitted === null ? rest : { ...r, max_tokens: fitted };
+  // The object named a budget, so it outranked a legacy top-level
+  // `reasoning_effort` in the body as the caller sent it. With the budget
+  // removed the object may configure nothing, and the precedence step
+  // (dropShadowedReasoningEffort, the direct gate's canonicalizer) would then
+  // read the legacy field as the caller's directive: a request capped too low
+  // for any thinking would go upstream asking for `high`. It goes with the
+  // budget it was shadowed by.
+  if (fitted === null) delete payload.reasoning_effort;
+}
+
+/**
  * Spend cap (billing hardening, 2026-09-10; `n` added Oct 2026). hp's
  * `max_tokens_cap` is the most output the balance pays for on THIS request.
  * Two knobs decide how much output a chat body can ask for: the per-choice
@@ -781,16 +857,36 @@ export function applyProviderFloor(payload, floor) {
  * `n > 1` survives only when there is headroom. Anything that is not a
  * positive integer is dropped (equivalent to the API default of 1) rather
  * than forwarded for the provider to coerce.
+ *
+ * Reasoning budget (Dec 2026). An explicit `reasoning.max_tokens` (OpenRouter's
+ * token budget, Anthropic's `thinking.budget_tokens` once translated) must stay
+ * BELOW the output length: Anthropic refuses a budget at or above max_tokens
+ * with a 400. The cap lowered only the length, so a capped request that named
+ * a budget went upstream with the budget above it (seen as Claude 400s on the
+ * OpenRouter leg where every row carrying `reasoning` was capped; inferred
+ * from the request shapes, the error text was not captured). `/v1/messages`
+ * has had this since applyMessagesCap; this is the same rule
+ * (fitThinkingBudget) on the chat body. Only when the cap is BINDING, i.e. it
+ * set the length to something the caller did not ask for (a larger value, or
+ * none): a cap at or above the caller's own max_tokens changes nothing here,
+ * and a budget the caller sent above their own length stays theirs to fix.
+ * When no minimum budget fits, the member is removed (the chat-body
+ * counterpart of `thinking: { type: 'disabled' }`), and so is a legacy
+ * top-level `reasoning_effort` the budget was shadowing, so the removal
+ * cannot bring it back; `reasoning.effort` and the object's other members are
+ * never touched.
  */
 export function applySpendCap(payload, cap) {
   const requested = payload.max_tokens ?? payload.max_completion_tokens;
-  const capped = Number.isFinite(requested) && requested > 0 ? Math.min(requested, cap) : cap;
+  const callerSet = Number.isFinite(requested) && requested > 0;
+  const capped = callerSet ? Math.min(requested, cap) : cap;
   if (payload.max_completion_tokens != null && payload.max_tokens == null) {
     payload.max_completion_tokens = capped;
   } else {
     payload.max_tokens = capped;
     if (payload.max_completion_tokens != null) payload.max_completion_tokens = capped;
   }
+  if (!callerSet || requested > cap) clampReasoningBudget(payload, capped);
   if (payload.n === undefined) return { n: undefined };
   if (!Number.isInteger(payload.n) || payload.n < 1) {
     delete payload.n;
