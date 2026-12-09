@@ -32,6 +32,15 @@ import { createHash } from 'node:crypto';
 export const MAX_RETRY_AFTER_SECONDS = 60;
 /** The body code hp sets on a balance backoff refusal (`rejectInBalanceBackoff`). */
 export const BALANCE_BACKOFF_CODE = 'balance_backoff';
+/**
+ * The same policy for an API key past its spending limit (horse-power #1508,
+ * `rejectInApiKeyLimitBackoff`): the key validator refuses before any balance
+ * is read, a looping client repeats it just the same, and hp answers 429 +
+ * `Retry-After` under this code once the key has been refused past its hourly
+ * threshold. Remembered and left unreported exactly like the balance one.
+ */
+export const API_KEY_LIMIT_BACKOFF_CODE = 'api_key_limit_backoff';
+const BACKOFF_CODES = new Set([BALANCE_BACKOFF_CODE, API_KEY_LIMIT_BACKOFF_CODE]);
 /** Credentials remembered per worker at most; past it the oldest is evicted. */
 export const MAX_TRACKED_CREDENTIALS = 10_000;
 
@@ -78,8 +87,9 @@ export function retryAfterSeconds(headerValue, bodyValue) {
 }
 
 /**
- * Whether an authorize answer is hp's balance backoff — the one refusal the
- * enclave remembers and does not report. A credential-rate-limit 429
+ * Whether an authorize answer is one of hp's backoffs (balance, or an API
+ * key's spending limit) — the refusals the enclave remembers and does not
+ * report. A credential-rate-limit 429
  * (`credential_rate_limit`) is not: that limiter is keyed on the presented
  * credential and cheap on hp, and the enclave has no business extending it.
  *
@@ -87,7 +97,7 @@ export function retryAfterSeconds(headerValue, bodyValue) {
  * @param {unknown} body
  */
 export function isBalanceBackoffRefusal(status, body) {
-  return status === 429 && !!body && typeof body === 'object' && body.code === BALANCE_BACKOFF_CODE;
+  return status === 429 && !!body && typeof body === 'object' && typeof body.code === 'string' && BACKOFF_CODES.has(body.code);
 }
 
 /**
