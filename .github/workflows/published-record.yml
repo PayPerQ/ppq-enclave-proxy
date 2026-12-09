@@ -1,0 +1,60 @@
+name: Published record check
+
+# Gates the pull request that edits attestation/published-pcr.json.
+#
+# The record may hold `current` plus ONE other measurement. Deployed web
+# clients read only the first two `accepted_pcr0` entries and, when `current`
+# (listed last) is not among them, refuse the whole record and fall back to
+# the single measurement inlined into the tab at build time. A second
+# pre-accept merged before the first was published did exactly that: no
+# rollover overlap, and `pin_mismatch` for every tab whose build-time pin was
+# not what the fleet ran (2026-11-23/24, 2026-11-26, 2026-11-30).
+# PayPerQ/PPQdotAI#3321 lifts the web client's bound to 8 and stops the
+# refusal, but tabs loaded before it and the single-measurement clients (npm
+# proxy, client/ verifiers) keep the old behaviour. See CLIENT_MAX_PINS in
+# scripts/check-drift.py and "Releasing an image" in OPERATIONS.md.
+#
+# The drift check and the cutover gate both run after the merge, which is after
+# clients have picked the record up. This runs before it. It reads the file
+# only: no secrets, no AWS, nothing a fork's pull request could reach.
+#
+# Deliberate exception: add the `allow-stacked-accept-list` label to the pull
+# request (the check re-runs on label changes and passes with a warning). The
+# label covers stacking only; a record whose `accepted_pcr0` does not list
+# `current` always fails. The six-hourly drift check still reports a stacked
+# record as drift after the merge.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+    paths:
+      - 'attestation/published-pcr.json'
+      - 'scripts/check-drift.py'
+      - 'scripts/test_check_drift.py'
+      - '.github/workflows/published-record.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out the pull request
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Unit-test the checker
+        run: python3 -m unittest scripts/test_check_drift.py
+
+      - name: Record fits what deployed clients honour
+        env:
+          ALLOW_STACKED: ${{ contains(github.event.pull_request.labels.*.name, 'allow-stacked-accept-list') }}
+        run: |
+          set -euo pipefail
+          if [ "$ALLOW_STACKED" = "true" ]; then
+            python3 scripts/check-drift.py --record-only --allow-stacked
+          else
+            python3 scripts/check-drift.py --record-only
+          fi

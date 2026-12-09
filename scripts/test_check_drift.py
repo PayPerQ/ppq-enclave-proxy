@@ -231,5 +231,132 @@ class SelfCheck(unittest.TestCase):
         )
 
 
+# Short stand-ins for 96-hex measurements; the functions only compare them.
+CUR, NEW, NEW2, OLD = "c" * 96, "a" * 96, "b" * 96, "d" * 96
+
+
+class RecordRefusal(unittest.TestCase):
+    """The record must be usable by deployed clients: `current` plus at most
+    one other measurement, with `current` listed. The web client reads the
+    first two accepted entries and refuses the whole record when `current` is
+    not among them; stacked pre-accepts on 2026-11-23/24, 11-26 and 11-30 did
+    exactly that."""
+
+    def test_every_step_of_a_normal_rotation_passes(self):
+        for name, current, accepted in (
+            ("steady state", CUR, [CUR]),
+            ("pre-accept", CUR, [NEW, CUR]),
+            ("pre-accept, current listed first", CUR, [CUR, NEW]),
+            ("publish, outgoing still listed", NEW, [NEW, CUR]),
+            ("publish and prune", NEW, [NEW]),
+            ("swap of the pending entry (#541)", CUR, [NEW2, CUR]),
+            ("no accept-list at all (older shape)", CUR, []),
+            ("duplicates and case", CUR, [NEW.upper(), NEW, CUR]),
+            ("an invalid entry is skipped, as the client does", CUR, ["x", NEW, CUR]),
+        ):
+            with self.subTest(name):
+                self.assertIsNone(cd.record_refusal(current, accepted))
+                self.assertIsNotNone(cd.web_client_pins(current, accepted))
+
+    def test_a_second_pre_accept_is_refused(self):
+        # 3567e67 (2026-11-26) and 6e484d9 (2026-11-30) had this shape.
+        kind, msg = cd.record_refusal(CUR, [NEW2, NEW, CUR])
+        self.assertEqual(kind, "stacked")
+        self.assertIn("lists 3 measurements", msg)
+        self.assertIn("REFUSE THE WHOLE RECORD", msg)
+        self.assertIn("inlined at its build", msg)
+        self.assertIn("publish the pending measurement first", msg)
+        self.assertIn("swap", msg)
+        self.assertIn(cd.STACK_OVERRIDE_FLAG, msg)
+        self.assertIn(cd.STACK_OVERRIDE_LABEL, msg)
+
+    def test_five_wide_list_is_refused(self):
+        # 74bf350 (2026-11-24): four pending entries ahead of current.
+        kind, _ = cd.record_refusal(CUR, [NEW, NEW2, OLD, "e" * 96, CUR])
+        self.assertEqual(kind, "stacked")
+
+    def test_stacked_with_current_in_the_first_two_is_still_refused(self):
+        # The web client would use this record (and ignore NEW2), but the
+        # limit is current plus one; the message says what clients do with it.
+        kind, msg = cd.record_refusal(CUR, [CUR, NEW, NEW2])
+        self.assertEqual(kind, "stacked")
+        self.assertNotIn("REFUSE THE WHOLE RECORD", msg)
+        self.assertIn(f"ignore {NEW2[:8]}", msg)
+
+    def test_two_wide_record_that_does_not_list_current_is_refused(self):
+        # Within the width limit, yet the web client refuses it all the same.
+        kind, msg = cd.record_refusal(CUR, [NEW])
+        self.assertEqual(kind, "unlisted")
+        self.assertIn("does not list `current`", msg)
+        self.assertEqual(cd.record_refusal("not-a-pcr0", [CUR])[0], "unlisted")
+
+    def test_web_client_pins_mirrors_pinsFrom(self):
+        self.assertEqual(cd.web_client_pins(CUR, [CUR]), [CUR])
+        self.assertEqual(cd.web_client_pins(CUR, []), [CUR])
+        # Order does not matter for a two-entry list.
+        self.assertEqual(cd.web_client_pins(CUR, [NEW, CUR]), [CUR, NEW])
+        self.assertEqual(cd.web_client_pins(CUR, [CUR, NEW]), [CUR, NEW])
+        # The outage: the list is cut to its first two entries, `current` is
+        # not among them, and the whole record is refused.
+        self.assertIsNone(cd.web_client_pins(CUR, [NEW2, NEW, CUR]))
+        self.assertIsNone(cd.web_client_pins(CUR, [NEW]))
+        # Current within the first two: used, and the third entry is ignored.
+        self.assertEqual(cd.web_client_pins(CUR, [CUR, NEW, NEW2]), [CUR, NEW])
+        self.assertEqual(cd.web_client_pins(CUR, [NEW, CUR, OLD]), [CUR, NEW])
+
+    def _record(self, current, accepted):
+        import json
+
+        fh = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+        json.dump({"current": {"pcr0": current}, "accepted_pcr0": accepted}, fh)
+        fh.close()
+        self.addCleanup(os.unlink, fh.name)
+        return fh.name
+
+    def _quiet(self, fn, *args, **kwargs):
+        import contextlib
+        import io
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            return fn(*args, **kwargs), buf.getvalue()
+
+    def test_record_only_exit_status_and_override(self):
+        fine = self._record(CUR, [NEW, CUR])
+        stacked = self._record(CUR, [NEW2, NEW, CUR])
+        self.assertEqual(self._quiet(cd.check_record, fine)[0], 0)
+        status, out = self._quiet(cd.check_record, stacked)
+        self.assertEqual(status, 1)
+        self.assertIn("REFUSED", out)
+        status, out = self._quiet(cd.check_record, stacked, allow_stacked=True)
+        self.assertEqual(status, 0)
+        self.assertIn("WARNING", out)
+        # The override is for stacking only: a list that is wide AND never
+        # names `current`, or a `current` that is not a measurement, is
+        # refused with or without it (it used to be classed as stacked).
+        for cur, acc in ((CUR, [NEW2, NEW]), (CUR, [NEW2, NEW, OLD]), ("not-a-pcr0", [NEW2, NEW, CUR])):
+            self.assertEqual(cd.record_refusal(cur, acc)[0], "unlisted", (cur, acc))
+            bad = self._record(cur, acc)
+            self.assertEqual(self._quiet(cd.check_record, bad, allow_stacked=True)[0], 1)
+            self.assertEqual(self._quiet(cd.check_record, bad)[0], 1)
+        # Stacked with `current` listed last stays the overridable case.
+        self.assertEqual(cd.record_refusal(CUR, [NEW2, NEW, CUR])[0], "stacked")
+        unlisted = self._record(CUR, [NEW])
+        self.assertEqual(
+            self._quiet(cd.check_record, unlisted, allow_stacked=True)[0], 1
+        )
+
+    def test_the_committed_record_lists_current(self):
+        # Only what no label can waive: the record parses and lists `current`.
+        # Whether a stacked list is allowed is the workflow's own step, which
+        # reads the pull request's label. Checked here without the override,
+        # a deliberately stacked record would fail this test before that step
+        # ran, and the label could never make the job pass.
+        path = os.path.join(REPO, cd.PUBLISHED)
+        self.assertEqual(
+            self._quiet(cd.check_record, path, allow_stacked=True)[0], 0
+        )
+
+
 if __name__ == "__main__":
     sys.exit(unittest.main())
