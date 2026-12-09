@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { CostExtractor, MAX_LINE_CHARS, providerName } from '../src/cost.mjs';
+import { CostExtractor, MAX_LINE_CHARS, providerName, openRouterSearchCount, openRouterServerToolCalls, serverToolCallsOf, webSearchRequestsOf } from '../src/cost.mjs';
 
 const chunk = (obj) => Buffer.from(`data: ${JSON.stringify(obj)}\n\n`);
 
@@ -306,4 +306,87 @@ test('Abliteration AI: the searches the provider reports are read from the usage
     none.feed(chunk({ id: 'chatcmpl-7', model: 'abliterated-model', choices: [], usage }));
     assert.equal(none.finish().webSearchRequests, undefined, JSON.stringify(usage));
   }
+});
+
+// horse-power billing-leak fix: OpenRouter reports its server tools' searches
+// in `server_tool_use_details` on chat completions; reading only
+// `server_tool_use` left Claude's searches uncounted and unbilled.
+test('OpenRouter: the searches its server tool ran are read from server_tool_use_details', () => {
+  const x = new CostExtractor();
+  x.feed(chunk({ id: 'gen-s1', model: 'anthropic/claude-sonnet-5.5', choices: [{ index: 0, delta: { content: 'hi' } }] }));
+  x.feed(chunk({
+    id: 'gen-s1', model: 'anthropic/claude-sonnet-5.5', provider: 'Anthropic', choices: [],
+    usage: {
+      prompt_tokens: 9000, completion_tokens: 900, is_byok: true, cost: 0.0161,
+      cost_details: { upstream_inference_cost: 0.0405 },
+      server_tool_use_details: { tool_calls_requested: 2, tool_calls_executed: 2, web_search_requests: 2 },
+    },
+  }));
+  const r = x.finish();
+  assert.equal(r.webSearchRequests, 2);
+  assert.equal(r.isByok, true);
+  assert.equal(r.totalCost, 0.0405);
+  assert.equal(openRouterSearchCount(r), 2);
+  assert.equal(r.serverToolCalls, 2);
+  assert.equal(openRouterServerToolCalls(r), 2);
+});
+
+// CodeRabbit on horse-power #1498: an engine-less tool runs the workspace's
+// Default engine, which may be Claude's own search, billed by Anthropic inside
+// the BYOK cost. OpenRouter's `tool_calls_requested` counts only the calls it
+// ran itself, so hp charges the fee for those searches alone.
+test('serverToolCallsOf: the tool calls OpenRouter ran itself, 0 when only a native search ran', () => {
+  assert.equal(serverToolCallsOf({ server_tool_use_details: { tool_calls_requested: 2, tool_calls_executed: 2, web_search_requests: 2 } }), 2);
+  assert.equal(serverToolCallsOf({ server_tool_use_details: { web_search_requests: 2 } }), 0, 'native search: a count, no OpenRouter tool call');
+  assert.equal(serverToolCallsOf({ server_tool_use_details: { web_search_requests: 2, tool_calls_requested: 2, tool_calls_executed: -1 } }), 0);
+  assert.equal(serverToolCallsOf({ server_tool_use: { web_search_requests: 1, tool_calls_requested: 1, tool_calls_executed: 1 } }), 1, 'Messages keeps the counters in Anthropic\'s object');
+  for (const usage of [null, undefined, {}, { server_tool_use: null }, { server_tool_use_details: null }]) {
+    assert.equal(serverToolCallsOf(usage), undefined, JSON.stringify(usage));
+  }
+});
+
+// #559 review: a call refused after `max_uses` is requested but never runs,
+// so OpenRouter charges no search for it.
+test('serverToolCallsOf: only the calls that executed, never the requested count in their place', () => {
+  // 2 Exa searches ran, 1 more was refused, and 1 native search ran beside them.
+  assert.equal(serverToolCallsOf({ server_tool_use_details: { web_search_requests: 3, tool_calls_requested: 3, tool_calls_executed: 2 } }), 2);
+  assert.equal(serverToolCallsOf({ server_tool_use: { web_search_requests: 2, tool_calls_requested: 2, tool_calls_executed: 1 } }), 1, 'the Messages object too');
+  assert.equal(serverToolCallsOf({ server_tool_use_details: { web_search_requests: 2, tool_calls_requested: 2, tool_calls_executed: 0 } }), 0, 'nothing executed is a real 0');
+  assert.equal(serverToolCallsOf({ server_tool_use_details: { web_search_requests: 2, tool_calls_requested: 2 } }), 0, 'no executed count: no fee, not a guess from the requested one');
+  for (const bad of [-1, 1.5, '2', null]) {
+    assert.equal(serverToolCallsOf({ server_tool_use_details: { tool_calls_requested: 2, tool_calls_executed: bad } }), 0, `executed ${JSON.stringify(bad)}`);
+  }
+});
+
+test('openRouterServerToolCalls: the settle rule of openRouterSearchCount', () => {
+  const native = new CostExtractor();
+  native.feed(chunk({ id: 'gen-n', model: 'anthropic/claude-sonnet-5.5', choices: [], usage: { prompt_tokens: 5, completion_tokens: 1, is_byok: true, cost: 0.0001, cost_details: { upstream_inference_cost: 0.002 }, server_tool_use_details: { web_search_requests: 3 } } }));
+  const r = native.finish();
+  assert.equal(openRouterSearchCount(r), 3);
+  assert.equal(openRouterServerToolCalls(r), 0, 'the provider ran them: none were OpenRouter\'s');
+  const plain = new CostExtractor();
+  plain.feed(chunk({ id: 'gen-p', model: 'anthropic/claude-sonnet-5.5', choices: [], usage: { prompt_tokens: 5, completion_tokens: 1, cost: 0.001 } }));
+  assert.equal(openRouterServerToolCalls(plain.finish()), 0);
+  const aborted = new CostExtractor();
+  aborted.feed(chunk({ id: 'gen-a', model: 'anthropic/claude-sonnet-5.5', choices: [{ index: 0, delta: { content: 'hi' } }] }));
+  assert.equal(openRouterServerToolCalls(aborted.finish()), undefined);
+  assert.equal(openRouterServerToolCalls(undefined), undefined);
+});
+
+test('webSearchRequestsOf: OpenRouter\'s field wins, a malformed one falls back, nothing usable is undefined', () => {
+  assert.equal(webSearchRequestsOf({ server_tool_use_details: { web_search_requests: 4 }, server_tool_use: { web_search_requests: 1 } }), 4);
+  assert.equal(webSearchRequestsOf({ server_tool_use_details: { web_search_requests: -1 }, server_tool_use: { web_search_requests: 1 } }), 1);
+  for (const usage of [null, undefined, {}, { server_tool_use: null }, { server_tool_use_details: null }, { server_tool_use_details: { web_search_requests: '2' } }]) {
+    assert.equal(webSearchRequestsOf(usage), undefined, JSON.stringify(usage));
+  }
+});
+
+test('openRouterSearchCount: 0 for a usage frame without a count, undefined without a usage frame', () => {
+  const x = new CostExtractor();
+  x.feed(chunk({ id: 'gen-s2', model: 'anthropic/claude-sonnet-5.5', choices: [], usage: { prompt_tokens: 5, completion_tokens: 1, cost: 0.001 } }));
+  assert.equal(openRouterSearchCount(x.finish()), 0, 'OpenRouter omits the object when no server-side search ran');
+  const aborted = new CostExtractor();
+  aborted.feed(chunk({ id: 'gen-s3', model: 'anthropic/claude-sonnet-5.5', choices: [{ index: 0, delta: { content: 'hi' } }] }));
+  assert.equal(openRouterSearchCount(aborted.finish()), undefined, 'no usage frame: unknown, never a guessed 0');
+  assert.equal(openRouterSearchCount(undefined), undefined);
 });

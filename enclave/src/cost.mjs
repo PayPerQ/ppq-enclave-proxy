@@ -15,6 +15,87 @@ const MIN_COST = { input: 0.0000003, output: 0.000001 };
 // Re-exported so existing imports from cost.mjs keep working.
 export { providerName };
 
+/**
+ * The searches a usage block says ran, or undefined when it says nothing usable.
+ *
+ * OpenRouter reports its server tools' searches in
+ * `usage.server_tool_use_details.web_search_requests` on chat completions and
+ * Responses, and in Anthropic's `usage.server_tool_use.web_search_requests` on
+ * Messages (openrouter.ai/docs/guides/features/server-tools, "Usage
+ * Tracking"); Abliteration AI sends the second on chat completions. Reading
+ * only the second left every OpenRouter search on chat completions uncounted,
+ * so hp could not bill the searches OpenRouter charges to our credits outside
+ * a BYOK provider's inference cost (horse-power billing-leak fix: Claude's
+ * searches through the server tool ran Exa and were never billed). The
+ * OpenRouter field wins when both are usable; a malformed count is no count.
+ * Mirrors horse-power utils/streamParser.ts webSearchRequestsOf.
+ */
+export function webSearchRequestsOf(usage) {
+  for (const n of [usage?.server_tool_use_details?.web_search_requests, usage?.server_tool_use?.web_search_requests]) {
+    if (Number.isSafeInteger(n) && n >= 0) return n;
+  }
+  return undefined;
+}
+
+/**
+ * The tool calls OpenRouter ran itself, or undefined when the usage block
+ * carries no server-tool usage object.
+ *
+ * `tool_calls_requested` counts "OpenRouter server-orchestrated tool calls
+ * ... Provider-native tools are not included", while `web_search_requests`
+ * counts every search, and "provider-native web search may report
+ * `web_search_requests` without incrementing that field"
+ * (openrouter.ai/docs/guides/features/server-tools, "Usage Tracking"). So an
+ * engine-less search tool that ran on Exa reports both, and one that ran on
+ * Claude's own search reports only the second: hp charges the web-search fee
+ * only for the searches OpenRouter ran itself, billed to our credits, and not
+ * for a native search the provider billed inside the BYOK cost. A present
+ * object without a usable field is 0.
+ *
+ * The count is `tool_calls_executed` ("Server tool calls that executed and
+ * produced a result"), a subset of `tool_calls_requested`. A call refused
+ * after `max_uses` ("return an error result instead of executing") or a
+ * failed search is requested but never runs, so it has no Exa charge. Counted
+ * from `tool_calls_requested`, it could pair with a native search in
+ * `web_search_requests` and add one fee per refused call (#559 review). A
+ * frame without a usable `tool_calls_executed` counts 0, not the requested
+ * count: the fee is never charged on a guess, as everywhere else in this
+ * count. The live chat frame carries both fields (cost.test.mjs), and
+ * OpenRouter documents the same counters on Messages' `server_tool_use`.
+ * horse-power utils/streamParser.ts serverToolCallsOf, the mirror on hp's own
+ * chat path, still reads `tool_calls_requested`.
+ */
+export function serverToolCallsOf(usage) {
+  const o = [usage?.server_tool_use_details, usage?.server_tool_use].find((x) => x && typeof x === 'object');
+  if (!o) return undefined;
+  const n = o.tool_calls_executed;
+  return Number.isSafeInteger(n) && n >= 0 ? n : 0;
+}
+
+/**
+ * The `web_search_calls` an OpenRouter-served settle reports: the searches the
+ * usage frame counted, 0 when a usage frame was read without a count
+ * (OpenRouter omits `server_tool_use_details` when no server-side search ran),
+ * and undefined when no usage frame priced the row at all, the same condition
+ * that leaves the settle's `is_byok` absent. hp reads absent as "unknown" and
+ * charges no per-search fee on a guess.
+ */
+export function openRouterSearchCount(usage) {
+  if (usage?.isByok === undefined) return undefined;
+  return usage.webSearchRequests ?? 0;
+}
+
+/**
+ * The `server_tool_calls` an OpenRouter-served settle reports beside
+ * `web_search_calls`, on the same rule: the tool calls OpenRouter ran itself
+ * (serverToolCallsOf), 0 when a usage frame was read without them, undefined
+ * when no usage frame priced the row.
+ */
+export function openRouterServerToolCalls(usage) {
+  if (usage?.isByok === undefined) return undefined;
+  return usage.serverToolCalls ?? 0;
+}
+
 function parseCostingChunk(line) {
   try {
     if (!line.includes('"usage"')) return null;
@@ -62,10 +143,14 @@ function parseCostingChunk(line) {
       const reasoningTokens =
         usage.completion_tokens_details?.reasoning_tokens ??
         usage.output_tokens_details?.reasoning_tokens;
-      // Searches the provider ran and charges for, where it reports them
-      // (Abliteration AI on chat completions). A whole, non-negative number
-      // or nothing: hp multiplies it by a price.
-      const webSearchRequests = usage.server_tool_use?.web_search_requests;
+      // Searches the upstream ran, where it reports them: OpenRouter's server
+      // tools, or a direct provider that charges per search (Abliteration AI
+      // on chat completions). A whole, non-negative number or nothing: hp
+      // multiplies it by a price.
+      const webSearchRequests = webSearchRequestsOf(usage);
+      // The tool calls OpenRouter ran itself, which tell its searches from a
+      // provider's native ones (serverToolCallsOf).
+      const serverToolCalls = serverToolCallsOf(usage);
       return {
         model,
         totalCost,
@@ -86,8 +171,8 @@ function parseCostingChunk(line) {
           typeof cacheWriteTokens === 'number' ? cacheWriteTokens : undefined,
         reasoningTokens:
           typeof reasoningTokens === 'number' ? reasoningTokens : undefined,
-        webSearchRequests:
-          Number.isSafeInteger(webSearchRequests) && webSearchRequests >= 0 ? webSearchRequests : undefined,
+        webSearchRequests,
+        serverToolCalls,
         provider: providerName(provider),
       };
     };
@@ -188,6 +273,7 @@ export class CostExtractor {
       cacheWriteTokens: undefined,
       reasoningTokens: undefined,
       webSearchRequests: undefined,
+      serverToolCalls: undefined,
       provider: undefined,
       // undefined until a usage frame says which cost regime the row is in.
       isByok: undefined,
@@ -285,6 +371,8 @@ export class CostExtractor {
       r.reasoningTokens = parsed.reasoningTokens;
     if (parsed.webSearchRequests !== undefined)
       r.webSearchRequests = parsed.webSearchRequests;
+    if (parsed.serverToolCalls !== undefined)
+      r.serverToolCalls = parsed.serverToolCalls;
     if (parsed.provider !== undefined) r.provider = parsed.provider;
     if (parsed.isByok !== undefined) r.isByok = parsed.isByok;
     if (parsed.serviceTier !== undefined) r.serviceTier = parsed.serviceTier;

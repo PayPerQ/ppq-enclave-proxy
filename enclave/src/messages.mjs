@@ -28,6 +28,7 @@ import { messagesToChatRequest, ChatToMessagesSse, ChatJsonToMessages } from './
 import { buildMessagesChatBody, MESSAGES_CHAT_TRANSLATED_PROVIDERS } from './upstreams.mjs';
 import { directResponseRewriter, ModelKeyRewriter } from './rebrand.mjs';
 import { computeSafetyIdentifier, fitThinkingBudget, mayReachOpenAi } from './routing.mjs';
+import { serverToolCallsOf, webSearchRequestsOf } from './cost.mjs';
 import { providerName } from './providerName.mjs';
 
 /** Where the client posts, and where OpenRouter serves it. */
@@ -288,6 +289,17 @@ function usageFields(usage) {
     // branch that supplied `totalCost`. The settle reports it as `is_byok`.
     out.isByok = byokCost;
   }
+  // The searches the upstream ran this turn (cost.mjs webSearchRequestsOf),
+  // for the settle's `web_search_calls`: hp bills OpenRouter's own searches
+  // per search on a BYOK row, and adds a Gemini row's Google searches back
+  // after its token re-price.
+  const searches = webSearchRequestsOf(usage);
+  if (searches !== undefined) out.webSearchRequests = searches;
+  // The tool calls OpenRouter ran itself (cost.mjs serverToolCallsOf), for
+  // the settle's `server_tool_calls`: hp charges the fee only for those
+  // searches, not for a native one the provider billed.
+  const serverToolCalls = serverToolCallsOf(usage);
+  if (serverToolCalls !== undefined) out.serverToolCalls = serverToolCalls;
   return out;
 }
 
@@ -500,10 +512,19 @@ export class MessagesOutputCounter {
   }
 }
 
-/** Whether the body asks for Anthropic's web search server tool (billed as online). */
+/**
+ * Whether the body asks for web search (billed as online): Anthropic's dated
+ * `web_search_*` tool or OpenRouter's `openrouter:web_search` server tool,
+ * which OpenRouter also runs on `/messages`. Before #559's review the second
+ * was missed, so a Messages body carrying only it settled as offline with no
+ * `web_search_engine`, and hp could not bill OpenRouter's searches on it.
+ * Same test as the Responses dialect's responsesHasWebSearch.
+ */
 export function messagesHasWebSearch(body) {
   const tools = Array.isArray(body?.tools) ? body.tools : [];
-  return tools.some((t) => isPlainRecord(t) && typeof t.type === 'string' && t.type.startsWith('web_search'));
+  return tools.some(
+    (t) => isPlainRecord(t) && typeof t.type === 'string' && (t.type.startsWith('web_search') || t.type === 'openrouter:web_search'),
+  );
 }
 
 /**
@@ -523,9 +544,7 @@ export function messagesHasWebSearch(body) {
  */
 export function applyMessagesWebSearch(body) {
   const tools = Array.isArray(body.tools) ? body.tools : [];
-  if (tools.some((t) => isPlainRecord(t) && t.type === 'openrouter:web_search') || messagesHasWebSearch(body)) {
-    return;
-  }
+  if (messagesHasWebSearch(body)) return;
   body.tools = [...tools, { type: 'web_search_20250305', name: 'web_search' }];
 }
 

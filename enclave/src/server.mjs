@@ -47,6 +47,7 @@ import {
   applyRelayProviderPolicy,
   applyProviderDirective,
   webSearchEngineOf,
+  openRouterSearchAttributable,
   normalizeWebSearchToolAlias,
 } from './routing.mjs';
 import { FIREWORKS_WIRE_PROVIDERS, evaluateDirectEligibility, projectAllowedFields, refusesUnauthorizedFree } from './eligibility.mjs';
@@ -60,7 +61,7 @@ import {
   handlerFailureFields,
   RESPONSE_SEAL_FAILED,
 } from './errorReport.mjs';
-import { CostExtractor } from './cost.mjs';
+import { CostExtractor, openRouterSearchCount, openRouterServerToolCalls } from './cost.mjs';
 import { Rebrander, directResponseRewriter, ModelKeyRewriter } from './rebrand.mjs';
 import {
   MAX_ERROR_BODY_BYTES,
@@ -3023,18 +3024,40 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
       // a user who never touched the setting, so the old plugins-only test
       // recorded almost every enclave search as offline (#8).
       is_online: hasWebSearch(basePayload),
-      // Searches a direct provider actually RAN, counted from the citations it
-      // returned (veniceCitations.mjs) — not the mode that was requested.
-      // Venice charges a flat amount per search; hp prices it from this count.
-      // Abliteration AI reports its own count in the usage frame (cost.mjs
-      // `webSearchRequests`); a response with no usage frame reports none,
-      // and the searches of that turn are not billed.
-      // Absent for every route that does not bill searches this way.
+      // Searches the upstream actually RAN, never the mode that was requested.
+      // A direct provider: counted from the citations it returned
+      // (veniceCitations.mjs; Venice charges a flat amount per search, hp
+      // prices it from this count), or Abliteration AI's own count in the
+      // usage frame (cost.mjs `webSearchRequests`); a response with no usage
+      // frame reports none, and the searches of that turn are not billed.
+      // OpenRouter: the count its usage frame carried
+      // (server_tool_use_details.web_search_requests), from which hp bills
+      // OpenRouter's own searches per search on a BYOK row and adds a Gemini
+      // row's Google searches back after its token re-price (horse-power
+      // billing-leak fix). OpenRouter omits the object when no server-side
+      // search ran, so a usage frame without it is 0; no usage frame at all
+      // (the same condition that leaves `is_byok` absent) is unknown, absent.
+      // Absent for every other direct route.
       web_search_calls: veniceCitations
         ? veniceCitations.searches
-        : chosenDirect && chosen.spec.provider === 'abliteration'
-          ? (usage?.webSearchRequests ?? 0)
-          : undefined,
+        : chosenDirect
+          ? chosen.spec.provider === 'abliteration'
+            ? (usage?.webSearchRequests ?? 0)
+            : undefined
+          : openRouterSearchCount(usage),
+      // Beside it on an OpenRouter row, the tool calls OpenRouter ran itself
+      // (server_tool_use_details.tool_calls_requested), which leave out a
+      // provider's native search: hp charges the per-search fee only for the
+      // searches OpenRouter ran and billed to our credits, so a Claude search
+      // on Anthropic's own engine is not charged twice. Same absent / 0 rule
+      // as above; absent on every direct route. Also absent when the body
+      // carries another OpenRouter server tool (openRouterSearchAttributable):
+      // its calls land in the same count, so hp could not tell them from
+      // searches and would charge a native search twice.
+      server_tool_calls:
+        veniceCitations || chosenDirect || !openRouterSearchAttributable(payload)
+          ? undefined
+          : openRouterServerToolCalls(usage),
       // The web-search fee's two inputs (horse-power #1088; Oct 17-19 security
       // reports, hel's paid-fee finding, Matt's item 9), OpenRouter rows only:
       // a direct provider prices its own searches (web_search_calls above) and
@@ -5927,6 +5950,15 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
         // output_tokens_details); hp folds it in only where it is additive.
         reasoning_tokens: usage.reasoningTokens,
         is_online: d.hasWebSearch(body),
+        // The searches OpenRouter's usage frame counted (Messages:
+        // server_tool_use, Responses: server_tool_use_details), for the
+        // per-search fee and the Gemini re-price add-back; see the chat
+        // settle. A direct upstream on these dialects reports none.
+        web_search_calls: chosenDirect ? undefined : openRouterSearchCount(usage),
+        // The tool calls OpenRouter ran itself, beside the count, and absent
+        // when another OpenRouter server tool shares it; see the chat settle.
+        server_tool_calls:
+          chosenDirect || !openRouterSearchAttributable(body) ? undefined : openRouterServerToolCalls(usage),
         // The web-search fee's inputs (horse-power #1088), judged on the body
         // this relay actually sent (after the `:online` injection and the
         // strips) and on the usage the dialect reported; see the chat settle.
