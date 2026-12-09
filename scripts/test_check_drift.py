@@ -337,9 +337,16 @@ class RecordRefusal(unittest.TestCase):
             self._quiet(cd.check_record, unlisted, allow_stacked=True)[0], 1
         )
 
-    def test_the_committed_record_passes(self):
+    def test_the_committed_record_lists_current(self):
+        # Only what no label can waive: the record parses and lists `current`.
+        # Whether a stacked list is allowed is the workflow's own step, which
+        # reads the pull request's label. Checked here without the override,
+        # a deliberately stacked record would fail this test before that step
+        # ran, and the label could never make the job pass.
         path = os.path.join(REPO, cd.PUBLISHED)
-        self.assertEqual(self._quiet(cd.check_record, path)[0], 0)
+        self.assertEqual(
+            self._quiet(cd.check_record, path, allow_stacked=True)[0], 0
+        )
 
 
 if __name__ == "__main__":
