@@ -338,8 +338,8 @@ test('OpenRouter: the searches its server tool ran are read from server_tool_use
 test('serverToolCallsOf: the tool calls OpenRouter ran itself, 0 when only a native search ran', () => {
   assert.equal(serverToolCallsOf({ server_tool_use_details: { tool_calls_requested: 2, tool_calls_executed: 2, web_search_requests: 2 } }), 2);
   assert.equal(serverToolCallsOf({ server_tool_use_details: { web_search_requests: 2 } }), 0, 'native search: a count, no OpenRouter tool call');
-  assert.equal(serverToolCallsOf({ server_tool_use_details: { web_search_requests: 2, tool_calls_requested: -1 } }), 0);
-  assert.equal(serverToolCallsOf({ server_tool_use: { web_search_requests: 1, tool_calls_requested: 1 } }), 1, 'Messages keeps the counters in Anthropic\'s object');
+  assert.equal(serverToolCallsOf({ server_tool_use_details: { web_search_requests: 2, tool_calls_requested: 2, tool_calls_executed: -1 } }), 0);
+  assert.equal(serverToolCallsOf({ server_tool_use: { web_search_requests: 1, tool_calls_requested: 1, tool_calls_executed: 1 } }), 1, 'Messages keeps the counters in Anthropic\'s object');
   for (const usage of [null, undefined, {}, { server_tool_use: null }, { server_tool_use_details: null }]) {
     assert.equal(serverToolCallsOf(usage), undefined, JSON.stringify(usage));
   }
@@ -347,14 +347,14 @@ test('serverToolCallsOf: the tool calls OpenRouter ran itself, 0 when only a nat
 
 // #559 review: a call refused after `max_uses` is requested but never runs,
 // so OpenRouter charges no search for it.
-test('serverToolCallsOf: the calls that executed, falling back to the requested count only when that field is unusable', () => {
+test('serverToolCallsOf: only the calls that executed, never the requested count in their place', () => {
   // 2 Exa searches ran, 1 more was refused, and 1 native search ran beside them.
   assert.equal(serverToolCallsOf({ server_tool_use_details: { web_search_requests: 3, tool_calls_requested: 3, tool_calls_executed: 2 } }), 2);
   assert.equal(serverToolCallsOf({ server_tool_use: { web_search_requests: 2, tool_calls_requested: 2, tool_calls_executed: 1 } }), 1, 'the Messages object too');
   assert.equal(serverToolCallsOf({ server_tool_use_details: { web_search_requests: 2, tool_calls_requested: 2, tool_calls_executed: 0 } }), 0, 'nothing executed is a real 0');
-  assert.equal(serverToolCallsOf({ server_tool_use_details: { web_search_requests: 2, tool_calls_requested: 2 } }), 2, 'no executed count: the requested one');
+  assert.equal(serverToolCallsOf({ server_tool_use_details: { web_search_requests: 2, tool_calls_requested: 2 } }), 0, 'no executed count: no fee, not a guess from the requested one');
   for (const bad of [-1, 1.5, '2', null]) {
-    assert.equal(serverToolCallsOf({ server_tool_use_details: { tool_calls_requested: 2, tool_calls_executed: bad } }), 2, `executed ${JSON.stringify(bad)}`);
+    assert.equal(serverToolCallsOf({ server_tool_use_details: { tool_calls_requested: 2, tool_calls_executed: bad } }), 0, `executed ${JSON.stringify(bad)}`);
   }
 });
 

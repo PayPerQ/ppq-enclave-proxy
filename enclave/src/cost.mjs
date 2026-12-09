@@ -52,21 +52,24 @@ export function webSearchRequestsOf(usage) {
  * for a native search the provider billed inside the BYOK cost. A present
  * object without a usable field is 0.
  *
- * `tool_calls_executed` ("Server tool calls that executed and produced a
- * result") is read first, and `tool_calls_requested` only when it is absent
- * or unusable. A call refused after `max_uses` ("return an error result
- * instead of executing") or a failed search is requested but never runs, so
- * no Exa charge. Counted from `tool_calls_requested` alone, it could pair with
- * a native search in `web_search_requests` and add one fee per refused call
- * (#559 review). horse-power utils/streamParser.ts serverToolCallsOf, the
- * mirror on hp's own chat path, still reads `tool_calls_requested`.
+ * The count is `tool_calls_executed` ("Server tool calls that executed and
+ * produced a result"), a subset of `tool_calls_requested`. A call refused
+ * after `max_uses` ("return an error result instead of executing") or a
+ * failed search is requested but never runs, so it has no Exa charge. Counted
+ * from `tool_calls_requested`, it could pair with a native search in
+ * `web_search_requests` and add one fee per refused call (#559 review). A
+ * frame without a usable `tool_calls_executed` counts 0, not the requested
+ * count: the fee is never charged on a guess, as everywhere else in this
+ * count. The live chat frame carries both fields (cost.test.mjs), and
+ * OpenRouter documents the same counters on Messages' `server_tool_use`.
+ * horse-power utils/streamParser.ts serverToolCallsOf, the mirror on hp's own
+ * chat path, still reads `tool_calls_requested`.
  */
 export function serverToolCallsOf(usage) {
   const o = [usage?.server_tool_use_details, usage?.server_tool_use].find((x) => x && typeof x === 'object');
   if (!o) return undefined;
-  const usable = (n) => Number.isSafeInteger(n) && n >= 0;
-  if (usable(o.tool_calls_executed)) return o.tool_calls_executed;
-  return usable(o.tool_calls_requested) ? o.tool_calls_requested : 0;
+  const n = o.tool_calls_executed;
+  return Number.isSafeInteger(n) && n >= 0 ? n : 0;
 }
 
 /**

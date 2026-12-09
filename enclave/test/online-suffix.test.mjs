@@ -324,7 +324,7 @@ test('settle: the OpenRouter-billed tool reports its label and the searches Open
   assert.equal(c.settle.is_byok, true);
   assert.equal(c.settle.web_search_engine, 'openrouter');
   assert.equal(c.settle.web_search_calls, 2);
-  // OpenRouter ran both itself (tool_calls_requested), so hp charges both.
+  // OpenRouter ran both itself (tool_calls_executed), so hp charges both.
   assert.equal(c.settle.server_tool_calls, 2);
   const r = await responses('anthropic/claude-sonnet-5.5-byok', { tools: [{ type: 'openrouter:web_search' }] });
   assert.equal(r.settle.web_search_engine, 'openrouter');

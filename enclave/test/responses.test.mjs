@@ -314,6 +314,6 @@ test('webSearchRequests: read from server_tool_use_details on response.completed
   assert.equal(responsesUsage({ id: 'gen-3', usage: { input_tokens: 1, output_tokens: 1, cost: 0.001 } }).webSearchRequests, undefined);
   // The tool calls OpenRouter ran itself ride beside the count.
   assert.equal(x.result.serverToolCalls, 0, 'a count without tool_calls_requested: the provider searched');
-  assert.equal(responsesUsage({ id: 'gen-4', usage: { input_tokens: 1, output_tokens: 1, cost: 0.001, server_tool_use_details: { web_search_requests: 2, tool_calls_requested: 2 } } }).serverToolCalls, 2);
+  assert.equal(responsesUsage({ id: 'gen-4', usage: { input_tokens: 1, output_tokens: 1, cost: 0.001, server_tool_use_details: { web_search_requests: 2, tool_calls_requested: 2, tool_calls_executed: 2 } } }).serverToolCalls, 2);
   assert.equal(responsesUsage({ id: 'gen-5', usage: { input_tokens: 1, output_tokens: 1, cost: 0.001 } }).serverToolCalls, undefined);
 });
