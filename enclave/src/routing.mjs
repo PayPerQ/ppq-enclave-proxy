@@ -43,11 +43,21 @@ export const WEB_SEARCH_ENGINE_OPENROUTER = 'openrouter';
 export const WEB_SEARCH_ENGINE_UNPRICED = 'unpriced';
 
 /**
- * Server-tool engines the 'openrouter' label covers: OpenRouter runs Exa
- * (`exa`; `auto` and unset when the provider has no search of its own) or
- * hands the search to the provider (`native`, which "falls back to Exa" on a
- * model without one: openrouter.ai/docs/guides/features/server-tools/
- * web-search, "Engine Selection"). Every other engine is 'unpriced'.
+ * Server-tool engines the 'openrouter' label covers: `exa`, unset, `auto` and
+ * `native`. Every other engine is 'unpriced'.
+ *
+ * Which engine runs is a workspace setting, not something the body says.
+ * OpenRouter runs an unset or `auto` tool on the workspace's Default engine,
+ * and a `native` tool on a model without native search on the workspace's
+ * Native fallback engine. With no engine list set, both mean Exa
+ * (openrouter.ai/docs/guides/features/server-tools/web-search). The usage
+ * frame does not name the engine either. So this label, and hp's $0.007 Exa
+ * fee per search, are right only while PPQ's OpenRouter workspace keeps both
+ * settings on Exa (or Auto, or no list). A live run showed the Default engine
+ * on Exa: an engine-less Claude search ran Exa, not Claude's own search.
+ * Moving either setting to Parallel, Firecrawl or Perplexity would bill those
+ * searches at Exa's rate. Change this set, and hp's mirror, in the same
+ * change as that setting.
  */
 const SERVER_TOOL_OPENROUTER_ENGINES = new Set([undefined, 'auto', 'exa', 'native']);
 
@@ -177,7 +187,9 @@ function callableOpenRouterSearchTool(payload) {
  * "Engine Selection"). A live run through the API showed Claude's searches
  * running on Exa at $0.007 each, inside the `cost` a BYOK row discards, while
  * the settle called them 'native' and nothing billed them. A tool pinned to
- * `native` counts too: it falls back to Exa on a model without native search.
+ * `native` counts too: on a model without native search it runs the
+ * workspace's Native fallback engine, Exa by default. Both rely on PPQ's
+ * workspace settings (SERVER_TOOL_OPENROUTER_ENGINES).
  *
  * Mirrors horse-power services/webSearchFee.ts
  * openRouterBilledSearchToolRequested.
