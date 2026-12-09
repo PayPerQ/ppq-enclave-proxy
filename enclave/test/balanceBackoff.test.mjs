@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  API_KEY_LIMIT_BACKOFF_CODE,
   BALANCE_BACKOFF_CODE,
   MAX_RETRY_AFTER_SECONDS,
   MAX_TRACKED_CREDENTIALS,
@@ -60,6 +61,11 @@ test('retryAfterSeconds: header first, body fallback, integer 1..60', () => {
 test('isBalanceBackoffRefusal: only a 429 carrying hp’s balance_backoff code', () => {
   assert.equal(isBalanceBackoffRefusal(429, BODY), true);
   assert.equal(isBalanceBackoffRefusal(402, BODY), false);
+  // The API-key spending-limit backoff (hp #1508) is the same policy under its own code.
+  const keyLimit = { error: 'This API key has reached its spending limit.', code: API_KEY_LIMIT_BACKOFF_CODE, retry_after_seconds: 60 };
+  assert.equal(isBalanceBackoffRefusal(429, keyLimit), true);
+  assert.equal(isBalanceBackoffRefusal(402, keyLimit), false);
+  assert.equal(isBalanceBackoffRefusal(429, { code: ['api_key_limit_backoff'] }), false);
   assert.equal(isBalanceBackoffRefusal(429, { error: { code: 'credential_rate_limit' } }), false);
   assert.equal(isBalanceBackoffRefusal(429, { code: 'something_else' }), false);
   assert.equal(isBalanceBackoffRefusal(429, null), false);
