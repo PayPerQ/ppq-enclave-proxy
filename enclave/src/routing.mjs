@@ -155,6 +155,13 @@ function unpricedWebPluginRequested(payload) {
  * The CALLABLE `openrouter:web_search` server tool on a body, or undefined:
  * `tool_choice: 'none'` and a choice forced onto another tool leave no search
  * to run (the same rule as webSearchToolActive).
+ *
+ * The Messages dialect writes its choice as an object: `{type: 'auto'}` and
+ * `{type: 'any'}` leave every tool callable, `{type: 'none'}` none, and
+ * `{type: 'tool', name}` only the tool of that name. Without these, a Messages
+ * body sending `{type: 'auto'}` read as a choice forced onto another tool,
+ * and its OpenRouter search lost the 'openrouter' label (#559 review). No
+ * chat or Responses choice has these types, so those dialects are unchanged.
  */
 function callableOpenRouterSearchTool(payload) {
   if (!Array.isArray(payload?.tools)) return undefined;
@@ -162,13 +169,11 @@ function callableOpenRouterSearchTool(payload) {
   if (!tool) return undefined;
   const choice = payload.tool_choice;
   if (choice === 'none') return undefined;
-  if (
-    choice &&
-    typeof choice === 'object' &&
-    choice.type !== 'openrouter:web_search' &&
-    choice.function?.name !== 'openrouter:web_search'
-  ) {
-    return undefined;
+  if (choice && typeof choice === 'object') {
+    if (choice.type === 'auto' || choice.type === 'any') return tool;
+    if (choice.type === 'none') return undefined;
+    if (choice.type === 'tool') return typeof tool.name === 'string' && choice.name === tool.name ? tool : undefined;
+    if (choice.type !== 'openrouter:web_search' && choice.function?.name !== 'openrouter:web_search') return undefined;
   }
   return tool;
 }

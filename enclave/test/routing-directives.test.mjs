@@ -344,6 +344,24 @@ test('web_search_engine: a provider-native search is "native", no search at all 
   assert.equal(webSearchEngineOf({ tools: [{ type: 'web_search_20250305', name: 'web_search' }] }), undefined, 'the chat test does not know the dated tool');
 });
 
+// #559 review: OpenRouter's server tool on the Messages dialect, under
+// Anthropic's object-form `tool_choice`.
+test('web_search_engine on Messages: the OpenRouter server tool is "openrouter" unless the choice rules it out', () => {
+  const tools = [{ type: 'openrouter:web_search' }];
+  assert.equal(messagesHasWebSearch({ tools }), true, 'the server tool is a search on /messages');
+  assert.equal(webSearchEngineOf({ tools }, messagesHasWebSearch), 'openrouter');
+  assert.equal(webSearchEngineOf({ tools, tool_choice: { type: 'auto' } }, messagesHasWebSearch), 'openrouter');
+  assert.equal(webSearchEngineOf({ tools, tool_choice: { type: 'any' } }, messagesHasWebSearch), 'openrouter');
+  assert.equal(webSearchEngineOf({ tools: [{ type: 'openrouter:web_search', parameters: { engine: 'parallel' } }], tool_choice: { type: 'auto' } }, messagesHasWebSearch), 'unpriced');
+  // No OpenRouter search can run: no 'openrouter' label, so no fee.
+  assert.equal(webSearchEngineOf({ tools, tool_choice: { type: 'none' } }, messagesHasWebSearch), 'native');
+  assert.equal(webSearchEngineOf({ tools: [...tools, { name: 'f', input_schema: {} }], tool_choice: { type: 'tool', name: 'f' } }, messagesHasWebSearch), 'native');
+  assert.equal(webSearchEngineOf({ tools: [{ type: 'openrouter:web_search', name: 'search' }], tool_choice: { type: 'tool', name: 'search' } }, messagesHasWebSearch), 'openrouter', 'forced onto the search tool by its name');
+  // The chat dialect's object choices behave as before.
+  assert.equal(webSearchEngineOf({ tools, tool_choice: { type: 'function', function: { name: 'f' } } }), undefined);
+  assert.equal(webSearchEngineOf({ tools, tool_choice: { type: 'function', function: { name: 'openrouter:web_search' } } }), 'openrouter');
+});
+
 test('web_search_engine: follows the transforms, so the :online directive is "exa" except where the #676 swap makes it the OpenRouter-billed tool, and the free strip makes it undefined', () => {
   const online = { model: 'deepseek/deepseek-v4-flash', messages: [] };
   applyWebPluginDirective(online); transformPayload(online);

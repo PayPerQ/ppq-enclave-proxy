@@ -345,6 +345,19 @@ test('serverToolCallsOf: the tool calls OpenRouter ran itself, 0 when only a nat
   }
 });
 
+// #559 review: a call refused after `max_uses` is requested but never runs,
+// so OpenRouter charges no search for it.
+test('serverToolCallsOf: the calls that executed, falling back to the requested count only when that field is unusable', () => {
+  // 2 Exa searches ran, 1 more was refused, and 1 native search ran beside them.
+  assert.equal(serverToolCallsOf({ server_tool_use_details: { web_search_requests: 3, tool_calls_requested: 3, tool_calls_executed: 2 } }), 2);
+  assert.equal(serverToolCallsOf({ server_tool_use: { web_search_requests: 2, tool_calls_requested: 2, tool_calls_executed: 1 } }), 1, 'the Messages object too');
+  assert.equal(serverToolCallsOf({ server_tool_use_details: { web_search_requests: 2, tool_calls_requested: 2, tool_calls_executed: 0 } }), 0, 'nothing executed is a real 0');
+  assert.equal(serverToolCallsOf({ server_tool_use_details: { web_search_requests: 2, tool_calls_requested: 2 } }), 2, 'no executed count: the requested one');
+  for (const bad of [-1, 1.5, '2', null]) {
+    assert.equal(serverToolCallsOf({ server_tool_use_details: { tool_calls_requested: 2, tool_calls_executed: bad } }), 2, `executed ${JSON.stringify(bad)}`);
+  }
+});
+
 test('openRouterServerToolCalls: the settle rule of openRouterSearchCount', () => {
   const native = new CostExtractor();
   native.feed(chunk({ id: 'gen-n', model: 'anthropic/claude-sonnet-5.5', choices: [], usage: { prompt_tokens: 5, completion_tokens: 1, is_byok: true, cost: 0.0001, cost_details: { upstream_inference_cost: 0.002 }, server_tool_use_details: { web_search_requests: 3 } } }));

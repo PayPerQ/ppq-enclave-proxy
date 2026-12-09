@@ -512,10 +512,19 @@ export class MessagesOutputCounter {
   }
 }
 
-/** Whether the body asks for Anthropic's web search server tool (billed as online). */
+/**
+ * Whether the body asks for web search (billed as online): Anthropic's dated
+ * `web_search_*` tool or OpenRouter's `openrouter:web_search` server tool,
+ * which OpenRouter also runs on `/messages`. Before #559's review the second
+ * was missed, so a Messages body carrying only it settled as offline with no
+ * `web_search_engine`, and hp could not bill OpenRouter's searches on it.
+ * Same test as the Responses dialect's responsesHasWebSearch.
+ */
 export function messagesHasWebSearch(body) {
   const tools = Array.isArray(body?.tools) ? body.tools : [];
-  return tools.some((t) => isPlainRecord(t) && typeof t.type === 'string' && t.type.startsWith('web_search'));
+  return tools.some(
+    (t) => isPlainRecord(t) && typeof t.type === 'string' && (t.type.startsWith('web_search') || t.type === 'openrouter:web_search'),
+  );
 }
 
 /**
@@ -535,9 +544,7 @@ export function messagesHasWebSearch(body) {
  */
 export function applyMessagesWebSearch(body) {
   const tools = Array.isArray(body.tools) ? body.tools : [];
-  if (tools.some((t) => isPlainRecord(t) && t.type === 'openrouter:web_search') || messagesHasWebSearch(body)) {
-    return;
-  }
+  if (messagesHasWebSearch(body)) return;
   body.tools = [...tools, { type: 'web_search_20250305', name: 'web_search' }];
 }
 

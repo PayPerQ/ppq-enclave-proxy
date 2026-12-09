@@ -50,14 +50,23 @@ export function webSearchRequestsOf(usage) {
  * Claude's own search reports only the second: hp charges the web-search fee
  * only for the searches OpenRouter ran itself, billed to our credits, and not
  * for a native search the provider billed inside the BYOK cost. A present
- * object without a usable field is 0. Mirrors horse-power
- * utils/streamParser.ts serverToolCallsOf.
+ * object without a usable field is 0.
+ *
+ * `tool_calls_executed` ("Server tool calls that executed and produced a
+ * result") is read first, and `tool_calls_requested` only when it is absent
+ * or unusable. A call refused after `max_uses` ("return an error result
+ * instead of executing") or a failed search is requested but never runs, so
+ * no Exa charge. Counted from `tool_calls_requested` alone, it could pair with
+ * a native search in `web_search_requests` and add one fee per refused call
+ * (#559 review). horse-power utils/streamParser.ts serverToolCallsOf, the
+ * mirror on hp's own chat path, still reads `tool_calls_requested`.
  */
 export function serverToolCallsOf(usage) {
   const o = [usage?.server_tool_use_details, usage?.server_tool_use].find((x) => x && typeof x === 'object');
   if (!o) return undefined;
-  const n = o.tool_calls_requested;
-  return Number.isSafeInteger(n) && n >= 0 ? n : 0;
+  const usable = (n) => Number.isSafeInteger(n) && n >= 0;
+  if (usable(o.tool_calls_executed)) return o.tool_calls_executed;
+  return usable(o.tool_calls_requested) ? o.tool_calls_requested : 0;
 }
 
 /**

@@ -474,6 +474,13 @@ test('/v1/messages is served in-enclave: verbatim frames, a settle hp can price,
     const unauthReport = await waitFor(() => hp.errors.find((e) => e.trace?.client_request_id === 'req-free-unauth'), `the free refusal report\n${logs}`);
     assert.equal(unauthReport.code, 'free_model_unauthorized');
     assert.equal(up.seen.filter((s) => s.path === '/api/v1/messages').at(-1), paidSent, 'nothing was sent upstream for the refused request');
+    // OpenRouter's server tool alone, with Anthropic's `{type: 'auto'}` choice
+    // (#559 review): the body searches, and OpenRouter picks the engine.
+    const orTool = await post(inboundPort, '/v1/messages', REQ(null, { tools: [{ type: 'openrouter:web_search' }], tool_choice: { type: 'auto' } }), { 'x-request-id': 'req-or-tool' });
+    assert.equal(orTool.status, 200, orTool.body);
+    const orToolSettle = await waitFor(() => hp.settles.find((s) => s.request_id === 'req-or-tool'), `the OpenRouter-tool settle\n${logs}`);
+    assert.equal(orToolSettle.is_online, true, 'the OpenRouter server tool is a search on /messages too');
+    assert.equal(orToolSettle.web_search_engine, 'openrouter');
     // hp's strip_tools directive lands in the Messages shape.
     const stripped = await post(inboundPort, '/v1/messages', REQ(null, { model: 'some/model-notools', tools: [{ name: 'f', input_schema: {} }], tool_choice: 'auto' }), { 'x-request-id': 'req-notools' });
     assert.equal(stripped.status, 200, stripped.body);
