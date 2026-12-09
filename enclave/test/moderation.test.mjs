@@ -18,6 +18,11 @@ test('labOfModel: the openai namespace, not gpt-oss, alias prefix and case ignor
   assert.equal(labOfModel('openai/gpt-oss-120b'), undefined);
   assert.equal(labOfModel('anthropic/claude-opus-5-5'), undefined);
   assert.equal(labOfModel('openaix/gpt'), undefined);
+  assert.equal(labOfModel('google/gemini-4-argon'), 'google');
+  assert.equal(labOfModel('~Google/gemini-flash-latest'), 'google');
+  // Open weights that third parties host are not the lab's to police.
+  assert.equal(labOfModel('google/gemma-4-31b-it'), undefined);
+  assert.equal(labOfModel('googlex/gemini'), undefined);
   assert.equal(labOfModel(undefined), undefined);
 });
 
@@ -51,8 +56,26 @@ test('parseModerationPolicies keeps one policy per lab', () => {
   assert.deepEqual(parseModerationPolicies([OBSERVE, ENFORCE]), [OBSERVE]);
 });
 
-test('the allow-list names OpenAI models only for the OpenAI endpoint', () => {
-  assert.deepEqual(MODERATOR_LABS, { 'openai-moderation': ['openai'] });
+test('the allow-list names OpenAI and Google models for the OpenAI endpoint, and nothing else', () => {
+  assert.deepEqual(MODERATOR_LABS, { 'openai-moderation': ['openai', 'google'] });
+});
+
+test('policyForPayload with two labs: the model\'s lab, and enforce before observe when both may serve', () => {
+  const google = { ...OBSERVE, lab: 'google' };
+  const openai = { ...ENFORCE, lab: 'openai' };
+  assert.deepEqual(parseModerationPolicies([google, openai]), [google, openai]);
+  for (const policies of [[google, openai], [openai, google]]) {
+    assert.equal(policyForPayload(policies, { model: 'google/gemini-4-argon' }), google);
+    assert.equal(policyForPayload(policies, { model: 'openai/gpt-6-astra' }), openai);
+    assert.equal(policyForPayload(policies, { model: 'google/gemma-4-31b-it' }), undefined);
+    assert.equal(policyForPayload(policies, { model: 'anthropic/claude-opus-5-5' }), undefined);
+    // Either lab may serve: the one that refuses is the one applied.
+    assert.equal(policyForPayload(policies, { model: 'google/gemini-4-argon', models: ['openai/gpt-6-astra'] }), openai);
+    assert.equal(policyForPayload(policies, { model: 'openrouter/auto' }), openai);
+  }
+  // Both observing: hp's order decides.
+  const openaiObserve = { ...OBSERVE, lab: 'openai' };
+  assert.equal(policyForPayload([google, openaiObserve], { model: 'openrouter/auto' }), google);
 });
 
 test('policyForPayload matches the lab of the model being sent', () => {

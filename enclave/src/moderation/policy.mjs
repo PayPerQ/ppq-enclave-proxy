@@ -30,11 +30,18 @@
  * moderator -> the labs whose requests it may receive.
  *
  * `openai-moderation` is OpenAI's moderation endpoint (api.openai.com). It may
- * receive requests bound for OpenAI's own models and nothing else: OpenAI is
- * already a recipient of those prompts, on whichever provider serves them.
+ * receive requests bound for:
+ *
+ *  - `openai`: OpenAI's own models. OpenAI is already a recipient of those
+ *    prompts, on whichever provider serves them.
+ *  - `google`: Google's Gemini models. This one DOES add a recipient: the
+ *    intent-bearing parts of a request bound for Google are also sent to
+ *    OpenAI. Google publishes no moderation endpoint with a comparable
+ *    category set, and its own filter tells a reseller nothing until after
+ *    the request was served. Disclosed in the README and the privacy policy.
  */
 export const MODERATOR_LABS = Object.freeze({
-  'openai-moderation': Object.freeze(['openai']),
+  'openai-moderation': Object.freeze(['openai', 'google']),
 });
 
 export const MODERATION_MODES = Object.freeze(['observe', 'enforce']);
@@ -55,12 +62,16 @@ const boundedInt = (v, { min, max }) => (Number.isInteger(v) && v >= min && v <=
  *
  * `openai`: the `openai/` namespace, except the open-weight `gpt-oss` family,
  * which third parties host and OpenAI does not police.
+ *
+ * `google`: the `google/` namespace, except the open-weight `gemma` family,
+ * for the same reason.
  */
 export function labOfModel(model) {
   if (typeof model !== 'string') return undefined;
   let id = model.toLowerCase();
   if (id.startsWith('~')) id = id.slice(1);
   if (id.startsWith('openai/') && !id.startsWith('openai/gpt-oss')) return 'openai';
+  if (id.startsWith('google/') && !id.startsWith('google/gemma')) return 'google';
   return undefined;
 }
 
@@ -124,16 +135,24 @@ export function parseModerationPolicies(value) {
  *
  * Judged on the model the enclave is sending: `payload.model`, plus the
  * `models` and `fallbacks` entries OpenRouter may serve instead. A request
- * the Auto Router will place may reach any lab, so the first policy applies:
- * the same over-inclusion as routing.mjs mayReachOpenAi, which attaches the
- * OpenAI safety identifier to those requests for the same reason.
+ * the Auto Router will place may reach any lab, so every policy is a
+ * candidate: the same over-inclusion as routing.mjs mayReachOpenAi, which
+ * attaches the OpenAI safety identifier to those requests for the same reason.
+ *
+ * One request is screened once. When it may reach more than one listed lab,
+ * a policy in `enforce` is preferred over one in `observe` (a lab that
+ * refuses must not be skipped because another only watches); among equals,
+ * hp's order decides.
  */
 export function policyForPayload(policies, payload) {
   if (!Array.isArray(policies) || policies.length === 0 || !isPlainObject(payload)) return undefined;
   const ids = [payload.model];
   if (Array.isArray(payload.models)) ids.push(...payload.models);
   if (Array.isArray(payload.fallbacks)) ids.push(...payload.fallbacks.map((f) => (typeof f === 'string' ? f : f?.model)));
-  if (ids.some(isRouterChoice)) return policies[0];
-  const labs = new Set(ids.map(labOfModel).filter(Boolean));
-  return policies.find((p) => labs.has(p.lab));
+  let candidates = policies;
+  if (!ids.some(isRouterChoice)) {
+    const labs = new Set(ids.map(labOfModel).filter(Boolean));
+    candidates = policies.filter((p) => labs.has(p.lab));
+  }
+  return candidates.find((p) => p.mode === 'enforce') ?? candidates[0];
 }
