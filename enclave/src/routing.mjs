@@ -824,6 +824,14 @@ function clampReasoningBudget(payload, maxTokens) {
   if (fitted === r.max_tokens) return;
   const { max_tokens: _dropped, ...rest } = r;
   payload.reasoning = fitted === null ? rest : { ...r, max_tokens: fitted };
+  // The object named a budget, so it outranked a legacy top-level
+  // `reasoning_effort` in the body as the caller sent it. With the budget
+  // removed the object may configure nothing, and the precedence step
+  // (dropShadowedReasoningEffort, the direct gate's canonicalizer) would then
+  // read the legacy field as the caller's directive: a request capped too low
+  // for any thinking would go upstream asking for `high`. It goes with the
+  // budget it was shadowed by.
+  if (fitted === null) delete payload.reasoning_effort;
 }
 
 /**
@@ -863,8 +871,10 @@ function clampReasoningBudget(payload, maxTokens) {
  * none): a cap at or above the caller's own max_tokens changes nothing here,
  * and a budget the caller sent above their own length stays theirs to fix.
  * When no minimum budget fits, the member is removed (the chat-body
- * counterpart of `thinking: { type: 'disabled' }`); `reasoning.effort` and
- * the object's other members are never touched.
+ * counterpart of `thinking: { type: 'disabled' }`), and so is a legacy
+ * top-level `reasoning_effort` the budget was shadowing, so the removal
+ * cannot bring it back; `reasoning.effort` and the object's other members are
+ * never touched.
  */
 export function applySpendCap(payload, cap) {
   const requested = payload.max_tokens ?? payload.max_completion_tokens;

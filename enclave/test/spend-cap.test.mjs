@@ -4,7 +4,7 @@
 // (Oct 17-19 security reports: Malik Werkudhara, Risky Dwi Saputra).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { applySpendCap, fitThinkingBudget, THINKING_MIN_BUDGET_TOKENS } from '../src/routing.mjs';
+import { applySpendCap, dropShadowedReasoningEffort, fitThinkingBudget, THINKING_MIN_BUDGET_TOKENS } from '../src/routing.mjs';
 import { clampThinkingBudget } from '../src/messages.mjs';
 import { createTraceRecorder } from '../src/trace.mjs';
 
@@ -117,6 +117,28 @@ test('reasoning budget: a cap too small for the minimum budget removes the budge
   const edge = { max_tokens: 4000, reasoning: { max_tokens: 2000 } };
   applySpendCap(edge, 1025);
   assert.deepEqual(edge, { max_tokens: 1025, reasoning: { max_tokens: 1024 } }, 'the minimum budget itself fits under 1025');
+});
+
+test('reasoning budget: removing the budget does not bring back the legacy reasoning_effort it shadowed', () => {
+  // As sent, the object wins and `reasoning_effort` is ignored. Left in place
+  // after the budget is removed, it would become the request's directive.
+  const p = { max_tokens: 32000, reasoning: { max_tokens: 16000 }, reasoning_effort: 'high' };
+  applySpendCap(p, 1024);
+  assert.deepEqual(p, { max_tokens: 1024, reasoning: {} });
+  const upstream = structuredClone(p);
+  dropShadowedReasoningEffort(upstream);
+  assert.deepEqual(upstream, { max_tokens: 1024, reasoning: {} }, 'the composed OpenRouter body asks for no reasoning');
+  // A budget that is fitted, not removed, still shadows it: the precedence
+  // step drops the legacy field on the OpenRouter leg as for any body.
+  const fitted = { max_tokens: 32000, reasoning: { max_tokens: 16000 }, reasoning_effort: 'high' };
+  applySpendCap(fitted, 6000);
+  assert.deepEqual(fitted, { max_tokens: 6000, reasoning: { max_tokens: 5999 }, reasoning_effort: 'high' });
+  dropShadowedReasoningEffort(fitted);
+  assert.deepEqual(fitted, { max_tokens: 6000, reasoning: { max_tokens: 5999 } });
+  // The object's own effort is the caller's live directive and stays.
+  const own = { max_tokens: 32000, reasoning: { effort: 'low', max_tokens: 16000 }, reasoning_effort: 'high' };
+  applySpendCap(own, 1024);
+  assert.deepEqual(own, { max_tokens: 1024, reasoning: { effort: 'low' } });
 });
 
 test('reasoning budget: a non-binding cap changes nothing, even a budget above the caller\'s own length', () => {
