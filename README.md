@@ -464,6 +464,7 @@ worth knowing when reading it:
 | `proxy_protocol` | `true` when this enclave also listens on the PROXY-protocol port for the api path (a config fact, identical on every worker) |
 | `passthrough` | whether the transparent proxy is armed |
 | `tinfoil` | `configured`, `verified`, `verified_at`, `measurement`, `last_error` for the Tinfoil attestation; never the key |
+| `reasoning_titles` | per worker: Claude reasoning paragraphs titled by the model (`model`) and by their own opening words (`fallback`); see [Claude reasoning titles](#claude-reasoning-titles-a-second-model-reads-claudes-reasoning) |
 | `counters` | per-worker request counters since this worker started: `requests`, `by_outcome` (exactly one per finished request; see [Observability](#observability-what-leaves-the-enclave-about-a-request)), `error_reports`, `by_provider`, `ehbp`, `streaming`, `open_streams`, `settle.queued` / `settle.permanent_failures`. Enum keys and integers only; sum across workers for a box |
 
 ## Attested routing receipts: checking where your request went
@@ -889,6 +890,47 @@ before the send, so an undelivered report still counts; a single request can
 send several (a skipped direct candidate, a 4xx passed through and then
 streamed, a settle that fails later), which is why they are not outcomes.
 Settle losses appear only under `settle.permanent_failures`.
+
+### Claude reasoning titles: a second model reads Claude's reasoning
+
+Like lab moderation, this is derived from content, and it is stated here so
+nobody has to find it: for a Claude answer whose caller asks for it, **the
+enclave sends Claude's reasoning summary to a second model** to title each
+step.
+
+**Why.** The web app lists a reasoning model's steps by their titles while it
+thinks. OpenAI's and Gemini's summaries carry a bold title on every part;
+Claude's are plain paragraphs. A title from gpt-4o-mini in front of each one
+makes Claude's steps read like the others' (`enclave/src/reasoningTitles.mjs`).
+
+**Which requests.** Only a chat completion served by a direct Anthropic-wire
+candidate (Anthropic or Respan) whose caller sent `x-ppq-reasoning-titles: 1`
+and did not opt out of reasoning (`include_reasoning: false`,
+`reasoning.exclude`). The web app sends the header for Claude models only. An
+API caller who does not send it gets Claude's text unchanged, and nothing is
+sent anywhere else.
+
+**What is read.** Each paragraph of Claude's reasoning summary, up to 1,200
+characters of it, as Claude wrote it: with PII redaction on, that text carries
+the placeholders, never the restored names. Not the prompt, not the answer,
+not tool calls.
+
+**Where it goes.** To OpenRouter's chat completions, model
+`openai/gpt-4o-mini`, with `provider: { zdr: true }`, so only an endpoint that
+retains nothing may serve it (OpenAI's and Azure's both qualify). On
+PayPerQ's own OpenRouter key: the caller is never billed for a title, and the
+output counter that bills an aborted stream never sees one.
+
+**What comes back.** A title of a few words, inserted as a `**Title**` line in
+front of its paragraph in the relayed reasoning. When the title model fails or
+does not answer within 2 s, the title is the paragraph's own opening words
+instead. After one failure the rest of that answer uses its opening words,
+and a per-worker breaker stops asking for a minute after three failures in a
+row. At most 24 paragraphs per answer are sent.
+
+**What leaves about it.** `reasoning_titles` on `/health`: per worker, how many
+paragraphs got the model's title (`model`) and how many their opening words
+(`fallback`). Counts only.
 
 ### Balance backoff: the one refusal the enclave answers itself
 

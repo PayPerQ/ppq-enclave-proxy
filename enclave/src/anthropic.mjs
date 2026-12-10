@@ -129,6 +129,44 @@ const ADAPTIVE_ONLY_THINKING = new Set([
 ]);
 
 /**
+ * Claude's reasoning, as the client sees it.
+ *
+ * From Opus 4.7 on, every adaptive-thinking model streams its thinking blocks
+ * EMPTY unless the request asks for `thinking.display: "summarized"`; Opus 4.6,
+ * Sonnet 4.6 and older summarize by default. The summary is billed the same
+ * whether it is shown or not (the thinking happens either way), so asking for
+ * it costs nothing. The translator then relays it the way OpenRouter does for
+ * Claude: `delta.reasoning` plus one `reasoning_details` entry. Mirror of hp
+ * anthropicChatTranslator.ts.
+ */
+export const CLAUDE_THINKING_DISPLAY = 'summarized';
+
+/** The `format` OpenRouter gives a Claude thinking block in `reasoning_details` */
+export const CLAUDE_REASONING_FORMAT = 'anthropic-claude-v1';
+
+/** Opens every thinking block after the first, so each starts its own paragraph */
+export const CLAUDE_REASONING_SEPARATOR = '\n\n';
+
+/**
+ * 'summarized' when Claude's reasoning should reach the client, undefined when
+ * the caller opted out. The gate admits these opt-outs without forwarding
+ * them (the same reading as bedrock.mjs reasoningSummaryFor), so they are
+ * honored here: no display is asked for, and the translator relays nothing.
+ */
+export function claudeThinkingDisplayFor(payload) {
+  if (payload?.reasoning?.exclude === true || payload?.include_reasoning === false) return undefined;
+  return CLAUDE_THINKING_DISPLAY;
+}
+
+/** The chat delta one piece of Claude's reasoning travels in */
+export function claudeReasoningDelta(text, index = 0) {
+  return {
+    reasoning: text,
+    reasoning_details: [{ type: 'reasoning.text', text, format: CLAUDE_REASONING_FORMAT, index }],
+  };
+}
+
+/**
  * Map a thinking budget onto the effort dial that replaced it. Tiers are
  * judgment, not a published equivalence — the intent preserved is ordinal
  * ("a small budget asked for cheap thinking"). Kept identical to hp's
@@ -256,8 +294,11 @@ function contentToBlocks(content) {
 /**
  * Projected chat-completions body → /v1/messages request body, or a skip
  * reason. Returns { body } | { skip, offendingField? }.
+ *
+ * `opts.thinkingDisplay` comes from claudeThinkingDisplayFor (the opt-outs
+ * live on the raw payload, which the projection no longer carries).
  */
-export function toMessagesRequest(projected) {
+export function toMessagesRequest(projected, { thinkingDisplay } = {}) {
   for (const key of Object.keys(projected)) {
     if (!ANTHROPIC_MAPPABLE_FIELDS.has(key)) {
       return skip('anthropic_unmappable_field', key);
@@ -456,7 +497,10 @@ export function toMessagesRequest(projected) {
   if (thinkingBudget > 0) {
     if (ADAPTIVE_ONLY_THINKING.has(anthropicModelKey(body.model))) {
       // These reject an explicit budget; express the same intent as effort.
-      body.thinking = { type: 'adaptive' };
+      // They also stream empty thinking unless a display is asked for
+      // (CLAUDE_THINKING_DISPLAY). The budget form below needs none: the
+      // models that take it summarize by default.
+      body.thinking = thinkingDisplay ? { type: 'adaptive', display: thinkingDisplay } : { type: 'adaptive' };
       body.output_config = {
         ...(body.output_config ?? {}),
         effort: effortForBudget(thinkingBudget),
@@ -647,7 +691,8 @@ export function buildAnthropicRequest({ candidate, basePayload, ports, keys }) {
   }
 
   const projected = projectAllowedFields(basePayload, row);
-  const translated = toMessagesRequest(projected);
+  const thinkingDisplay = claudeThinkingDisplayFor(basePayload);
+  const translated = toMessagesRequest(projected, { thinkingDisplay });
   if (translated.skip) return translated;
 
   const bodyStr = JSON.stringify(applyAnthropicWireParameters(translated.body, candidate.provider));
@@ -669,6 +714,9 @@ export function buildAnthropicRequest({ candidate, basePayload, ports, keys }) {
     orSlug: candidate.or_slug,
     upstreamModel: candidate.upstream_model,
     apiStyle: 'anthropic',
+    // Whether the response translator relays Claude's thinking (the caller
+    // did not opt out); read by server.mjs when it builds MessagesToChatSse.
+    relayThinking: thinkingDisplay !== undefined,
     bodyStr,
     opts: {
       host: '127.0.0.1',
@@ -703,10 +751,23 @@ const STOP_REASON_MAP = {
  * (text_delta / input_json_delta / thinking_delta) → message_delta
  * (stop_reason + cumulative output_tokens) → message_stop. `ping` may appear
  * anywhere.
+ *
+ * `relayThinking`: thinking_delta text becomes `delta.reasoning` (+ one
+ * `reasoning_details` entry), OpenRouter's shape for Claude. Off when the
+ * caller opted out of reasoning (claudeThinkingDisplayFor); signature_delta
+ * is never relayed — a chat client cannot replay a signed block.
  */
 export class MessagesToChatSse {
-  constructor({ upstreamModel }) {
+  constructor({ upstreamModel, relayThinking = false }) {
     this.model = upstreamModel;
+    this.relayThinking = relayThinking === true;
+    // Thinking blocks seen so far, and whether one has already put text out:
+    // a later block opens with CLAUDE_REASONING_SEPARATOR so it starts its own
+    // paragraph instead of running on from the last sentence.
+    this.thinkingBlocks = 0;
+    this.reasoningEmitted = false;
+    this.separatorDue = false;
+    this.reasoningTail = '';
     // message_start's echo (possibly dated): the served-model tripwire's
     // input via the usage frame, and the ONE served_model the receipt is
     // signed with and the settle reports, since the chat frames below carry
@@ -810,6 +871,11 @@ export class MessagesToChatSse {
 
       case 'content_block_start': {
         const block = event.content_block;
+        if (block?.type === 'thinking') {
+          this.thinkingBlocks += 1;
+          if (this.reasoningEmitted) this.separatorDue = true;
+          return '';
+        }
         if (block?.type !== 'tool_use') return '';
         const index = this.toolCount++;
         this.toolIndexByBlock.set(event.index, index);
@@ -839,7 +905,21 @@ export class MessagesToChatSse {
             tool_calls: [{ index, function: { arguments: delta.partial_json } }],
           });
         }
-        return ''; // thinking_delta / signature_delta — no chat equivalent
+        if (delta?.type === 'thinking_delta') {
+          // Empty under `display: "omitted"` (the 4.7+ default when no
+          // display was asked for): nothing to relay.
+          if (!this.relayThinking || typeof delta.thinking !== 'string' || delta.thinking === '') return '';
+          let text = delta.thinking;
+          if (this.separatorDue) {
+            // Unless the last block already ended on a blank line
+            if (!this.reasoningTail.endsWith(CLAUDE_REASONING_SEPARATOR)) text = CLAUDE_REASONING_SEPARATOR + text;
+            this.separatorDue = false;
+          }
+          this.reasoningEmitted = true;
+          this.reasoningTail = (this.reasoningTail + text).slice(-2);
+          return this._chunk(claudeReasoningDelta(text, Math.max(0, this.thinkingBlocks - 1)));
+        }
+        return ''; // signature_delta — a chat client cannot replay a signed block
       }
 
       case 'message_delta': {

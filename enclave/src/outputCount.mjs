@@ -25,9 +25,14 @@
  * bill it as output (an aborted Kimi run measured 370 billed tokens with zero
  * content characters delivered).
  *
- * NOT counted: Anthropic thinking (the translator drops thinking_delta — no
- * chat equivalent), so an aborted Anthropic-direct stream is under-counted by
- * its thinking. The usage frame remains the authority whenever it arrives.
+ * Anthropic thinking is counted as the summary the translator relays as
+ * `reasoning` (anthropic.mjs, `display: "summarized"`). Claude bills the full
+ * thinking, which is longer than its summary, so an aborted Anthropic-direct
+ * stream is still under-counted by the difference; and nothing is counted
+ * when the caller opted out of reasoning. The reasoning titles the web app
+ * asks for (reasoningTitles.mjs) are never counted: server.mjs feeds this
+ * counter ahead of that stage. The usage frame remains the authority
+ * whenever it arrives.
  *
  * CONTENT-FREE
  * ------------

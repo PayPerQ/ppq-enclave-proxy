@@ -72,6 +72,10 @@ export function createCounters() {
       unbilled_calls: 0,
       unbilled_input_tokens: 0,
     },
+    // Claude reasoning titles (reasoningTitles.mjs): how many paragraphs got
+    // the model's title and how many the fallback (the paragraph's opening
+    // words). Counts only, never text.
+    reasoning_titles: { model: 0, fallback: 0 },
     // Lab moderation (moderation/run.mjs). Counts only: never a category
     // beyond the moderator's own names, never text.
     moderation: {
@@ -189,6 +193,14 @@ export function createCounters() {
         m.latency_ms_sum += result.latency_ms;
         if (result.latency_ms > m.latency_ms_max) m.latency_ms_max = result.latency_ms;
       }
+    },
+    /** One titled reasoning paragraph: 'model' or 'fallback'. */
+    reasoningTitle(outcome) {
+      if (outcome === 'model' || outcome === 'fallback') c.reasoning_titles[outcome] += 1;
+    },
+    /** The reasoning-title counters, served beside `counters` on /health. */
+    reasoningTitlesSnapshot() {
+      return { ...c.reasoning_titles };
     },
     /** The lab moderation counters, served beside `counters` on /health. */
     moderationSnapshot() {

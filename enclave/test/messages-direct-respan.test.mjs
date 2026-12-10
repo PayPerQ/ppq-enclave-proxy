@@ -402,7 +402,11 @@ test('per-model rules keyed by Anthropic ids hold under Respan’s prefixed wire
   assert.equal(built.skip, undefined);
   const body = JSON.parse(built.bodyStr);
   assert.equal(body.model, UPSTREAM_ID);
-  assert.deepEqual(body.thinking, { type: 'adaptive' }, 'an adaptive-only model, whatever prefix the wire id carries');
+  assert.deepEqual(
+    body.thinking,
+    { type: 'adaptive', display: 'summarized' },
+    'an adaptive-only model, whatever prefix the wire id carries (its summary asked for)',
+  );
   assert.equal(body.disable_log, true);
   assert.equal(built.opts.servername, RESPAN_HOST);
   assert.equal(built.opts.headers['x-api-key'], 'respan-test-key');
