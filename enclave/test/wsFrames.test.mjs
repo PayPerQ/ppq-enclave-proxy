@@ -8,7 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { X509Certificate } from 'node:crypto';
+import { X509Certificate, createHash } from 'node:crypto';
 import {
   OPCODE,
   acceptKeyFor,
@@ -25,8 +25,19 @@ import {
 // client/pinned-tls.test.mjs does).
 
 const servers = [];
+// Upgraded sockets are no longer the HTTP server's to close.
+const upgraded = new Set();
 const dir = mkdtempSync(join(tmpdir(), 'ws-frames-'));
+function haveOpenssl() {
+  try {
+    execFileSync('openssl', ['version'], { stdio: 'pipe' });
+    return true;
+  } catch {
+    return false;
+  }
+}
 after(async () => {
+  for (const sock of upgraded) sock.destroy();
   for (const s of servers) {
     s.closeAllConnections?.();
     await new Promise((r) => s.close(r));
@@ -47,6 +58,8 @@ function mintCert(name) {
 async function wsServer(onConn, { tlsCreds } = {}) {
   const srv = tlsCreds ? https.createServer(tlsCreds) : http.createServer();
   srv.on('upgrade', (req, socket, head) => {
+    upgraded.add(socket);
+    socket.once('close', () => upgraded.delete(socket));
     const conn = acceptUpgrade(req, socket, head);
     if (conn) onConn(conn, req);
   });
@@ -124,6 +137,23 @@ test('the parser refuses protocol violations with the right close code', () => {
   // Over the bound: refused from the header alone, before the payload arrives.
   const big = encodeFrame(OPCODE.BINARY, Buffer.alloc(2048));
   assert.equal(code(() => createFrameParser({ expectMasked: false, maxMessageBytes: 1024 }).push(big.subarray(0, 4))), 1009);
+  // A length in a wider field than it needs (§5.2).
+  assert.equal(code(() => createFrameParser({ expectMasked: false }).push(Buffer.from([0x82, 126, 0, 1, 0x61]))), 1002);
+  assert.equal(code(() => createFrameParser({ expectMasked: false }).push(Buffer.from([0x82, 127, 0, 0, 0, 0, 0, 0, 0, 200]))), 1002);
+  // Text that is not UTF-8, whole or once its fragments are joined; a
+  // character split across fragments is fine.
+  assert.equal(code(() => createFrameParser({ expectMasked: false }).push(encodeFrame(OPCODE.TEXT, Buffer.from([0xff, 0xfe])))), 1007);
+  const euro = Buffer.from('€');
+  const a = encodeFrame(OPCODE.TEXT, euro.subarray(0, 1));
+  a[0] &= 0x7f;
+  assert.equal(createFrameParser({ expectMasked: false }).push(Buffer.concat([a, encodeFrame(OPCODE.CONTINUATION, euro.subarray(1))]))[0].data.toString(), '€');
+  assert.equal(code(() => createFrameParser({ expectMasked: false }).push(Buffer.concat([a, encodeFrame(OPCODE.CONTINUATION, Buffer.from('x'))]))), 1007);
+  // More fragments than one message may arrive in, even empty ones.
+  const open = encodeFrame(OPCODE.BINARY, Buffer.alloc(0));
+  open[0] &= 0x7f;
+  const empty = encodeFrame(OPCODE.CONTINUATION, Buffer.alloc(0));
+  empty[0] &= 0x7f;
+  assert.equal(code(() => createFrameParser({ expectMasked: false }).push(Buffer.concat([open, ...Array(2000).fill(empty)]))), 1009);
   // Plain HTTP spoken at a WebSocket endpoint is not a frame.
   assert.equal(code(() => createFrameParser({ expectMasked: true }).push(Buffer.from('GET / HTTP/1.1\r\n'))), 1002);
 });
@@ -213,11 +243,15 @@ test('wsConnect without a tunnel port fails before any socket is opened', async 
   await assert.rejects(wsConnect({ port: 0, path: '/x' }), (e) => e.code === 'NO_TUNNEL');
 });
 
-test('a pinned connection opens only when the served key is the pinned one', async () => {
+test('a pinned connection opens only when the served key is the pinned one', { skip: !haveOpenssl() && 'openssl not available' }, async () => {
   const good = mintCert('good');
   const other = mintCert('other');
-  const pin = spkiSha256Hex(new X509Certificate(good.cert));
-  const otherPin = spkiSha256Hex(new X509Certificate(other.cert));
+  // The pin as an attestation states it, computed here and not by the code
+  // under test: SHA-256 over the DER SubjectPublicKeyInfo.
+  const spkiPin = (pem) => createHash('sha256').update(new X509Certificate(pem).publicKey.export({ type: 'spki', format: 'der' })).digest('hex');
+  const pin = spkiPin(good.cert);
+  const otherPin = spkiPin(other.cert);
+  assert.equal(spkiSha256Hex(new X509Certificate(good.cert)), pin);
   assert.notEqual(pin, otherPin);
 
   let handshakes = 0;

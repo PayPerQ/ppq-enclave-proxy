@@ -100,7 +100,7 @@ function harness({ recipient = null, limits = {}, control: controlOpt, deepgramF
       return { conn: tinfoil, bundle: BUNDLE, tlsPublicKey: PIN };
     },
     onEnd: (s) => ended.push(s),
-    limits: { meterFlushMs: 5, finalizeTimeoutMs: 30, authTimeoutMs: 1000, idleTimeoutMs: 1000, providerReadyTimeoutMs: 40, ...limits },
+    limits: { meterFlushMs: 5, finalizeTimeoutMs: 300, deepgramKeepAliveMs: 60_000, authTimeoutMs: 1000, idleTimeoutMs: 1000, providerReadyTimeoutMs: 40, ...limits },
   });
   return { session, client, control, deepgram, tinfoil, calls, ended };
 }
@@ -194,9 +194,12 @@ test('Deepgram messages map to the client protocol', () => {
     send: [{ type: 'transcript', text: 'hello', is_final: false, confidence: 0.9, words: [{ word: 'hello' }] }],
     finalizes: false,
   });
-  assert.equal(mapDeepgramMessage(results({ is_final: true })).finalizes, true);
-  // An empty final still completes a pending finalize, and sends nothing.
-  assert.deepEqual(mapDeepgramMessage({ type: 'Results', is_final: true, channel: { alternatives: [{ transcript: '' }] } }), { send: [], finalizes: true });
+  // An ordinary final segment is relayed and acknowledges nothing: it may
+  // have been in flight before the flush was asked for.
+  assert.equal(mapDeepgramMessage(results({ is_final: true })).finalizes, false);
+  assert.equal(mapDeepgramMessage(results({ is_final: true, from_finalize: true })).finalizes, true);
+  // An empty flush result still completes a pending finalize, and sends nothing.
+  assert.deepEqual(mapDeepgramMessage({ type: 'Results', is_final: true, from_finalize: true, channel: { alternatives: [{ transcript: '' }] } }), { send: [], finalizes: true });
   assert.deepEqual(mapDeepgramMessage({ type: 'SpeechStarted' }).send, [{ type: 'speech_started' }]);
   assert.deepEqual(mapDeepgramMessage({ type: 'UtteranceEnd' }).send, [{ type: 'speech_ended' }]);
   assert.deepEqual(mapDeepgramMessage({ type: 'Metadata' }), { send: [], finalizes: true });
@@ -367,7 +370,10 @@ test('Deepgram session: horse-power gets the auth and byte counts, the provider 
   await settle();
   assert.deepEqual(h.deepgram.sent, [{ type: 'Finalize' }]);
   assert.notEqual(h.client.sent.at(-1).type, 'finalized');
-  h.deepgram.receive({ type: 'Results', is_final: true, channel: { alternatives: [{ transcript: 'hi there', confidence: 0.9 }] } });
+  // A final segment that was already on its way is relayed, not taken as the flush.
+  h.deepgram.receive({ type: 'Results', is_final: true, channel: { alternatives: [{ transcript: 'hi', confidence: 0.9 }] } });
+  assert.equal(h.client.sent.at(-1).type, 'transcript');
+  h.deepgram.receive({ type: 'Results', is_final: true, from_finalize: true, channel: { alternatives: [{ transcript: 'there', confidence: 0.9 }] } });
   assert.deepEqual(types(h.client).slice(-2), ['transcript', 'finalized']);
 
   h.client.receive({ type: 'audio', data: pcm(800) });
@@ -513,7 +519,7 @@ test('a finalize the provider never answers is confirmed after the bound; with n
   h.client.receive({ type: 'finalize' });
   await settle();
   assert.notEqual(h.client.sent.at(-1).type, 'finalized');
-  await tick(60);
+  await tick(400);
   assert.equal(h.client.sent.at(-1).type, 'finalized');
   // The provider went away: the client is told, and a later finalize does not wait.
   h.deepgram.drop();
@@ -602,11 +608,14 @@ test('sealed session: the hello is answered under the attested key, and nothing 
   await settle();
   assert.equal(h.client.sent.length, 1);
   // Only the holder of the enclave's private key can have produced this.
-  assert.deepEqual(c.open(h.client.sent[0]), { type: 'hello_ack', v: 1 });
+  const ack = c.open(h.client.sent[0]);
+  assert.deepEqual({ type: ack.type, v: ack.v }, { type: 'hello_ack', v: 1 });
+  assert.match(ack.n, /^[0-9a-f]{32}$/);
 
-  h.client.receive(c.seal({ type: 'auth', api_key: 'sk-sealed', provider: 'tinfoil' }));
+  h.client.receive(c.seal({ type: 'auth', api_key: 'sk-sealed', provider: 'tinfoil', n: ack.n }));
   await settle();
   assert.equal(h.control.sent[0].api_key, 'sk-sealed');
+  assert.equal(h.control.sent[0].n, undefined);
   h.control.receive({ type: 'auth_result', success: true, metered: true, upstream: { provider: 'tinfoil', model: TINFOIL_STT_MODEL } });
   await settle();
   h.tinfoil.receive({ type: 'session.created' });
@@ -633,6 +642,60 @@ test('sealed session: the hello is answered under the attested key, and nothing 
   assert.deepEqual(c.open(h.client.sent.at(-1)), { type: 'error', message: 'Sealed session violated' });
   assert.equal(h.client.isOpen(), false);
   assert.equal(h.ended[0].sealed, true);
+});
+
+test('sealed session: a recorded hello and auth, replayed on a new connection, are refused', async () => {
+  const recipient = await EhbpRecipient.generate();
+  const c = await sealedClient(recipient);
+  const first = harness({ recipient });
+  first.client.receive({ type: 'hello', v: 1, enc: c.enc });
+  await settle();
+  const auth = c.seal({ type: 'auth', api_key: 'sk-sealed', n: c.open(first.client.sent[0]).n });
+  first.client.receive(auth);
+  await settle();
+  assert.equal(first.control.sent[0].api_key, 'sk-sealed');
+
+  // The same bytes again: the same keys and counters, so the frame opens,
+  // but it names the first connection's nonce.
+  const replay = harness({ recipient });
+  replay.client.receive({ type: 'hello', v: 1, enc: c.enc });
+  await settle();
+  replay.client.receive(auth);
+  await settle();
+  assert.equal(replay.client.isOpen(), false);
+  assert.ok(!replay.control.sent.some((m) => m.type === 'auth'));
+  // And an auth with no nonce at all.
+  const bare = harness({ recipient });
+  const c2 = await sealedClient(recipient);
+  bare.client.receive({ type: 'hello', v: 1, enc: c2.enc });
+  await settle();
+  bare.client.receive(c2.seal({ type: 'auth', api_key: 'sk-sealed' }));
+  await settle();
+  assert.equal(bare.client.isOpen(), false);
+  assert.ok(!bare.control.sent.some((m) => m.type === 'auth'));
+});
+
+test('a metered answer that names no provider is not taken as confirmation', async () => {
+  const h = harness();
+  h.client.receive({ type: 'auth', api_key: 'sk-test' });
+  await settle();
+  h.control.receive({ type: 'auth_result', success: true, metered: true });
+  await settle();
+  assert.equal(h.client.isOpen(), false);
+  assert.ok(!h.client.sent.some((m) => m.type === 'ready'));
+});
+
+test('Deepgram is sent a KeepAlive while the session is open and none after', async () => {
+  const h = harness({ limits: { deepgramKeepAliveMs: 15 } });
+  await ready(h);
+  await tick(50);
+  const n = h.deepgram.sent.filter((m) => m.type === 'KeepAlive').length;
+  assert.ok(n >= 1);
+  h.client.receive({ type: 'close' });
+  await settle();
+  const after = h.deepgram.sent.filter((m) => m.type === 'KeepAlive').length;
+  await tick(50);
+  assert.equal(h.deepgram.sent.filter((m) => m.type === 'KeepAlive').length, after);
 });
 
 test('sealed session: a frame that does not authenticate ends the session', async () => {
@@ -708,4 +771,36 @@ test('a client that hangs up mid-connect leaves no provider socket behind', asyn
   assert.equal(h.control.isOpen(), false);
   assert.equal(h.ended.length, 1);
   assert.equal(h.ended[0].reason, 'client_gone');
+});
+
+test('an attestation refresh that began before an invalidate neither answers a later get nor refills the cache', async () => {
+  const { createTinfoilAttestor } = await import('../src/tinfoil.mjs');
+  const gates = [];
+  let fetched = 0;
+  const attestor = createTinfoilAttestor({
+    enclaveHost: 'router.test',
+    atcPort: 1,
+    fetchBundle: () => new Promise((resolve) => gates.push(() => resolve({ id: ++fetched }))),
+    verify: async (bundle) => ({ hpkePublicKeyHex: 'aa', measurement: 'm'.repeat(32), tlsPublicKeyFingerprint: `pin-${bundle.id}`, bundle }),
+  });
+  const stale = attestor.get();
+  attestor.invalidate();
+  const fresh = attestor.get();
+  gates[0]();
+  assert.equal((await stale).tlsPublicKeyFingerprint, 'pin-1');
+  gates[1]();
+  assert.equal((await fresh).tlsPublicKeyFingerprint, 'pin-2');
+  // The cache holds the one fetched after the invalidate.
+  assert.equal((await attestor.get()).tlsPublicKeyFingerprint, 'pin-2');
+  assert.equal(gates.length, 2);
+});
+
+test('audio accepted before the client hangs up is still forwarded and metered', async () => {
+  const h = harness();
+  await ready(h);
+  h.client.receive({ type: 'audio', data: pcm(1600) });
+  h.client.drop();
+  await settle();
+  assert.equal(h.ended[0].audio_bytes, 1600);
+  assert.equal(h.control.sent.filter((m) => m.type === 'meter').reduce((n, m) => n + m.bytes, 0), 1600);
 });

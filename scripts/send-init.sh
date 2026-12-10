@@ -15,9 +15,11 @@
 #        horse-power instead of serving (api.ppq.ai on the enclave). Empty
 #        keeps unknown routes at 404.
 #      TRANSCRIBE_IN_ENCLAVE (optional) — "1" serves /ws/transcribe inside the
-#        enclave (enclave/src/transcribe.mjs) instead of proxying it. Needs
-#        PASSTHROUGH_HOST, and a horse-power that takes the metered control
-#        session; anything else leaves the route proxied.
+#        enclave (enclave/src/transcribe.mjs) instead of proxying it. Takes
+#        effect only with PASSTHROUGH_HOST and ENCLAVE_SETTLE_SECRET set;
+#        without either the route stays proxied. Once it is in effect there
+#        is no falling back: a horse-power that does not take the metered
+#        control session means every session is refused, not proxied.
 #      ENCLAVE_CID (default 16)
 #      ACME_STORE_KEY_ID (optional) — CMK for the sealed certificate store
 #        (#83). Absent leaves the store inert: the enclave runs no seal/unseal

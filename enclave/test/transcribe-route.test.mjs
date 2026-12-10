@@ -98,7 +98,7 @@ before(async () => {
       }
       const msg = parse(data);
       deepgram.text.push(msg);
-      if (msg?.type === 'Finalize') conn.sendText(JSON.stringify({ type: 'Results', is_final: true, channel: { alternatives: [{ transcript: 'spoken words.', confidence: 0.95 }] } }));
+      if (msg?.type === 'Finalize') conn.sendText(JSON.stringify({ type: 'Results', is_final: true, from_finalize: true, channel: { alternatives: [{ transcript: 'spoken words.', confidence: 0.95 }] } }));
     });
   });
 
@@ -331,8 +331,9 @@ test('Tinfoil, sealed: pinned to the attested key, the attestation handed to the
   const waitSealed = (type) => waitFor(() => client.messages.map((_, i) => open(i)).find((m) => m?.type === type), `a sealed ${type}`);
 
   client.send({ type: 'hello', v: 1, enc: c.enc });
-  assert.deepEqual(await waitSealed('hello_ack'), { type: 'hello_ack', v: 1 });
-  client.send(c.seal({ type: 'auth', api_key: 'sk-private', provider: 'tinfoil', model: TINFOIL_STT_MODEL }));
+  const ack = await waitSealed('hello_ack');
+  assert.match(ack.n, /^[0-9a-f]{32}$/);
+  client.send(c.seal({ type: 'auth', api_key: 'sk-private', provider: 'tinfoil', model: TINFOIL_STT_MODEL, n: ack.n }));
   const ready = await waitSealed('ready');
   // The bundle the enclave verified and the key it pinned: the served one.
   assert.equal(ready.tinfoil.tls_public_key, env.servedPin);

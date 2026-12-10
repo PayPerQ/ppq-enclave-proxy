@@ -469,10 +469,15 @@ export function createTinfoilAttestor({
   let current = null; // { hpkePublicKeyHex, measurement, verifiedAt }
   let inflight = null;
   let lastError = null;
+  // Bumped by invalidate(): a refresh that began before it must neither
+  // satisfy a get() made after it nor repopulate the cache it emptied.
+  let generation = 0;
 
   async function refresh() {
+    const gen = generation;
     const bundle = await fetchBundle({ atcPort, enclaveHost, configRepo });
     const v = await verify(bundle, { enclaveHost, configRepo });
+    if (gen !== generation) return { ...v, verifiedAt: now() };
     current = { ...v, verifiedAt: now() };
     lastError = null;
     log(`tinfoil attestation verified for ${enclaveHost} (measurement ${current.measurement.slice(0, 16)}...)`);
@@ -483,20 +488,23 @@ export function createTinfoilAttestor({
     async get() {
       if (current && now() - current.verifiedAt < ttlMs) return current;
       if (!inflight) {
-        inflight = refresh()
+        const mine = refresh()
           .catch((e) => {
             lastError = e?.message || String(e);
             log(`tinfoil attestation FAILED: ${lastError}`);
             throw e;
           })
           .finally(() => {
-            inflight = null;
+            if (inflight === mine) inflight = null;
           });
+        inflight = mine;
       }
       return inflight;
     },
     invalidate() {
       current = null;
+      inflight = null;
+      generation += 1;
     },
     state() {
       return {

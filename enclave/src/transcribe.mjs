@@ -54,7 +54,7 @@
  * This module holds the pure parts and the session state machine, with every
  * connection injected. server.mjs owns the wiring (tunnels, keys, attestor).
  */
-import { createCipheriv, createDecipheriv } from 'node:crypto';
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { canonicalPath } from './passthrough.mjs';
 
 export const TRANSCRIBE_PATH = '/ws/transcribe';
@@ -90,6 +90,8 @@ export const DEFAULTS = Object.freeze({
   finalizeTimeoutMs: 2_000,
   /** Tinfoil's `session.created` must arrive within this of the socket opening. */
   providerReadyTimeoutMs: 10_000,
+  /** Deepgram's KeepAlive cadence (it asks for one every 3 to 5 s of silence). */
+  deepgramKeepAliveMs: 4_000,
 });
 
 const MODEL_RE = /^[\w.:-]{1,64}$/;
@@ -284,7 +286,9 @@ export function mapDeepgramMessage(msg) {
         ...(Array.isArray(alt.words) ? { words: alt.words } : {}),
       });
     }
-    if (msg.is_final === true) out.finalizes = true;
+    // Only the answer to our Finalize acknowledges it: an ordinary final
+    // segment may already have been on its way when the flush was asked for.
+    if (msg.from_finalize === true) out.finalizes = true;
   } else if (msg.type === 'SpeechStarted') {
     out.send.push({ type: 'speech_started' });
   } else if (msg.type === 'UtteranceEnd') {
@@ -366,6 +370,8 @@ export function createTranscriptionSession({
   let phase = 'new'; // new | authing | authed
   let sealed = null;
   let helloSeen = false;
+  let sealNonce = null;
+  let keepAliveTimer = null;
   let control = null;
   let providerKind = null;
   let provider = null; // { conn, ready }
@@ -401,8 +407,8 @@ export function createTranscriptionSession({
     }
     while (pendingMeter > 0 && control?.isOpen()) {
       const bytes = Math.min(pendingMeter, MAX_METER_BYTES);
+      if (!control.sendText(JSON.stringify({ type: 'meter', bytes }))) break;
       pendingMeter -= bytes;
-      control.sendText(JSON.stringify({ type: 'meter', bytes }));
     }
   }
 
@@ -431,6 +437,7 @@ export function createTranscriptionSession({
     flushMeter();
     ended = true;
     for (const t of [authTimer, idleTimer, meterTimer, finalizeTimer, providerReadyTimer]) if (t) clearTimeout(t);
+    if (keepAliveTimer) clearInterval(keepAliveTimer);
     if (control?.isOpen()) {
       control.sendText(JSON.stringify({ type: 'close' }));
       control.close();
@@ -486,7 +493,7 @@ export function createTranscriptionSession({
       // Fail closed on a horse-power that did not take the session as metered:
       // it has opened its own provider connection and will bill none of what
       // this enclave serves.
-      if (msg.metered !== true || parseProvider(msg.upstream?.provider) !== providerKind) {
+      if (msg.metered !== true || msg.upstream?.provider !== providerKind) {
         log('transcribe: horse-power did not confirm a metered session');
         return fail('not_metered', 'Transcription service error');
       }
@@ -537,7 +544,10 @@ export function createTranscriptionSession({
             if (r.created && !provider.ready) {
               clearTimeout(providerReadyTimer);
               providerReadyTimer = null;
-              for (const m of tinfoil.handshake()) conn.sendText(JSON.stringify(m));
+              // Every one, in order; `ready` only if the router was given all of them.
+              if (!tinfoil.handshake().every((m) => conn.sendText(JSON.stringify(m)))) {
+                return fail('provider_unreachable', 'Private transcription service unavailable');
+              }
               provider.ready = true;
               // The attestation this socket is pinned to, for a client that
               // wants to check it against its own verifier.
@@ -560,6 +570,13 @@ export function createTranscriptionSession({
       .then((conn) => {
         if (ended) return conn.terminate();
         provider = { conn, ready: true };
+        // Deepgram closes a socket that carries neither audio nor this for
+        // about ten seconds; a recording may pause for longer.
+        keepAliveTimer = setInterval(() => {
+          if (conn.isOpen()) conn.sendText('{"type":"KeepAlive"}');
+        }, lim.deepgramKeepAliveMs);
+        keepAliveTimer.unref?.();
+        conn.on('close', () => clearInterval(keepAliveTimer));
         wireProvider(conn, (msg) => {
           const r = mapDeepgramMessage(msg);
           for (const m of r.send) send(m);
@@ -642,11 +659,18 @@ export function createTranscriptionSession({
       } catch {
         return fail('seal_failed', 'Sealed session could not be established', { code: 'seal_failed' });
       }
-      return send({ type: 'hello_ack', v: SEAL_VERSION });
+      // Fresh per connection and echoed in the sealed `auth`: a recorded
+      // hello and its frames, replayed on a new connection, derive the same
+      // keys but cannot name this nonce.
+      sealNonce = randomBytes(16).toString('hex');
+      return send({ type: 'hello_ack', v: SEAL_VERSION, n: sealNonce });
     }
     if (!msg) return send({ type: 'error', message: 'Invalid message format' });
 
     if (phase !== 'authed') {
+      if (msg.type === 'auth' && sealed && phase === 'new' && msg.n !== sealNonce) {
+        return fail('seal_replay', 'Sealed session violated');
+      }
       if (msg.type === 'auth') return onAuth(msg);
       if (phase === 'authing') return; // frames racing the auth answer
       return fail('unauthenticated', 'Authentication required');
@@ -671,7 +695,12 @@ export function createTranscriptionSession({
     queue = queue.then(() => onClientMessage(data, isBinary)).catch(() => fail('internal', 'Transcription service error'));
   });
   client.on('ping', touch);
-  client.on('close', () => end('client_gone'));
+  // Behind whatever was accepted before it: audio that arrived in the same
+  // read as the Close is still forwarded and metered. (Deadlines and failures
+  // call end() directly and do not wait on the queue.)
+  client.on('close', () => {
+    queue = queue.then(() => end('client_gone'), () => end('client_gone'));
+  });
 
   return { end, state: () => ({ phase, ended, sealed: Boolean(sealed), provider: providerKind, audio_bytes: audioBytes }) };
 }

@@ -26,6 +26,7 @@
  *    is the one named (how Tinfoil's realtime endpoint is bound to its
  *    attestation; EHBP has nothing for a WebSocket).
  */
+import { isUtf8 } from 'node:buffer';
 import { createHash, randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import net from 'node:net';
@@ -43,6 +44,8 @@ export const MAX_BUFFERED_BYTES = 4 * 1024 * 1024;
 export const CLOSE_TIMEOUT_MS = 2_000;
 /** The handshake response is read up to this; a peer that sends more headers than this is not a WebSocket server. */
 export const MAX_HANDSHAKE_BYTES = 16 * 1024;
+/** Frames one message may arrive in. */
+export const MAX_FRAGMENTS = 1024;
 export const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
 
 /** `Sec-WebSocket-Accept` for a `Sec-WebSocket-Key` (RFC 6455 §4.2.2). */
@@ -143,7 +146,13 @@ class ProtocolError extends Error {
  */
 export function createFrameParser({ expectMasked, maxMessageBytes = DEFAULT_MAX_MESSAGE_BYTES } = {}) {
   let buf = Buffer.alloc(0);
-  let fragments = null; // { opcode, chunks, bytes }
+  let fragments = null; // { opcode, chunks, bytes, count }
+
+  // §5.6: a text message is UTF-8 as a whole (a character may span fragments).
+  function complete(opcode, data) {
+    if (opcode === OPCODE.TEXT && !isUtf8(data)) throw new ProtocolError('text is not UTF-8', 1007);
+    return { opcode, data };
+  }
 
   function push(chunk) {
     buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
@@ -162,6 +171,8 @@ export function createFrameParser({ expectMasked, maxMessageBytes = DEFAULT_MAX_
       if (len === 126) {
         if (buf.length < 4) break;
         len = buf.readUInt16BE(2);
+        // §5.2: the minimal encoding, always.
+        if (len < 126) throw new ProtocolError('non-minimal length');
         offset = 4;
       } else if (len === 127) {
         if (buf.length < 10) break;
@@ -170,6 +181,7 @@ export function createFrameParser({ expectMasked, maxMessageBytes = DEFAULT_MAX_
         // Anything with the high word set is over every bound here.
         if (hi !== 0) throw new ProtocolError('message too large', 1009);
         len = lo;
+        if (len < 65536) throw new ProtocolError('non-minimal length');
         offset = 10;
       }
       const isControl = (opcode & 0x8) !== 0;
@@ -200,17 +212,21 @@ export function createFrameParser({ expectMasked, maxMessageBytes = DEFAULT_MAX_
         if (!fragments) throw new ProtocolError('continuation without a message');
         fragments.bytes += data.length;
         if (fragments.bytes > maxMessageBytes) throw new ProtocolError('message too large', 1009);
-        fragments.chunks.push(data);
+        // An empty fragment adds nothing to the message and is not kept; the
+        // count is bounded too, so bookkeeping cannot outgrow the payload budget.
+        fragments.count += 1;
+        if (fragments.count > MAX_FRAGMENTS) throw new ProtocolError('message too fragmented', 1009);
+        if (data.length) fragments.chunks.push(data);
         if (fin) {
-          out.push({ opcode: fragments.opcode, data: Buffer.concat(fragments.chunks) });
+          out.push(complete(fragments.opcode, Buffer.concat(fragments.chunks)));
           fragments = null;
         }
         continue;
       }
       if (opcode !== OPCODE.TEXT && opcode !== OPCODE.BINARY) throw new ProtocolError('unknown opcode');
       if (fragments) throw new ProtocolError('new message inside a fragmented one');
-      if (fin) out.push({ opcode, data });
-      else fragments = { opcode, chunks: [data], bytes: data.length };
+      if (fin) out.push(complete(opcode, data));
+      else fragments = { opcode, chunks: data.length ? [data] : [], bytes: data.length, count: 1 };
     }
     return out;
   }
@@ -253,8 +269,14 @@ export function createWsConnection(socket, { role, head, maxMessageBytes = DEFAU
     if (state === 'closed') return;
     state = 'closed';
     if (closeTimer) clearTimeout(closeTimer);
-    if (graceful && socket.writable) socket.destroySoon();
-    else socket.destroy();
+    if (graceful && socket.writable) {
+      socket.destroySoon();
+      // destroySoon waits for the peer to read. One that never does must not
+      // keep the socket after its session is gone.
+      const hard = setTimeout(() => socket.destroy(), closeTimeoutMs);
+      hard.unref?.();
+      socket.once('close', () => clearTimeout(hard));
+    } else socket.destroy();
     emit('close', code, clean);
   }
 
@@ -298,6 +320,14 @@ export function createWsConnection(socket, { role, head, maxMessageBytes = DEFAU
       } else if (f.opcode === OPCODE.PONG) {
         emit('pong');
       } else if (f.opcode === OPCODE.CLOSE) {
+        // §5.5.1 / §7.4: empty, or a sendable status and a UTF-8 reason.
+        if (f.data.length === 1) return fail(new ProtocolError('bad close payload'));
+        if (f.data.length >= 2) {
+          const c = f.data.readUInt16BE(0);
+          const sendable = (c >= 1000 && c <= 1003) || (c >= 1007 && c <= 1014) || (c >= 3000 && c <= 4999);
+          if (!sendable) return fail(new ProtocolError('bad close status'));
+          if (!isUtf8(f.data.subarray(2))) return fail(new ProtocolError('close reason is not UTF-8', 1007));
+        }
         const code = f.data.length >= 2 ? f.data.readUInt16BE(0) : 1005;
         // Echo unless this is the answer to a close we sent.
         if (state === 'open') sendClose(f.data.length >= 2 ? code : 1000);
@@ -443,6 +473,9 @@ export function wsConnect({
         if (buf.length > MAX_HANDSHAKE_BYTES) done(connectError('handshake response too large', { code: 'HANDSHAKE' }));
         return;
       }
+      // The same bound when the terminator came in this read; what follows it
+      // is not header and is not counted.
+      if (end + 4 > MAX_HANDSHAKE_BYTES) return done(connectError('handshake response too large', { code: 'HANDSHAKE' }));
       const lines = buf.subarray(0, end).toString('latin1').split('\r\n');
       const head = buf.subarray(end + 4);
       const status = Number((/^HTTP\/1\.1 (\d{3})/.exec(lines[0]) || [])[1] || 0);
@@ -455,8 +488,18 @@ export function wsConnect({
       if (resHeaders['sec-websocket-accept'] !== acceptKeyFor(key)) {
         return done(connectError('bad Sec-WebSocket-Accept', { code: 'HANDSHAKE' }));
       }
-      // We offered no extension; a server that names one is not speaking the
-      // protocol this parser reads.
+      // §4.1: the rest of what makes a 101 a WebSocket handshake.
+      if (
+        (resHeaders.upgrade || '').toLowerCase() !== 'websocket' ||
+        !(resHeaders.connection || '').toLowerCase().split(',').some((t) => t.trim() === 'upgrade')
+      ) {
+        return done(connectError('not a WebSocket upgrade', { code: 'HANDSHAKE' }));
+      }
+      // We offered no extension and no subprotocol; a server that names one
+      // is not speaking the protocol this parser reads.
+      if (resHeaders['sec-websocket-protocol']) {
+        return done(connectError('server selected a subprotocol', { code: 'HANDSHAKE' }));
+      }
       if (resHeaders['sec-websocket-extensions']) {
         return done(connectError('server negotiated an extension', { code: 'HANDSHAKE' }));
       }

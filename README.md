@@ -1261,7 +1261,11 @@ session to the enclave's attested HPKE key instead:
    `{"type":"sealed","d":"<base64 of ciphertext and tag>"}`: AES-256-GCM, no
    AAD, nonce = four zero bytes then an 8-byte big-endian counter that starts
    at 0 for each direction. The first sealed message from the enclave is
-   `{"type":"hello_ack","v":1}`.
+   `{"type":"hello_ack","v":1,"n":"<32 hex chars>"}`.
+5. `n` is fresh for each connection, and the client's sealed `auth` must
+   carry it back as `"n"`. A recorded `hello` and the frames after it derive
+   the same keys on a new connection, but cannot name that connection's `n`,
+   so a replay is refused before anything reaches horse-power.
 
 After a `hello` there is no way back to plain messages: one that is not
 sealed, or does not open, ends the session. Only the enclave that holds the
