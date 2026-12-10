@@ -87,6 +87,7 @@ function harness({ recipient = null, limits = {}, control: controlOpt, deepgramF
     connectControl: async () => {
       calls.control += 1;
       if (controlOpt === 'unreachable') throw Object.assign(new Error('x'), { code: 'CONNECT' });
+      if (controlOpt === 'stalled') return new Promise(() => {});
       return control;
     },
     connectDeepgram: async (a) => {
@@ -100,7 +101,10 @@ function harness({ recipient = null, limits = {}, control: controlOpt, deepgramF
       return { conn: tinfoil, bundle: BUNDLE, tlsPublicKey: PIN };
     },
     onEnd: (s) => ended.push(s),
-    limits: { meterFlushMs: 5, finalizeTimeoutMs: 300, deepgramKeepAliveMs: 60_000, authTimeoutMs: 1000, idleTimeoutMs: 1000, providerReadyTimeoutMs: 40, ...limits },
+    // The finalize bound is far beyond any test's lifetime, so "not finalized
+    // yet" never depends on how fast the loop turns; the one test of the bound
+    // itself sets a short one and waits for its effect.
+    limits: { meterFlushMs: 5, finalizeTimeoutMs: 60_000, deepgramKeepAliveMs: 60_000, authTimeoutMs: 1000, idleTimeoutMs: 1000, providerReadyTimeoutMs: 40, ...limits },
   });
   return { session, client, control, deepgram, tinfoil, calls, ended };
 }
@@ -514,13 +518,13 @@ test('a provider that cannot be reached ends the session, and what was not sent 
 });
 
 test('a finalize the provider never answers is confirmed after the bound; with no provider, at once', async () => {
-  const h = harness();
+  const h = harness({ limits: { finalizeTimeoutMs: 30 } });
   await ready(h);
   h.client.receive({ type: 'finalize' });
-  await settle();
-  assert.notEqual(h.client.sent.at(-1).type, 'finalized');
-  await tick(400);
+  // The provider says nothing; only the bound can produce this.
+  for (let i = 0; i < 200 && h.client.sent.at(-1).type !== 'finalized'; i++) await tick(10);
   assert.equal(h.client.sent.at(-1).type, 'finalized');
+  assert.deepEqual(h.deepgram.sent.filter((m) => m.type !== 'KeepAlive'), [{ type: 'Finalize' }]);
   // The provider went away: the client is told, and a later finalize does not wait.
   h.deepgram.drop();
   await settle();
@@ -803,4 +807,13 @@ test('audio accepted before the client hangs up is still forwarded and metered',
   await settle();
   assert.equal(h.ended[0].audio_bytes, 1600);
   assert.equal(h.control.sent.filter((m) => m.type === 'meter').reduce((n, m) => n + m.bytes, 0), 1600);
+});
+
+test('a client that outruns a stalled horse-power handshake is ended, not buffered', async () => {
+  const h = harness({ control: 'stalled', limits: { maxQueuedBytes: 4096 } });
+  h.client.receive({ type: 'auth', api_key: 'sk-test' });
+  for (let i = 0; i < 4; i++) h.client.receive({ type: 'audio', data: pcm(1200) });
+  await settle();
+  assert.equal(h.client.isOpen(), false);
+  assert.equal(h.ended[0].reason, 'queue_overflow');
 });

@@ -92,6 +92,8 @@ export const DEFAULTS = Object.freeze({
   providerReadyTimeoutMs: 10_000,
   /** Deepgram's KeepAlive cadence (it asks for one every 3 to 5 s of silence). */
   deepgramKeepAliveMs: 4_000,
+  /** Client message bytes accepted but not yet processed. */
+  maxQueuedBytes: 2 * 1024 * 1024,
 });
 
 const MODEL_RE = /^[\w.:-]{1,64}$/;
@@ -569,6 +571,8 @@ export function createTranscriptionSession({
     connectDeepgram({ model: safeModel(model, DEEPGRAM_DEFAULT_MODEL) })
       .then((conn) => {
         if (ended) return conn.terminate();
+        // A peer that closed right behind its 101 is not a provider to be ready on.
+        if (!conn.isOpen()) return fail('provider_unreachable', 'Transcription service error');
         provider = { conn, ready: true };
         // Deepgram closes a socket that carries neither audio nor this for
         // about ten seconds; a recording may pause for longer.
@@ -691,8 +695,20 @@ export function createTranscriptionSession({
     }
   }
 
+  // What is waiting behind a slow step (horse-power's handshake, a seal) is
+  // held in memory, so it is bounded: a client that outruns the session by
+  // more than this is ended, not buffered.
+  let queuedBytes = 0;
   client.on('message', (data, isBinary) => {
-    queue = queue.then(() => onClientMessage(data, isBinary)).catch(() => fail('internal', 'Transcription service error'));
+    if (ended) return;
+    queuedBytes += data.length;
+    if (queuedBytes > lim.maxQueuedBytes) return fail('queue_overflow', 'Transcription service error');
+    queue = queue
+      .then(() => onClientMessage(data, isBinary))
+      .catch(() => fail('internal', 'Transcription service error'))
+      .finally(() => {
+        queuedBytes -= data.length;
+      });
   });
   client.on('ping', touch);
   // Behind whatever was accepted before it: audio that arrived in the same
