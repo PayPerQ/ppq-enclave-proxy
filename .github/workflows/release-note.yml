@@ -1,0 +1,49 @@
+name: Release note
+
+# Every pull request that changes enclave code carries a release note in
+# release-notes/pending/; the Enclave release workflow turns the pending notes
+# into the release's PUBLISHED_PCR.md entry. This check is what makes that
+# happen: a required check on main, so the merge button stays disabled until
+# the note is there and valid. It also refuses hand edits of the published
+# record (the release writes it) unless the PR carries `manual-record-edit`.
+#
+# It runs on EVERY pull request, with no paths filter, and passes at once when
+# no enclave code changed: a required check that skipped a pull request would
+# leave it waiting forever. It reads only the pull request's own files: no
+# secrets, nothing a fork's pull request could misuse.
+#
+# The same code runs locally: node scripts/release-note.mjs check
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+jobs:
+  release-note:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out the pull request
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # The diff is taken from where the branch left main.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Unit-test the release-note script
+        run: node --test scripts/release-note.test.mjs
+
+      - name: Check the release note
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          MANUAL_RECORD_EDIT: ${{ contains(github.event.pull_request.labels.*.name, 'manual-record-edit') }}
+        run: |
+          set -euo pipefail
+          if [ "$MANUAL_RECORD_EDIT" = true ]; then
+            node scripts/release-note.mjs check --base "$BASE" --head "$HEAD" --allow-record-edit
+          else
+            node scripts/release-note.mjs check --base "$BASE" --head "$HEAD"
+          fi

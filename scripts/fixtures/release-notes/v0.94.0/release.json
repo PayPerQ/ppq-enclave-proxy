@@ -1,0 +1,42 @@
+{
+ "record": {
+  "current": {
+   "version": "v0.93.0",
+   "source_commit": "cc3d271",
+   "pcr0": "fa3087e5637a43c5ab9958cbb43e599d3fcef5ed7468227544bb52668402d4da106f3ebf6d432e8ead97836620fc2778",
+   "pcr1": "4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493",
+   "pcr2": "821daf58c0bfbcef50aa8e7250d93bd7ecb7aa0723ae57214f9f37ab259bad0868eae4934a6cd7b2da9d90f794d2ff54"
+  }
+ },
+ "items": [
+  {
+   "ref": "#535",
+   "measured": true,
+   "notes": [
+    "pr-535.md"
+   ]
+  },
+  {
+   "ref": "#540",
+   "measured": true,
+   "notes": [
+    "pr-540.md"
+   ]
+  }
+ ],
+ "source": "80f9eee",
+ "pcr": {
+  "PCR0": "e12cb545a890e4535042e27b4c9e5f8e08ee47fe3a1d7ecfdb1a768cc66cb869553cb96df3bd7370a3bb19fa26fa7ce8",
+  "PCR1": "4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493",
+  "PCR2": "0a79893c720877a1bcd631dfd4f35ec94fd96cdde483fb7c549dd33eb2aafd6594fc32c36a3392e75b7ea3b24d06af0b"
+ },
+ "date": "2026-12-03",
+ "buildRun": "47122687343",
+ "run": {
+  "cutoverRun": "47133943968",
+  "cutoverDate": "2026-12-03",
+  "refreshRun": "47134744684",
+  "windowStart": "2026-12-03T15:07:00Z",
+  "windowEnd": "2026-12-03T15:34:00Z"
+ }
+}

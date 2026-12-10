@@ -8,17 +8,28 @@ name: Enclave fleet refresh (bake AMI + roll the fleet)
 # (scripts/fleet/boot-enclave.sh) and must pass the target group's /health
 # check before the old one is retired.
 #
-# Runs automatically after a successful cutover, or by hand.
+# Then `publish` finishes the release: if the fleet now runs the measurement
+# the release pre-accepted, it makes it `current`, prunes the outgoing one,
+# writes the PUBLISHED_PCR.md entry from release-notes/pending/ and deletes
+# the notes it used, in one commit to main (scripts/release-commit.sh). A
+# refresh of the measurement that is already current publishes nothing.
+#
+# Dispatched by the Enclave release workflow after a successful cutover, or by
+# hand. There is no workflow_run trigger: it never fired (every run since
+# September was this dispatch), and a successful dry run of the release would
+# otherwise have been enough to roll the fleet.
 on:
-  workflow_run:
-    workflows: ["Enclave cutover (swap + re-pin)"]
-    types: [completed]
   workflow_dispatch:
     inputs:
       reason:
         description: 'Why (free text, goes in the AMI description)'
         required: false
         default: 'manual'
+        type: string
+      cutover_run:
+        description: 'The Enclave release run that swapped the host (set by that run; leave empty by hand)'
+        required: false
+        default: ''
         type: string
 
 concurrency:
@@ -34,12 +45,16 @@ env:
 
 jobs:
   refresh:
-    # Only after a cutover that SUCCEEDED; a failed one must not be baked.
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 150
     permissions:
       contents: read
+    outputs:
+      pcr0: ${{ steps.host.outputs.pcr0_full }}
+      sha: ${{ steps.host.outputs.sha }}
+      rolled: ${{ steps.roll.outputs.rolled }}
+      window_start: ${{ steps.roll.outputs.start }}
+      window_end: ${{ steps.roll.outputs.end }}
     steps:
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
@@ -85,7 +100,7 @@ jobs:
           # SSM runs as root; without safe.directory git prints nothing for the
           # checkout and the AMI would be named after an empty commit.
           [[ "$SHA" =~ ^[0-9a-f]{7,}$ ]] || { echo "::error::could not read the host checkout commit (got '$SHA')"; exit 1; }
-          echo "pcr0=$PCR0" >> "$GITHUB_OUTPUT"; echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          { echo "pcr0=$PCR0"; echo "sha=$SHA"; echo "pcr0_full=$RUNNING"; } >> "$GITHUB_OUTPUT"
 
       - name: Bake the AMI from the host
         id: ami
@@ -126,12 +141,16 @@ jobs:
 
       # One box at a time, new one healthy before the old one goes. The
       # warmup covers the enclave's own boot (KMS unseal, S3 pull, init).
+      # The start and end times go in the release's history entry: the roll is
+      # when boxes actually switched to the new measurement.
       - name: Roll the fleet
+        id: roll
         run: |
           set -euo pipefail
           if ! aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$ASG" --query 'AutoScalingGroups[0].AutoScalingGroupName' --output text 2>/dev/null | grep -q "$ASG"; then
             echo "no autoscaling group named $ASG yet; AMI + launch template updated, nothing to roll"; exit 0
           fi
+          echo "start=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           # MaxHealthyPercentage 150 makes the comment above true: launch before
           # terminate. With MinHealthyPercentage 100 alone, each old box began
           # draining the moment its replacement launched, so for the ~2 min boot
@@ -147,7 +166,7 @@ jobs:
             R=$(aws autoscaling describe-instance-refreshes --auto-scaling-group-name "$ASG" --instance-refresh-ids "$ID" \
                   --query 'InstanceRefreshes[0].[Status,PercentageComplete,StatusReason]' --output text)
             echo "[$i] $R"
-            case "$R" in Successful*) exit 0;; Failed*|Cancelled*|RollbackSuccessful*|RollbackFailed*) echo "::error::instance refresh did not succeed: $R"; exit 1;; esac
+            case "$R" in Successful*) { echo "end=$(date -u +%Y-%m-%dT%H:%M:%SZ)"; echo "rolled=true"; } >> "$GITHUB_OUTPUT"; exit 0;; Failed*|Cancelled*|RollbackSuccessful*|RollbackFailed*) echo "::error::instance refresh did not succeed: $R"; exit 1;; esac
             sleep 30
           done
           echo "::error::instance refresh still running after 90 min"; exit 1
@@ -162,4 +181,83 @@ jobs:
             echo "- AMI: \`${{ steps.ami.outputs.ami }}\`"
             echo "- launch template: \`$LAUNCH_TEMPLATE\` (default version updated)"
             echo "- ASG: \`$ASG\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The publish, which used to be its own pull request. Runs only after a
+  # successful roll, and does nothing unless the fleet now runs the measurement
+  # the release pre-accepted, so a refresh by hand of the current measurement
+  # publishes nothing and a re-run after a publish is a no-op.
+  publish:
+    needs: refresh
+    if: needs.refresh.outputs.rolled == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      # To commit the publish to main.
+      contents: write
+      # To record the release-note check on that commit; see release-commit.sh.
+      checks: write
+      # To find the build and release runs and download PCR.json.
+      actions: read
+    steps:
+      - name: Check out main
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Publish the measurement the fleet now runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUNNING: ${{ needs.refresh.outputs.pcr0 }}
+          HOST_SHA: ${{ needs.refresh.outputs.sha }}
+          WINDOW_START: ${{ needs.refresh.outputs.window_start }}
+          WINDOW_END: ${{ needs.refresh.outputs.window_end }}
+          CUTOVER_RUN: ${{ inputs.cutover_run }}
+        run: |
+          set -euo pipefail
+          STATUS=$(node scripts/release-note.mjs status --pcr0 "$RUNNING")
+          case "$STATUS" in
+            current) echo "the fleet runs the published measurement ${RUNNING:0:8}; nothing to publish"; exit 0 ;;
+            pending) ;;
+            *) echo "::error::the fleet runs ${RUNNING:0:8}, which attestation/published-pcr.json does not list at all"; exit 1 ;;
+          esac
+
+          # The host checkout is the commit its EIF was built from (the bake
+          # step refused unless the EIF on disk is what runs).
+          SRC=$(git rev-parse "$HOST_SHA")
+          BUILD=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/enclave-build.yml/runs?head_sha=$SRC&status=success&per_page=20" \
+            --jq '[.workflow_runs[]] | sort_by(.created_at) | last | .id // empty')
+          [ -n "$BUILD" ] || { echo "::error::no successful Enclave build run for ${SRC:0:7}"; exit 1; }
+          gh run download "$BUILD" -R "$GITHUB_REPOSITORY" -n PCR.json -D build
+          [ "$(jq -r .PCR0 build/PCR.json)" = "$RUNNING" ] || { echo "::error::build $BUILD of ${SRC:0:7} does not measure ${RUNNING:0:8}, which the fleet runs"; exit 1; }
+
+          # The release run that swapped the host: passed in by that run, or,
+          # for a refresh started by hand, the newest release run whose
+          # cutover job succeeded.
+          if [ -z "$CUTOVER_RUN" ]; then
+            for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/enclave-cutover.yml/runs?status=success&per_page=20" --jq '.workflow_runs[].id'); do
+              if [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs" --jq '[.jobs[] | select(.name == "cutover" and .conclusion == "success")] | length')" != 0 ]; then
+                CUTOVER_RUN=$id
+                break
+              fi
+            done
+          fi
+          [[ "$CUTOVER_RUN" =~ ^[0-9]+$ ]] || { echo "::error::could not find the release run that swapped the host"; exit 1; }
+          CUTOVER_DATE=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CUTOVER_RUN" --jq '.run_started_at[0:10]')
+
+          node scripts/release-note.mjs publish --source "$SRC" --pcr-json build/PCR.json --build-run "$BUILD" \
+            --cutover-run "$CUTOVER_RUN" --cutover-date "$CUTOVER_DATE" --refresh-run "$GITHUB_RUN_ID" \
+            --window-start "$WINDOW_START" --window-end "$WINDOW_END" --out-message message.txt
+          git status --short
+          bash scripts/release-commit.sh "$(cat message.txt)"
+          {
+            echo "## Published"
+            echo
+            cat message.txt
+            echo
+            echo '```markdown'
+            git show HEAD:attestation/PUBLISHED_PCR.md | awk '/^## v/{n++} n==1'
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
