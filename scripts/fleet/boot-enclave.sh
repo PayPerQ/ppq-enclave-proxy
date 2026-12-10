@@ -84,6 +84,7 @@ export OPENROUTER_KEY_CIPHERTEXT="$(p openrouter-key-ciphertext)" OPENROUTER_KEY
   ACME_STORE_KEY_ID="$(cfg acme_store_key_id)" ACME_DOMAIN="$(cfg acme_domain)" ACME_DIRECTORY="$(cfg acme_directory)" \
   ENCLAVE_WORKERS="$(cfg workers)" SETTLE_HOST="$(cfg settle_host)" REGION="$REGION" ENCLAVE_CID="$ENCLAVE_CID" \
   PASSTHROUGH_HOST="$(cfg passthrough_host)" \
+  TRANSCRIBE_IN_ENCLAVE="$(cfg transcribe_in_enclave)" \
   ACME_RENEWAL_MODE="$(cfg acme_renewal_mode)" ACME_RENEWAL_AUTHORITY="$(cfg acme_renewal_authority)" \
   ACME_CI_TOKEN="$(p acme-ci-token 2>/dev/null || true)"
 bash scripts/send-init.sh

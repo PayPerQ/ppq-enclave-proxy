@@ -436,8 +436,14 @@ export async function verifyTinfoilBundle(bundle, { enclaveHost, configRepo = TI
   if (!/^[0-9a-f]{64}$/.test(hpkePublicKeyHex)) {
     throw new Error('verified attestation carries no 32-byte HPKE key');
   }
+  // The attested TLS key (SHA-256 of the router certificate's
+  // SubjectPublicKeyInfo). Nothing sealed with EHBP needs it; the realtime
+  // WebSocket, which EHBP cannot seal, is pinned to it (transcribe.mjs).
+  // Empty when the verifier reports none: the caller that needs a pin refuses.
+  const tlsFp = String(att?.tlsPublicKeyFingerprint || '').toLowerCase();
   return {
     hpkePublicKeyHex,
+    tlsPublicKeyFingerprint: /^[0-9a-f]{64}$/.test(tlsFp) ? tlsFp : '',
     measurement: att?.measurement?.registers?.[0] || '',
     domain: bundle.domain,
   };

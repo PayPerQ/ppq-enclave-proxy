@@ -179,7 +179,17 @@ import { VertexTokenMinter } from './vertexAuth.mjs';
 import { resolveHpkeIdentity } from './hpkeIdentity.mjs';
 import { EhbpRecipient } from './ehbp-server.mjs';
 import { MSG, isMessage, workerCount } from './clusterProto.mjs';
-import { createPassthrough, routeDecision } from './passthrough.mjs';
+import { createPassthrough, enclaveClientIpMac, outboundHeaders, routeDecision } from './passthrough.mjs';
+import { acceptUpgrade, refusalResponse, wsConnect } from './wsFrames.mjs';
+import {
+  TRANSCRIBE_PATH,
+  connectPinnedTinfoil,
+  controlHeaders,
+  createTranscriptionSession,
+  deepgramListenPath,
+  tinfoilRealtimePath,
+  transcribeUpgradeDecision,
+} from './transcribe.mjs';
 import { authorizeHeaders } from './authorizeHeaders.mjs';
 import { hasTitleIntent, rebuildTitlePayload } from './titleRequest.mjs';
 import {
@@ -203,6 +213,7 @@ import {
   createBundleCache,
   createResponseOpener,
   createTinfoilAttestor,
+  verifyTinfoilBundle,
   decryptedStream,
   hasTinfoilCandidate,
   isPrivateModel,
@@ -454,6 +465,18 @@ const tinfoilAttestor = createTinfoilAttestor({
   enclaveHost: cfg.tinfoilHost,
   atcPort: TINFOIL_ATC_PORT,
   log,
+});
+// The same router, verified for the realtime speech socket (transcribe.mjs):
+// that socket cannot be sealed, so it is pinned to the attested TLS key, and
+// the bundle the pin came from is kept so the client can be shown it. A
+// shorter life than the chat attestor's because the pin has to track a router
+// restart; a mismatch re-verifies at once in any case.
+const sttAttestor = createTinfoilAttestor({
+  enclaveHost: cfg.tinfoilHost,
+  atcPort: TINFOIL_ATC_PORT,
+  log,
+  ttlMs: 10 * 60 * 1000,
+  verify: async (bundle, o) => ({ ...(await verifyTinfoilBundle(bundle, o)), bundle }),
 });
 // The unverified bundle `/private/attestation` relays to Class A clients:
 // cached and single-flight, so that unauthenticated route costs one ATC fetch
@@ -1012,6 +1035,90 @@ const passthrough = cfg.passthroughHost
       onEvent: (code, fields) => reportEnclaveError(code, fields),
     })
   : null;
+
+// `/ws/transcribe` served in the enclave (transcribe.mjs). OFF unless the init
+// blob says so: the route needs a horse-power that understands the metered
+// control session, so the image ships dark and is switched on once that is
+// deployed, without a new measurement. Off, every Upgrade is proxied as before.
+// The host controls this switch, as it controls `passthrough_host`; a client
+// that needs to know its audio ends here uses the sealed session, which only
+// this code can answer, and /health reports the setting.
+const TRANSCRIBE_IN_ENCLAVE =
+  process.env.TRANSCRIBE_IN_ENCLAVE === '1' && Boolean(cfg.passthroughHost) && Boolean(cfg.settleSecret);
+/** Each session holds three sockets (client, horse-power, provider). */
+const MAX_TRANSCRIBE_SESSIONS = 256;
+let transcribeSessions = 0;
+
+function serveTranscription(req, socket, head) {
+  if (transcribeSessions >= MAX_TRANSCRIBE_SESSIONS) {
+    log('transcribe: overloaded');
+    if (socket.writable) socket.end(refusalResponse(503, 'Service Unavailable', 'retry-after: 5\r\n'));
+    else socket.destroy();
+    return;
+  }
+  const client = acceptUpgrade(req, socket, head);
+  if (!client) return;
+  transcribeSessions += 1;
+  const ip = socket.clientIp;
+  const ipPair = ip
+    ? { clientIp: ip, mac: enclaveClientIpMac(ip, Math.floor(Date.now() / 60_000), cfg.settleSecret) }
+    : {};
+  createTranscriptionSession({
+    client,
+    recipient: ehbpRecipient,
+    connectControl: async () =>
+      (
+        await wsConnect({
+          port: cfg.settlePort,
+          servername: cfg.passthroughHost,
+          path: TRANSCRIBE_PATH,
+          headers: controlHeaders(outboundHeaders(req.headers, { host: cfg.passthroughHost, ...ipPair }), cfg.settleSecret),
+        })
+      ).conn,
+    connectDeepgram: async ({ model }) =>
+      (
+        await wsConnect({
+          port: UPSTREAM_PORTS[DEEPGRAM_HOST],
+          servername: DEEPGRAM_HOST,
+          path: deepgramListenPath({ model }),
+          headers: { authorization: `Token ${UPSTREAM_KEYS.deepgram}` },
+        })
+      ).conn,
+    connectTinfoil: () =>
+      connectPinnedTinfoil({
+        attestor: sttAttestor,
+        connect: (pinSpkiSha256) =>
+          wsConnect({
+            port: UPSTREAM_KEYS.tinfoil && TINFOIL_ATC_PORT ? UPSTREAM_PORTS[cfg.tinfoilHost] : 0,
+            servername: cfg.tinfoilHost,
+            path: tinfoilRealtimePath(),
+            headers: { authorization: `Bearer ${UPSTREAM_KEYS.tinfoil}` },
+            pinSpkiSha256,
+          }),
+      }),
+    log,
+    onEnd: () => {
+      transcribeSessions -= 1;
+    },
+  });
+}
+
+/**
+ * Every Upgrade on the api port. `/ws/transcribe` is served here when the
+ * route is on, a near-miss spelling of it is refused (horse-power's router
+ * would serve it, audio in the clear), and anything else is horse-power's.
+ */
+function handleUpgrade(req, socket, head) {
+  if (!socket.viaProxyProtocol) return socket.destroy();
+  const decision = transcribeUpgradeDecision(req.url, TRANSCRIBE_IN_ENCLAVE);
+  if (decision === 'serve') return serveTranscription(req, socket, head);
+  if (decision === 'refuse') {
+    if (socket.writable) socket.end(refusalResponse(404, 'Not Found'));
+    else socket.destroy();
+    return undefined;
+  }
+  return passthrough.upgrade(req, socket, head);
+}
 
 // Durable retry queue: submit() tries once, then retries transient failures with
 // exponential backoff until horse-power acks. Settlement is idempotent, so a
@@ -7003,6 +7110,9 @@ function requestRouter(req, res) {
       // PROXY-protocol port (api.ppq.ai) and still answered 404 on the plain
       // port (enclave.ppq.ai). A config fact, identical on every worker.
       passthrough: Boolean(passthrough),
+      // Where `/ws/transcribe` ends: in here (transcribe.mjs) or, proxied, on
+      // horse-power. A setting and a count, nothing about any session.
+      transcribe: { in_enclave: TRANSCRIBE_IN_ENCLAVE, sessions: transcribeSessions },
       // Whether this enclave also listens on a PROXY-protocol port (the api
       // path); a config fact, identical on every worker.
       proxy_protocol: cfg.ppPort > 0,
@@ -7355,10 +7465,11 @@ async function start() {
   if (fleet.size <= 1) {
     const server = https.createServer(tlsOptions(), requestRouter);
     servedIdentity.attach(server);
-    // WebSocket and any other Upgrade: only horse-power has such routes, and
+    // WebSocket and any other Upgrade: `/ws/transcribe` is served in here when
+    // that route is on (transcribe.mjs); every other one is horse-power's, and
     // only the api port proxies them (same gate as requestRouter). Elsewhere
     // the connection is closed, as Node does with no upgrade listener.
-    if (passthrough) server.on('upgrade', (req, socket, head) => (socket.viaProxyProtocol ? passthrough.upgrade(req, socket, head) : socket.destroy()));
+    if (passthrough) server.on('upgrade', handleUpgrade);
     // Pay the tokenizer load (~120 ms) now, not on the first user's request.
     void loadTokenizer();
     if (placeOrder) server.on('listening', placeOrder);
@@ -7814,9 +7925,8 @@ async function workerMain() {
 
   const server = https.createServer(tlsOptions(), requestRouter);
   servedIdentity.attach(server);
-  // WebSocket and any other Upgrade: only horse-power has such routes, and
-  // only the api port proxies them (same gate as requestRouter).
-  if (passthrough) server.on('upgrade', (req, socket, head) => (socket.viaProxyProtocol ? passthrough.upgrade(req, socket, head) : socket.destroy()));
+  // WebSocket and any other Upgrade: see handleUpgrade.
+  if (passthrough) server.on('upgrade', handleUpgrade);
   // Workers serve; the primary never tokenizes, so only they load the encoder.
   void loadTokenizer();
   const tlsListening = new Promise((resolve) =>

@@ -78,6 +78,7 @@ and the build host cannot disagree:
 | `inbound_pp_socket` | `/run/ppq/pp.sock` | `run-host.sh` starts the forwarder |
 | `settle_host` | `backend.ppq.ai` | horse-power for authorize/settle; must be a name in `enclave/src/hpHosts.mjs` or the enclave refuses it |
 | `passthrough_host` | `backend.ppq.ai` | arms the transparent proxy in the init blob; same allowlist |
+| `transcribe_in_enclave` | `1` (unset until horse-power's metered session is deployed) | `/ws/transcribe` is served in the enclave instead of proxied; needs `passthrough_host`. `/health` reports it as `transcribe.in_enclave` |
 | `acme_domain` | `enclave-direct.ppq.ai,enclave.ppq.ai,api.ppq.ai` | the names on the certificate |
 
 Both switches empty means the arm is installed but dark, which is how a box

@@ -191,6 +191,9 @@ REGION=$(jq -r '.region // "us-east-1"' /tmp/init.json)
 SETTLE_HOST=$(jq -r '.settle_host // ""' /tmp/init.json)
 # Host horse-power is addressed by for proxied (non-chat) routes; empty = 404.
 PASSTHROUGH_HOST=$(jq -r '.passthrough_host // ""' /tmp/init.json)
+# "1" serves /ws/transcribe inside the enclave (src/transcribe.mjs); anything
+# else leaves it proxied to horse-power, as every other Upgrade is.
+TRANSCRIBE_IN_ENCLAVE=$(jq -r '.transcribe_in_enclave // ""' /tmp/init.json)
 # The parent's EC2 instance id, stamped on request traces as `enclave.box` so
 # support can tell one box from the fleet. Empty = the field is omitted.
 ENCLAVE_BOX_ID=$(jq -r '.box_id // ""' /tmp/init.json)
@@ -679,6 +682,7 @@ log "generated ephemeral TLS cert"
 export OPENROUTER_KEY_SOURCE FIREWORKS_KEY_SOURCE ANTHROPIC_KEY_SOURCE VERTEX_KEY_SOURCE VENICE_KEY_SOURCE TINFOIL_KEY_SOURCE FOUNDRY_KEY_SOURCE OPENAI_KEY_SOURCE DEEPGRAM_KEY_SOURCE ELEVENLABS_KEY_SOURCE ABLITERATION_KEY_SOURCE OPENAI_MODERATION_KEY_SOURCE RESPAN_KEY_SOURCE
 export OPENROUTER_API_KEY SETTLE_HOST ENCLAVE_SETTLE_SECRET SAFETY_IDENTIFIER_SECRET
 export PASSTHROUGH_HOST
+export TRANSCRIBE_IN_ENCLAVE
 export ENCLAVE_BOX_ID
 export FIREWORKS_API_KEY
 export ANTHROPIC_API_KEY
