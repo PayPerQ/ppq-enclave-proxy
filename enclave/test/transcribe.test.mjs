@@ -470,8 +470,11 @@ test('a large backlog is reported in messages horse-power will accept', async ()
   const h = harness({ limits: { meterFlushMs: 1000 } });
   await ready(h);
   const frame = pcm(200 * 1024);
-  for (let i = 0; i < 12; i++) h.client.receive({ type: 'audio', data: frame });
-  await settle();
+  // In turns, as a socket delivers them: twelve at once is over the queue bound.
+  for (let i = 0; i < 12; i++) {
+    h.client.receive({ type: 'audio', data: frame });
+    await settle();
+  }
   h.client.receive({ type: 'close' });
   await settle();
   const meters = h.control.sent.filter((m) => m.type === 'meter').map((m) => m.bytes);
