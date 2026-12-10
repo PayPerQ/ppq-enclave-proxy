@@ -819,4 +819,10 @@ test('a client that outruns a stalled horse-power handshake is ended, not buffer
   await settle();
   assert.equal(h.client.isOpen(), false);
   assert.equal(h.ended[0].reason, 'queue_overflow');
+  // Empty messages cost something too.
+  const e = harness({ control: 'stalled', limits: { maxQueuedBytes: 4096 } });
+  e.client.receive({ type: 'auth', api_key: 'sk-test' });
+  for (let i = 0; i < 8; i++) e.client.receive({});
+  await settle();
+  assert.equal(e.ended[0].reason, 'queue_overflow');
 });

@@ -96,6 +96,9 @@ export const DEFAULTS = Object.freeze({
   maxQueuedBytes: 2 * 1024 * 1024,
 });
 
+/** What one waiting message costs beyond its payload (its closure and promise chain). */
+const QUEUED_MESSAGE_OVERHEAD = 1024;
+
 const MODEL_RE = /^[\w.:-]{1,64}$/;
 const HEX_32 = /^[0-9a-f]{64}$/;
 const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
@@ -698,16 +701,19 @@ export function createTranscriptionSession({
   // What is waiting behind a slow step (horse-power's handshake, a seal) is
   // held in memory, so it is bounded: a client that outruns the session by
   // more than this is ended, not buffered.
+  // Each message is charged a fixed cost on top of its bytes, so a flood of
+  // empty ones is bounded by the same limit.
   let queuedBytes = 0;
   client.on('message', (data, isBinary) => {
     if (ended) return;
-    queuedBytes += data.length;
+    const charge = data.length + QUEUED_MESSAGE_OVERHEAD;
+    queuedBytes += charge;
     if (queuedBytes > lim.maxQueuedBytes) return fail('queue_overflow', 'Transcription service error');
     queue = queue
       .then(() => onClientMessage(data, isBinary))
       .catch(() => fail('internal', 'Transcription service error'))
       .finally(() => {
-        queuedBytes -= data.length;
+        queuedBytes -= charge;
       });
   });
   client.on('ping', touch);
