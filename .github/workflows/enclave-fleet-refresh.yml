@@ -72,9 +72,7 @@ jobs:
           ref: main
           persist-credentials: false
 
-      # Dispatched by a release: bake only if the host runs what that run
-      # recorded. Its cutover job is still finishing at this point, so only
-      # the identity and its build are checked here; publish checks the job.
+      # Verify the successful cutover and its build before baking the host
       - name: Read the release this refresh finishes
         id: release
         env:
@@ -83,7 +81,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "$CUTOVER_RUN" ]; then echo "no cutover_run: a refresh by hand, of whatever the host runs"; exit 0; fi
-          node scripts/release-run.mjs identity --repo "$GITHUB_REPOSITORY" --cutover-run "$CUTOVER_RUN" --out-dir identity | tee -a "$GITHUB_OUTPUT"
+          node scripts/release-run.mjs identity --repo "$GITHUB_REPOSITORY" --cutover-run "$CUTOVER_RUN" --require-cutover-success --out-dir identity | tee -a "$GITHUB_OUTPUT"
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1

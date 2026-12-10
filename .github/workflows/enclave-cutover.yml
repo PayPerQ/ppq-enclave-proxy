@@ -200,8 +200,6 @@ jobs:
       contents: write
       # To record the release-note check on that commit; see release-commit.sh.
       checks: write
-      # To dispatch the fleet refresh at the end (workflow_run never fired).
-      actions: write
     steps:
       # Needed for scripts/ci-ssm-wait.sh. The cutover otherwise operates
       # entirely on the box; this checkout is the runner's copy, not what gets
@@ -743,11 +741,32 @@ jobs:
             echo "4. There is no rollback EIF. Reverting the enclave is a rebuild."
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # The fleet learns a new measurement through a new AMI (enclave-fleet-
-      # refresh.yml), and that run is also what publishes the release, so a
-      # dispatch that does not go through FAILS this run: a green run must
-      # mean the release is on its way to being published. The cutover itself
-      # is complete by then; the step below says how to finish by hand.
+      - name: Summary
+        if: success()
+        run: |
+          {
+            echo "## Enclave cutover"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| PCR0 | \`${{ needs.plan.outputs.pcr0 }}\` |"
+            echo "| Smoke model | \`${SMOKE_MODEL:-n/a}\` |"
+            echo "| Production re-pinned | yes |"
+            echo
+            echo "Enclave capture dips while already-open tabs still hold the previous"
+            echo "pin, and recovers as they reload. Non-production Vercel scopes were"
+            echo "patched but take effect on their next deploy."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Manual publication checks the cutover job's conclusion, so a dispatch
+  # failure must leave the verified cutover recorded as successful
+  dispatch:
+    needs: [plan, cutover]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
       - name: Dispatch the fleet refresh
         id: dispatch
         if: success()
@@ -779,21 +798,4 @@ jobs:
             echo "Finish it: Actions → **Enclave fleet refresh** → Run workflow on \`main\` with"
             echo "\`cutover_run\` = \`${{ github.run_id }}\`. It checks this run's recorded identity"
             echo "before baking and publishing."
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Summary
-        if: success()
-        run: |
-          {
-            echo "## Enclave cutover"
-            echo
-            echo "| | |"
-            echo "|---|---|"
-            echo "| PCR0 | \`${{ needs.plan.outputs.pcr0 }}\` |"
-            echo "| Smoke model | \`${SMOKE_MODEL:-n/a}\` |"
-            echo "| Production re-pinned | yes |"
-            echo
-            echo "Enclave capture dips while already-open tabs still hold the previous"
-            echo "pin, and recovers as they reload. Non-production Vercel scopes were"
-            echo "patched but take effect on their next deploy."
           } >> "$GITHUB_STEP_SUMMARY"
