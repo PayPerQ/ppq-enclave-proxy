@@ -257,11 +257,26 @@ table; the operational notes are:
 - The release **refuses to start** while the newest enclave change is still
   building or its build failed: the build host holds one image, the latest,
   and releasing an older one would leave merged code out.
-- If it stops **before the swap**, it withdraws its own pre-accept and nothing
-  has changed. If it stops **after**, run it again: every step is safe to
-  repeat (an already-listed measurement is not pre-accepted twice, an
-  already-current one is not published twice). Running **Enclave fleet
-  refresh** by hand also publishes, once the fleet runs the pending
+- It swaps to a copy of the build it measured itself
+  (`/var/lib/ppq-enclave/eif/<pcr0>.eif`, `scripts/host-eif.sh`), so a merge
+  that rebuilds during a release cannot change what is swapped or baked.
+- It swaps only once `ppq.ai/api/enclave-pin` answers `origin: published`
+  with the new measurement in `accepted` several times in a row, at least six
+  minutes after the pre-accept reached main, and gives up after twenty
+  minutes. A stale or `env` answer never counts.
+- If it fails or is cancelled **before the swap**, it withdraws its own
+  pre-accept (the commit's `Enclave-Release-Run:` trailer), unless the host
+  is already running it or cannot be read; the summary says which. If it
+  stops **after**, run it again: every step is safe to repeat (an
+  already-listed measurement is not pre-accepted twice, an already-current
+  one is not published twice).
+- A green release run has dispatched the fleet refresh; if the dispatch
+  fails the run fails and its summary says how to finish: run **Enclave fleet
+  refresh** on `main` with `cutover_run` set to that run's id. The refresh
+  publishes what that run recorded (its `release-identity` artifact) and
+  fails, rather than passing quietly, when a pending measurement cannot be
+  published (no fleet rolled, no matching release run). By hand with
+  `cutover_run` empty it finds the release run that recorded the running
   measurement.
 - **One pending measurement at a time.** The release refuses to pre-accept
   while another measurement is pending, so it never stacks; the rest of this
@@ -308,7 +323,10 @@ table; the operational notes are:
   prunes the KMS allow-list to {running, previous}, and smoke-tests before
   dispatching the fleet refresh.
 - The fleet refresh refuses to bake an AMI if the EIF on disk differs from the
-  running enclave. It rolls the group with `MaxHealthyPercentage` 150.
+  running enclave (after restoring it from the release's staged copy if a
+  build replaced it), or if the host does not run the release's measurement,
+  and discards the AMI if the EIF or the running enclave changed while it was
+  taken. It rolls the group with `MaxHealthyPercentage` 150.
 - The publish runs right after the fleet has rolled, because the npm proxy
   pins `current.pcr0` only: between cutover and publish its Nitro path for
   non-private models fails closed.

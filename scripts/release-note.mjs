@@ -12,7 +12,7 @@
 //   new [name]                 create release-notes/pending/<name>.md
 //   check                      validate this branch (what CI runs on every PR)
 //     [--base <sha> --head <sha>] [--allow-record-edit]
-//   latest-source              newest commit on HEAD that changes enclave code
+//   latest-source [rev]        newest first-parent commit of rev (HEAD) that changes enclave code
 //   preview  --source <sha> --pcr-json <file> --build-run <id>
 //   pre-accept --pcr0 <hex>    list a measurement ahead of `current`
 //   withdraw --pcr0 <hex>      remove a pending measurement again
@@ -312,33 +312,66 @@ function prOf(subject, body) {
  * enclave code is "measured" and goes in the heading and the "Built on" line;
  * any other pull request that added a note is a mention, listed after them.
  *
- * The notes consumed are the ones present both at the released commit and at
+ * Every note is read as it was AT THE RELEASED COMMIT, never at `head`: an
+ * edit merged after it describes code this release does not contain, and the
+ * preview the approver read was made from the same commit, so what gets
+ * published is what was approved.
+ *
+ * A note belongs to the first measured pull request in the range that added
+ * or edited it (else to the pull request that added it, as a mention); every
+ * other measured pull request that edited it is credited beside it in the
+ * heading, so editing a pending note, as the README asks, is attributed.
+ *
+ * The notes in play are the ones present both at the released commit and at
  * `head`: a note merged after the released commit stays for the next release,
- * and a note the previous release already consumed is gone from `head`. */
+ * and a note a previous release already consumed is gone from `head`. Of
+ * those, only notes unchanged since the released commit are `consumed`
+ * (deleted by the publish); a note edited after it is `carried`: printed at
+ * its released version and kept pending, so the later edit is not lost. */
 export function collectRelease({ cwd = process.cwd(), prevSource, source, head = 'HEAD', patterns }) {
-  const atSource = new Set(listNotes(cwd, source));
-  const pending = listNotes(cwd, head).filter((f) => atSource.has(f));
-  const unclaimed = new Set(pending);
+  const atHead = new Set(listNotes(cwd, head));
+  const pending = listNotes(cwd, source).filter((f) => atHead.has(f));
+  const blob = (rev, f) => (gitOk(['rev-parse', `${rev}:${f}`], cwd) || '').trim();
+  const consumed = pending.filter((f) => blob(source, f) === blob(head, f));
+  const carried = pending.filter((f) => !consumed.includes(f));
+  const inPlay = new Set(pending);
   const log = git(['log', '--first-parent', '--reverse', '--format=%H', `${prevSource}..${source}`], cwd).split('\n').filter(Boolean);
-  const items = [];
-  for (const sha of log) {
+  const commits = log.map((sha) => {
     const subject = git(['log', '-1', '--format=%s', sha], cwd).trim();
     const body = git(['log', '-1', '--format=%b', sha], cwd);
     const changes = parseNameStatus(git(['diff', '--name-status', '--no-renames', `${sha}^1`, sha], cwd));
-    const measured = changes.some((c) => isMeasured(c.file, patterns));
-    const added = changes.filter((c) => c.status === 'A' && unclaimed.has(c.file)).map((c) => c.file);
-    added.forEach((f) => unclaimed.delete(f));
-    if (!measured && !added.length) continue;
     const pr = prOf(subject, body) || { ref: `\`${sha.slice(0, 7)}\``, title: subject };
-    const notes = added.map((f) => ({ file: f, ...parseNote(git(['show', `${head}:${f}`], cwd)) }));
-    items.push({ ref: pr.ref, title: pr.title, measured, notes });
+    return {
+      ...pr,
+      measured: changes.some((c) => isMeasured(c.file, patterns)),
+      added: changes.filter((c) => c.status === 'A' && inPlay.has(c.file)).map((c) => c.file),
+      touched: changes.filter((c) => (c.status === 'A' || c.status === 'M') && inPlay.has(c.file)).map((c) => c.file),
+    };
+  });
+  const owner = new Map();
+  for (const f of pending) {
+    const c = commits.find((x) => x.measured && x.touched.includes(f)) || commits.find((x) => x.added.includes(f));
+    if (c) owner.set(f, c);
   }
-  // A pending note no commit in the range added (it predates the range):
-  // still part of this release, as a mention, so nothing is silently lost.
-  for (const f of unclaimed) {
-    items.push({ ref: null, title: f, measured: false, notes: [{ file: f, ...parseNote(git(['show', `${head}:${f}`], cwd)) }] });
+  const read = (f) => ({ file: f, ...parseNote(git(['show', `${source}:${f}`], cwd)) });
+  const items = [];
+  for (const c of commits) {
+    const owned = pending.filter((f) => owner.get(f) === c);
+    const edits = c.measured ? c.touched.filter((f) => owner.has(f) && owner.get(f) !== c) : [];
+    if (!c.measured && !owned.length) continue;
+    const notes = owned.map((f) => {
+      const editors = commits.filter((x) => x !== c && x.measured && x.touched.includes(f)).map((x) => x.ref);
+      return { ...read(f), refs: [c.ref, ...editors] };
+    });
+    items.push({ ref: c.ref, title: c.title, measured: c.measured, notes, edits });
   }
-  return { items, consumed: pending };
+  // A pending note no commit in the range added or edited (it predates the
+  // range): still part of this release, as a mention, so nothing is silently
+  // lost.
+  for (const f of pending.filter((x) => !owner.has(x))) {
+    items.push({ ref: null, title: f, measured: false, notes: [read(f)], edits: [] });
+  }
+  return { items, consumed, carried };
 }
 
 function listNotes(cwd, rev) {
@@ -372,15 +405,17 @@ export function renderEntry({ record, items, source, pcr, date, buildRun, run })
 
   const fragments = [];
   for (const item of measured) {
-    if (item.notes.length) item.notes.forEach((n) => fragments.push(`${n.fields.heading} (${item.ref})`));
-    else fragments.push(`${item.title} (${item.ref})`);
+    if (item.notes.length) item.notes.forEach((n) => fragments.push(`${n.fields.heading} (${(n.refs || [item.ref]).join(', ')})`));
+    // A pull request that only edited another's note is credited in that
+    // note's fragment.
+    else if (!item.edits?.length) fragments.push(`${item.title} (${item.ref})`);
   }
   const lines = [`## ${version} (${date}) — ${capitalize(fragments.join('; '))}`, ''];
   for (const item of [...measured, ...mentions]) item.notes.forEach((n) => n.body && lines.push(n.body));
 
   let closing = `- Built on ${prev.version} (\`${prev.source_commit}\`) with ${joinRefs(measured.map((i) => i.ref))}.`;
   const backends = measured.flatMap((i) => i.notes.map((n) => ({ ref: i.ref, text: n.fields.backend })));
-  const everyNoted = measured.every((i) => i.notes.length);
+  const everyNoted = measured.every((i) => i.notes.length || i.edits?.length);
   if (everyNoted && backends.length && backends.every((b) => b.text === 'none')) {
     closing += ' No backend prerequisite.';
   }
@@ -468,11 +503,11 @@ function release(args, cwd, run) {
   const source = git(['rev-parse', args.source], cwd).trim();
   const prevSource = git(['rev-parse', record.current.source_commit], cwd).trim();
   const pcr = readPcr(args['pcr-json']);
-  const { items, consumed } = collectRelease({ cwd, prevSource, source, patterns: readPatterns(cwd) });
+  const { items, consumed, carried } = collectRelease({ cwd, prevSource, source, patterns: readPatterns(cwd) });
   if (!items.some((i) => i.measured)) throw new Error(`no enclave code changed between ${record.current.source_commit} and ${source.slice(0, 7)}`);
   const date = run ? run.windowEnd.slice(0, 10) : new Date().toISOString().slice(0, 10);
   const entry = renderEntry({ record, items, source, pcr, date, buildRun: args['build-run'], run });
-  return { record, source, pcr, items, consumed, entry, date };
+  return { record, source, pcr, items, consumed, carried, entry, date };
 }
 
 function privacyWarnings(items) {
@@ -481,7 +516,7 @@ function privacyWarnings(items) {
 
 function cmdPreview(args, cwd) {
   const r = release(args, cwd, null);
-  const missing = r.items.filter((i) => i.measured && !i.notes.length).map((i) => i.ref);
+  const missing = r.items.filter((i) => i.measured && !i.notes.length && !i.edits?.length).map((i) => i.ref);
   const privacy = privacyWarnings(r.items);
   const out = [
     `## Release preview: ${r.entry.version}`,
@@ -492,6 +527,12 @@ function cmdPreview(args, cwd) {
     ...(missing.length ? [`**No release note** for ${missing.join(', ')}: the entry uses the PR title instead.`, ''] : []),
     `Notes consumed: ${r.consumed.length ? r.consumed.map((f) => `\`${f}\``).join(', ') : 'none'}`,
     '',
+    ...(r.carried.length
+      ? [
+          `**Edited after the released commit**: ${r.carried.map((f) => `\`${f}\``).join(', ')}. This entry prints the version at \`${r.source.slice(0, 7)}\`; the note stays pending with the later edit, so trim what this release already says before the next one.`,
+          '',
+        ]
+      : []),
     'History entry this release will write:',
     '',
     '```markdown',
@@ -526,6 +567,7 @@ function cmdPublish(args, cwd) {
   fs.writeFileSync(historyPath, insertEntry(fs.readFileSync(historyPath, 'utf8'), r.entry.text));
   writeJson(recordPath, publishRecord(r.record, { version: r.entry.version, date: r.date, source: r.source, pcr }));
   for (const f of r.consumed) fs.unlinkSync(path.join(cwd, f));
+  for (const f of r.carried) console.log(`kept ${f}: edited after ${r.source.slice(0, 7)}, so it stays pending for the next release`);
   const refs = r.items.filter((i) => i.measured).map((i) => i.ref).join(', ');
   const message = `Publish PCR0 ${pcr.PCR0.slice(0, 8)} as ${r.entry.version} and prune ${r.record.current.pcr0.slice(0, 8)} (${refs})`;
   if (args['out-message']) fs.writeFileSync(args['out-message'], message + '\n');
@@ -542,9 +584,19 @@ function cmdRecord(args, cwd, op) {
   return 0;
 }
 
-function cmdLatestSource(args, cwd) {
+/** The newest first-parent commit of `rev` whose change against its FIRST
+ * parent touches enclave code. That is the merge itself for a merged pull
+ * request: without --first-parent, a path-limited log walks into the merged
+ * branch and returns the branch's last commit, which main never built. */
+export function latestSource(cwd, rev = 'HEAD') {
   const specs = readPatterns(cwd).map((p) => p.replace(/\/$/, ''));
-  console.log(git(['log', '-1', '--format=%H', args._[0] || 'HEAD', '--', ...specs], cwd).trim());
+  const sha = git(['log', '--first-parent', '-1', '--format=%H', rev, '--', ...specs], cwd).trim();
+  if (!sha) throw new Error(`no commit on ${rev} changes enclave code`);
+  return sha;
+}
+
+function cmdLatestSource(args, cwd) {
+  console.log(latestSource(cwd, args._[0] || 'HEAD'));
   return 0;
 }
 

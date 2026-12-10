@@ -40,7 +40,7 @@ and says what to fix; run the same command locally before pushing.
 - Run the tests you touched:
   - `node --test 'test/**/*.test.mjs'` from `enclave/` (`cluster-smoke.test.mjs`
     may fail locally even on an unchanged `main`)
-  - `node --test scripts/release-note.test.mjs`
+  - `node --test scripts/release-note.test.mjs scripts/release-run.test.mjs`
   - `python3 -m unittest scripts/test_check_drift.py`
 - This repository is public. Never commit secrets, keys, credit ids or user
   data.

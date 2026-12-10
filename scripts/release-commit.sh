@@ -11,11 +11,23 @@
 # the `release-note` check, so the commit goes to a scratch branch first, the
 # check and the record check run on it here, the result is recorded on that
 # exact commit, and only then is the same commit pushed to main. A commit that
-# fails is never pushed. If main moved meanwhile, it rebases and repeats.
+# fails is never pushed.
 #
-# usage: GH_TOKEN=<workflow token> bash scripts/release-commit.sh "<message>"
+# If main moved meanwhile, the change is made again on the new main rather
+# than rebased: RELEASE_REGENERATE is the command that made it (the
+# pre-accept, withdraw or publish call), run again on a fresh checkout of
+# main. A rebase would replay a stale result: a publish computed before a
+# pull request edited a pending note would delete that edit, or stop on a
+# modify/delete conflict. Without RELEASE_REGENERATE it rebases, and a
+# conflict aborts the rebase and fails the step instead of pushing anything.
+# RELEASE_MESSAGE_FILE, if set, is re-read for the message after each run.
+#
+# usage: GH_TOKEN=<workflow token> [RELEASE_REGENERATE=<command>]
+#        [RELEASE_MESSAGE_FILE=<file>] bash scripts/release-commit.sh "<message>"
 set -euo pipefail
 MSG="${1:?usage: release-commit.sh <commit message>}"
+REGENERATE="${RELEASE_REGENERATE:-}"
+MESSAGE_FILE="${RELEASE_MESSAGE_FILE:-}"
 : "${GH_TOKEN:?GH_TOKEN must be set}" "${GITHUB_REPOSITORY:?GITHUB_REPOSITORY must be set}"
 # RELEASE_REMOTE only exists so the script can be tested against a local repo.
 REMOTE="${RELEASE_REMOTE:-https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git}"
@@ -56,7 +68,21 @@ for attempt in 1 2 3 4 5; do
   git push -q "$REMOTE" --delete "$SCRATCH" || true
   echo "main moved; rebasing and retrying (attempt $attempt of 5)"
   git fetch -q "$REMOTE" main
-  git rebase -q FETCH_HEAD
+  if [ -n "$REGENERATE" ]; then
+    git reset -q --hard FETCH_HEAD
+    bash -c "$REGENERATE"
+    [ -z "$MESSAGE_FILE" ] || MSG="$(cat "$MESSAGE_FILE")"
+    git add -A attestation release-notes
+    if git diff --cached --quiet; then
+      echo "main already has this change; nothing to push"
+      exit 0
+    fi
+    git commit -q -m "$MSG"
+  elif ! git rebase -q FETCH_HEAD; then
+    git rebase --abort || true
+    echo "::error::the release commit no longer applies to main (rebase conflict); nothing was pushed"
+    exit 1
+  fi
 done
 echo "::error::could not push to main after 5 attempts"
 exit 1

@@ -28,6 +28,7 @@ import {
   collectRelease,
   insertEntry,
   joinRefs,
+  latestSource,
   main,
   measuredPatterns,
   parseNote,
@@ -311,4 +312,194 @@ test('publish writes the entry, the record and deletes exactly the consumed note
   assert.ok(!fs.existsSync(path.join(dir, 'release-notes/pending/a.md')), 'the released note is deleted');
   assert.ok(fs.existsSync(path.join(dir, 'release-notes/pending/e.md')), 'a note merged after the release stays');
   assert.equal(fs.readFileSync(path.join(dir, 'msg.txt'), 'utf8').trim(), `Publish PCR0 bbbbbbbb as v0.101.0 and prune aaaaaaaa (#10)`);
+});
+
+// ---------------------------------------------------------------- review regressions (#568)
+
+function withBuildWorkflow(r) {
+  fs.mkdirSync(path.join(r.dir, '.github/workflows'), { recursive: true });
+  fs.copyFileSync(path.join(ROOT, '.github/workflows/enclave-build.yml'), path.join(r.dir, '.github/workflows/enclave-build.yml'));
+  return r;
+}
+
+const quietly = (fn) => {
+  const log = console.log;
+  console.log = () => {};
+  try {
+    return fn();
+  } finally {
+    console.log = log;
+  }
+};
+
+test('latest-source is the merge main built, not the merged branch tip (real merge topology)', () => {
+  // The shape of 5721928 (#562): a feature branch whose last commit changes
+  // enclave code, merged with --no-ff while main moved on. A path-limited log
+  // without --first-parent returned the branch commit (b268542), which no
+  // build of main ever ran; the build run was for the merge.
+  const r = withBuildWorkflow(repo());
+  r.commit('base', { 'enclave/src/a.mjs': '1', 'README.md': 'r' });
+  r.g('checkout', '-q', '-b', 'feat');
+  r.commit('Feature work', { 'enclave/src/a.mjs': '2' });
+  const branchTip = r.commit('Trim comments', { 'enclave/src/a.mjs': '3' });
+  r.g('checkout', '-q', 'main');
+  r.commit('Docs (#1)', { 'README.md': 'r2' });
+  r.g('merge', '-q', '--no-ff', '-m', 'Merge pull request #2 from org/feat', 'feat');
+  const merge = r.g('rev-parse', 'HEAD');
+  r.commit('Tooling (#3)', { 'README.md': 'r3' });
+  assert.notEqual(r.g('log', '-1', '--format=%H', 'HEAD', '--', 'enclave/src'), merge, 'the old query really did pick the branch commit');
+  assert.equal(r.g('log', '-1', '--format=%H', 'HEAD', '--', 'enclave/src'), branchTip);
+  assert.equal(latestSource(r.dir), merge);
+  // A merge that brings no enclave change (the branch's change was already on
+  // main) is not a source; the earlier merge stays the answer.
+  r.g('checkout', '-q', '-b', 'docs', `${merge}^2`);
+  r.commit('More docs', { 'docs.md': 'd' });
+  r.g('checkout', '-q', 'main');
+  r.g('merge', '-q', '--no-ff', '-m', 'Merge pull request #4 from org/docs', 'docs');
+  assert.equal(latestSource(r.dir), merge);
+});
+
+test('a note edited after the released commit is printed as released and kept, with the edit', () => {
+  const r = withBuildWorkflow(repo());
+  const base = r.commit('base', { 'enclave/src/a.mjs': '1', 'release-notes/pending/.gitkeep': '', 'attestation/PUBLISHED_PCR.md': '# P\n\n## v0.100.0 (2026-12-10) — old\n' });
+  const rec = preAccept({ ...record(), current: { ...record().current, source_commit: base.slice(0, 7) } }, hex('b')).record;
+  r.commit('record', { 'attestation/published-pcr.json': JSON.stringify(rec, null, 2) + '\n' });
+  const source = r.commit('Feature A (#10)', { 'enclave/src/a.mjs': '2', 'release-notes/pending/a.md': note('feature a') });
+  // Merged after the source, for code the release does not contain: it edits
+  // the pending note (as the README asks) and flips its privacy line.
+  const edited = `---\nheading: feature a, now with b\nbackend: none\nprivacy: changes\n---\n- feature a.\n- b sends more.\n`;
+  r.commit('Feature B (#11)', { 'enclave/src/a.mjs': '3', 'release-notes/pending/a.md': edited });
+
+  const { items, consumed, carried } = collectRelease({ cwd: r.dir, prevSource: base, source, patterns: PATTERNS });
+  assert.deepEqual(consumed, []);
+  assert.deepEqual(carried, ['release-notes/pending/a.md']);
+  assert.equal(items[0].notes[0].fields.heading, 'feature a', 'the approved, released text');
+  assert.equal(items[0].notes[0].fields.privacy, 'no change');
+  assert.ok(!items[0].notes[0].body.includes('b sends more'));
+
+  const pcrFile = path.join(r.dir, 'PCR.json');
+  fs.writeFileSync(pcrFile, JSON.stringify({ PCR0: hex('b'), PCR1: hex('1'), PCR2: hex('3') }));
+  const preview = [];
+  const log = console.log;
+  console.log = (m) => preview.push(m);
+  try {
+    assert.equal(main(['preview', '--source', source, '--pcr-json', pcrFile, '--build-run', '1'], r.dir), 0);
+  } finally {
+    console.log = log;
+  }
+  assert.match(preview.join('\n'), /Edited after the released commit.*a\.md/);
+  assert.equal(
+    quietly(() => main(['publish', '--source', source, '--pcr-json', pcrFile, '--build-run', '1', '--cutover-run', '2', '--cutover-date', '2026-12-11', '--refresh-run', '3', '--window-start', '2026-12-11T10:00:00Z', '--window-end', '2026-12-11T10:30:00Z'], r.dir)),
+    0,
+  );
+  const history = fs.readFileSync(path.join(r.dir, 'attestation/PUBLISHED_PCR.md'), 'utf8');
+  assert.match(history, /— Feature a \(#10\)\n/);
+  assert.ok(!history.includes('b sends more'), 'the later edit is not published early');
+  assert.equal(fs.readFileSync(path.join(r.dir, 'release-notes/pending/a.md'), 'utf8'), edited, 'the later edit is kept for the next release');
+});
+
+test('a pull request that edits an existing pending note is credited on it', () => {
+  const r = repo();
+  const base = r.commit('base', { 'enclave/src/a.mjs': '1', 'README.md': 'r' });
+  r.commit('Feature A (#10)', { 'enclave/src/a.mjs': '2', 'release-notes/pending/a.md': note('feature a') });
+  r.commit('Fix A (#20)', { 'enclave/src/a.mjs': '3', 'release-notes/pending/a.md': note('feature a, fixed') });
+  r.commit('Tooling (#30)', { 'release-notes/pending/t.md': note('tooling') });
+  const source = r.commit('Tooling made enclave-relevant (#31)', { 'enclave/src/b.mjs': '1', 'release-notes/pending/t.md': note('tooling now measured') });
+  const { items, consumed } = collectRelease({ cwd: r.dir, prevSource: base, source, patterns: PATTERNS });
+  assert.deepEqual(items.map((i) => [i.ref, i.measured, i.notes.map((n) => [n.file, n.refs]), i.edits]), [
+    ['#10', true, [['release-notes/pending/a.md', ['#10', '#20']]], []],
+    ['#20', true, [], ['release-notes/pending/a.md']],
+    // Added by a pull request that changed no enclave code, then edited by
+    // one that did: it belongs to the measured one.
+    ['#31', true, [['release-notes/pending/t.md', ['#31']]], []],
+  ]);
+  assert.equal(items[0].notes[0].fields.heading, 'feature a, fixed');
+  assert.deepEqual(consumed.sort(), ['release-notes/pending/a.md', 'release-notes/pending/t.md']);
+  const { text } = renderEntry({ record: record(), items, source, pcr: { PCR0: hex('b'), PCR1: hex('1'), PCR2: hex('3') }, date: '2026-12-11', buildRun: '1', run: null });
+  assert.match(text, /^## v0\.101\.0 \(2026-12-11\) — Feature a, fixed \(#10, #20\); tooling now measured \(#31\)$/m);
+  assert.match(text, /^- Built on v0\.100\.0 \(`3547d45`\) with #10, #20 and #31\. No backend prerequisite\.$/m);
+});
+
+// release-commit.sh against a local "GitHub": a bare repository as main and a
+// stub gh that accepts the check run.
+function releaseRepo() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rn-commit-'));
+  const remote = path.join(root, 'remote.git');
+  const work = path.join(root, 'work');
+  const other = path.join(root, 'other');
+  const bin = path.join(root, 'bin');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'gh'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, GH_TOKEN: 't', GITHUB_REPOSITORY: 'o/r', RELEASE_REMOTE: remote, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@e', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@e' };
+  const run = (cwd, cmd, args, extra = {}) => execFileSync(cmd, args, { cwd, env: { ...env, ...extra }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const g = (cwd, ...args) => run(cwd, 'git', args).trim();
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', remote]);
+  execFileSync('git', ['init', '-q', '-b', 'main', work]);
+  const put = (dir, file, text) => {
+    fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+    fs.writeFileSync(path.join(dir, file), text);
+  };
+  for (const f of ['scripts/check-drift.py', 'scripts/release-note.mjs', 'scripts/release-commit.sh', '.github/workflows/enclave-build.yml']) {
+    put(work, f, fs.readFileSync(path.join(ROOT, f), 'utf8'));
+  }
+  return { root, remote, work, other, run, g, put };
+}
+
+test('release-commit.sh re-runs a publish on the new main instead of rebasing a stale one', () => {
+  const t = releaseRepo();
+  const { work, other, g, put, run, remote } = t;
+  put(work, 'enclave/src/a.mjs', '1');
+  put(work, 'release-notes/pending/.gitkeep', '');
+  put(work, 'attestation/PUBLISHED_PCR.md', '# P\n\n## v0.100.0 (2026-12-10) — old\n');
+  g(work, 'add', '-A');
+  g(work, 'commit', '-q', '-m', 'base');
+  const base = g(work, 'rev-parse', 'HEAD');
+  const rec = preAccept({ ...record(), current: { ...record().current, source_commit: base.slice(0, 7) } }, hex('b')).record;
+  put(work, 'attestation/published-pcr.json', JSON.stringify(rec, null, 2) + '\n');
+  put(work, 'enclave/src/a.mjs', '2');
+  put(work, 'release-notes/pending/a.md', note('feature a'));
+  g(work, 'add', '-A');
+  g(work, 'commit', '-q', '-m', 'Feature A (#10)');
+  const source = g(work, 'rev-parse', 'HEAD');
+  g(work, 'push', '-q', remote, 'HEAD:main');
+
+  // The publish is computed on this checkout: a.md is unchanged since the
+  // source, so it is consumed (deleted).
+  const pcrFile = path.join(t.root, 'PCR.json');
+  fs.writeFileSync(pcrFile, JSON.stringify({ PCR0: hex('b'), PCR1: hex('1'), PCR2: hex('3') }));
+  const publish = `node scripts/release-note.mjs publish --source ${source} --pcr-json ${pcrFile} --build-run 1 --cutover-run 2 --cutover-date 2026-12-11 --refresh-run 3 --window-start 2026-12-11T10:00:00Z --window-end 2026-12-11T10:30:00Z --out-message ${path.join(t.root, 'msg.txt')}`;
+  run(work, 'bash', ['-c', publish]);
+  assert.ok(!fs.existsSync(path.join(work, 'release-notes/pending/a.md')));
+
+  // Meanwhile a pull request merges an edit of that note into main.
+  execFileSync('git', ['clone', '-q', remote, other]);
+  put(other, 'release-notes/pending/a.md', note('feature a, extended'));
+  g(other, 'commit', '-q', '-am', 'Extend A (#11)');
+  g(other, 'push', '-q', 'origin', 'HEAD:main');
+
+  // Without a regenerate command the stale publish does not apply: the
+  // rebase stops on the modify/delete conflict, is aborted, nothing pushed.
+  const before = g(other, 'rev-parse', 'HEAD');
+  assert.throws(
+    () => run(work, 'bash', ['scripts/release-commit.sh', 'Publish (stale)']),
+    (err) => err.status === 1 && err.stdout.includes('rebase conflict'),
+  );
+  assert.equal(g(work, 'ls-remote', remote, 'refs/heads/main').split('\t')[0], before);
+  assert.ok(!fs.existsSync(path.join(work, '.git/rebase-merge')) && !fs.existsSync(path.join(work, '.git/rebase-apply')), 'the rebase was aborted');
+
+  // With it, the publish is made again on the new main: the edited note is
+  // kept (it changed after the source), the entry still prints the source text.
+  g(work, 'reset', '-q', '--hard', source);
+  run(work, 'bash', ['-c', publish]);
+  run(work, 'bash', ['scripts/release-commit.sh', fs.readFileSync(path.join(t.root, 'msg.txt'), 'utf8').trim()], {
+    RELEASE_REGENERATE: publish,
+    RELEASE_MESSAGE_FILE: path.join(t.root, 'msg.txt'),
+  });
+  g(other, 'pull', '-q', '--ff-only', 'origin', 'main');
+  assert.equal(fs.readFileSync(path.join(other, 'release-notes/pending/a.md'), 'utf8'), note('feature a, extended'));
+  const history = fs.readFileSync(path.join(other, 'attestation/PUBLISHED_PCR.md'), 'utf8');
+  assert.match(history, /— Feature a \(#10\)\n/);
+  assert.ok(!history.includes('extended'));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(other, 'attestation/published-pcr.json'), 'utf8')).current.pcr0, hex('b'));
+  assert.equal(g(other, 'log', '-1', '--format=%P').split(' ').length, 1, 'a plain commit on top of main');
 });

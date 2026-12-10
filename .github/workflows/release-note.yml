@@ -32,8 +32,8 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Unit-test the release-note script
-        run: node --test scripts/release-note.test.mjs
+      - name: Unit-test the release scripts
+        run: node --test scripts/release-note.test.mjs scripts/release-run.test.mjs
 
       - name: Check the release note
         env:

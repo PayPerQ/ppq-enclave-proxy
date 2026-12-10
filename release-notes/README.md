@@ -28,7 +28,14 @@ note.
 
 If your change alters something a pending note already describes (merged but
 not released yet), **edit that note** instead of adding another, so the entry
-does not contradict itself.
+does not contradict itself. Your pull request is then credited beside the
+note's own in the heading (`… (#548, #560)`).
+
+A release prints every note as it was at the commit it releases. If a note is
+edited after that commit (your pull request merged while a release was
+already built), the release prints the earlier version and keeps the note,
+with your edit, pending for the next release; the next preview flags it so
+the part already published can be trimmed.
 
 ## Format
 
