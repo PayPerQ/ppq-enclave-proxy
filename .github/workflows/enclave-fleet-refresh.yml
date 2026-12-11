@@ -133,6 +133,7 @@ jobs:
           RUNNING=$(jq -r .o host.json | sed -n 1p | cut -d' ' -f1); FP=$(jq -r .o host.json | sed -n 1p | cut -d' ' -f2); SHA=$(jq -r .o host.json | sed -n 2p)
           echo "running pcr0: $RUNNING"; echo "eif fingerprint: $FP"; echo "checkout: $SHA"
           [[ "$RUNNING" =~ ^[0-9a-f]{96}$ ]] || { echo "::error::could not read the running measurement (got '$RUNNING'); refusing to bake"; exit 1; }
+          [[ "$FP" =~ ^[0-9]+:[0-9]+:[0-9]+:[0-9a-f]{64}$ ]] || { echo "::error::could not fingerprint the EIF (got '$FP'); refusing to bake"; exit 1; }
           [ -z "$WANT" ] || [ "$RUNNING" = "$WANT" ] || { echo "::error::the host runs ${RUNNING:0:8}, not the release's ${WANT:0:8}; refusing to bake"; exit 1; }
           PCR0=${RUNNING:0:8}
           # SSM runs as root; without safe.directory git prints nothing for the

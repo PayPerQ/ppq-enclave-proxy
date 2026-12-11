@@ -70,13 +70,17 @@ export async function waitForClients({
   for (let i = 1; ; i++) {
     const record = await fetchJson(recordUrl(repo));
     const pin = await fetchJson(PIN_URL);
-    const age = Math.floor(now() - pushedAt);
+    const at = now();
+    const age = Math.floor(at - pushedAt);
     const recordOk = lists(record?.accepted_pcr0);
     const pinOk = pin?.origin === 'published' && lists(pin?.accepted);
-    run = recordOk && pinOk && age >= minAge ? run + 1 : 0;
+    // A sample that finished after the deadline does not count, so the wait
+    // fails at `timeout` even when the requests themselves are slow.
+    const late = at > deadline;
+    run = !late && recordOk && pinOk && age >= minAge ? run + 1 : 0;
     log(`[${i}] record=${recordOk} ppq.ai=${pinOk} (origin ${pin?.origin ?? 'unreachable'}) after ${age}s, ${run}/${streak}`);
     if (run >= streak) return { ok: true, samples: i };
-    if (now() + interval > deadline) {
+    if (late || at + interval > deadline) {
       return {
         ok: false,
         reason: `clients are not positively served ${pcr0.slice(0, 8)} after ${timeout}s (last: record=${recordOk}, ppq.ai origin=${pin?.origin ?? 'unreachable'} listed=${lists(pin?.accepted)}); not swapping`,

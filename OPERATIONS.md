@@ -268,13 +268,20 @@ table; the operational notes are:
   minutes. A stale or `env` answer never counts.
 - If it fails or is cancelled **before the swap**, it withdraws its own
   pre-accept (the commit's `Enclave-Release-Run:` trailer), unless the host
-  is already running it or cannot be read; the summary says which. If it
-  stops **after**, run it again: every step is safe to repeat (an
-  already-listed measurement is not pre-accepted twice, an already-current
-  one is not published twice).
+  is already running it or cannot be read; the summary says which.
+- If it stops **after the swap** (smoke test, re-pin), open that same run and
+  use **Re-run failed jobs**, after fixing the cause. The re-run keeps the
+  run's plan, so it finishes the measurement it swapped to, and every step is
+  safe to repeat: the staged copy is reused, an already-listed measurement is
+  not pre-accepted twice, the release identity replaces its earlier upload.
+  Do **not** start a new release instead: it picks the newest build, which
+  may be a later merge, and refuses to pre-accept that while this
+  measurement is still pending.
 - A green release run has dispatched the fleet refresh; if the dispatch
   fails the run fails and its summary says how to finish: run **Enclave fleet
-  refresh** on `main` with `cutover_run` set to that run's id. The refresh
+  refresh** on `main` with `cutover_run` set to that run's id. That is only
+  for a cutover that succeeded (it recorded the release identity); a cutover
+  that failed after the swap is finished by re-running it, as above. The refresh
   publishes what that run recorded (its `release-identity` artifact) and
   fails, rather than passing quietly, when a pending measurement cannot be
   published (no fleet rolled, no matching release run). By hand with

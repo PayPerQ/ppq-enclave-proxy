@@ -32,6 +32,7 @@ import {
   latestSource,
   main,
   measuredPatterns,
+  ownPreAccept,
   parseNote,
   preAccept,
   publishRecord,
@@ -421,6 +422,91 @@ test('a pull request that edits an existing pending note is credited on it', () 
   assert.match(text, /^- Built on v0\.100\.0 \(`3547d45`\) with #10, #20 and #31\. No backend prerequisite\.$/m);
 });
 
+test('a shared note backend sentence names every pull request that wrote it', () => {
+  const r = repo();
+  const base = r.commit('base', { 'enclave/src/a.mjs': '1', 'enclave/src/b.mjs': '1' });
+  r.commit('Feature A (#10)', { 'enclave/src/a.mjs': '2', 'release-notes/pending/a.md': note('feature a') });
+  r.commit('Fix A (#20)', { 'enclave/src/a.mjs': '3', 'release-notes/pending/a.md': note('feature a, fixed', 'Backend prerequisite: PayPerQ/horse-power#9.') });
+  const source = r.commit('Feature B (#30)', { 'enclave/src/b.mjs': '2', 'release-notes/pending/b.md': note('feature b') });
+  const { items } = collectRelease({ cwd: r.dir, prevSource: base, source, patterns: PATTERNS });
+  const { text } = renderEntry({ record: record(), items, source, pcr: { PCR0: hex('b'), PCR1: hex('1'), PCR2: hex('3') }, date: '2026-12-11', buildRun: '1', run: null });
+  assert.match(text, /^- Built on v0\.100\.0 \(`3547d45`\) with #10, #20 and #30\. Backend prerequisite of #10 and #20: PayPerQ\/horse-power#9\.$/m);
+});
+
+test('a note deleted or renamed on main after the released commit is still printed', () => {
+  const r = repo();
+  const base = r.commit('base', { 'enclave/src/a.mjs': '1', 'enclave/src/b.mjs': '1' });
+  r.commit('Feature A (#10)', { 'enclave/src/a.mjs': '2', 'release-notes/pending/a.md': note('feature a') });
+  const source = r.commit('Feature B (#20)', { 'enclave/src/b.mjs': '2', 'release-notes/pending/b.md': note('feature b') });
+  // After the preview, a docs-only pull request deletes a.md and renames b.md.
+  r.g('rm', '-q', 'release-notes/pending/a.md');
+  r.g('mv', 'release-notes/pending/b.md', 'release-notes/pending/b-renamed.md');
+  r.g('commit', '-q', '-m', 'Tidy notes (#21)');
+  const { items, consumed, carried } = collectRelease({ cwd: r.dir, prevSource: base, source, patterns: PATTERNS });
+  assert.deepEqual(items.map((i) => [i.ref, i.notes.map((n) => n.fields.heading)]), [
+    ['#10', ['feature a']],
+    ['#20', ['feature b']],
+  ]);
+  assert.deepEqual(consumed, ['release-notes/pending/b-renamed.md'], 'the renamed copy is deleted, so it is not released twice');
+  assert.deepEqual(carried, []);
+});
+
+test('paths Git would quote are still matched as enclave code and notes', () => {
+  const r = repo();
+  fs.mkdirSync(path.join(r.dir, '.github/workflows'), { recursive: true });
+  fs.copyFileSync(path.join(ROOT, '.github/workflows/enclave-build.yml'), path.join(r.dir, '.github/workflows/enclave-build.yml'));
+  const base = r.commit('base', { 'enclave/src/a.mjs': '1', 'release-notes/pending/.gitkeep': '' });
+  const source = r.commit('Accents (#10)', { 'enclave/src/café.mjs': '1', 'release-notes/pending/café.md': note('accents') });
+  const quiet = (fn) => {
+    const log = console.log;
+    console.log = () => {};
+    try {
+      return fn();
+    } finally {
+      console.log = log;
+    }
+  };
+  // The note name is invalid (lowercase ASCII only), which proves it was read.
+  assert.equal(quiet(() => main(['check', '--base', base, '--head', source], r.dir)), 1);
+  const changes = collectRelease({ cwd: r.dir, prevSource: base, source, patterns: PATTERNS });
+  assert.deepEqual(changes.items.map((i) => [i.ref, i.measured, i.notes.map((n) => n.file)]), [['#10', true, ['release-notes/pending/café.md']]]);
+  r.g('rm', '-q', 'release-notes/pending/café.md');
+  const fixed = r.commit('Accents, valid note name (#12)', { 'release-notes/pending/accents.md': note('accents') });
+  assert.equal(quiet(() => main(['check', '--base', source, '--head', fixed], r.dir)), 0);
+  const noNote = r.commit('Accents, no note (#13)', { 'enclave/src/naïve.mjs': '1' });
+  assert.equal(quiet(() => main(['check', '--base', fixed, '--head', noNote], r.dir)), 1, 'a quoted enclave path still needs a note');
+});
+
+test('withdraw --run-id removes only that run\'s own pre-accept', () => {
+  const r = repo();
+  r.commit('base', { 'attestation/published-pcr.json': JSON.stringify(record(), null, 2) + '\n' });
+  const pending = preAccept(record(), hex('b')).record;
+  r.write('attestation/published-pcr.json', JSON.stringify(pending, null, 2) + '\n');
+  r.g('commit', '-q', '-am', `Pre-accept PCR0 bbbbbbbb (src 1234567)\n\nEnclave-Release-Run: 77`);
+  assert.equal(ownPreAccept(r.dir, hex('b'), '77'), true);
+  assert.equal(ownPreAccept(r.dir, hex('b'), '78'), false, 'another run');
+  const quiet = (fn) => {
+    const err = console.error;
+    const log = console.log;
+    console.error = () => {};
+    console.log = () => {};
+    try {
+      return fn();
+    } finally {
+      console.error = err;
+      console.log = log;
+    }
+  };
+  // An emergency edit lands on main after the pre-accept and keeps the entry.
+  r.write('attestation/published-pcr.json', JSON.stringify({ ...pending, note: 'emergency' }, null, 2) + '\n');
+  r.g('commit', '-q', '-am', 'Emergency record edit (#99)');
+  assert.equal(quiet(() => main(['withdraw', '--pcr0', hex('b'), '--run-id', '77'], r.dir)), 1, 'refused: no longer this run\'s entry');
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(r.dir, 'attestation/published-pcr.json'), 'utf8')).accepted_pcr0, pending.accepted_pcr0);
+  r.g('reset', '-q', '--hard', 'HEAD~1');
+  assert.equal(quiet(() => main(['withdraw', '--pcr0', hex('b'), '--run-id', '77'], r.dir)), 0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(r.dir, 'attestation/published-pcr.json'), 'utf8')).accepted_pcr0, record().accepted_pcr0);
+});
+
 // ---------------------------------------------------------------- the agent hook
 
 test('the hook only looks at pushes and new pull requests', () => {
@@ -500,7 +586,8 @@ test('the hook command exits 2 with the reason on stderr, and 0 when it cannot d
 
 // release-commit.sh against a local "GitHub": a bare repository as main.
 function releaseRepo() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rn-commit-'));
+  // A space in the path, so the commands built from it must quote it.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rn commit-'));
   const remote = path.join(root, 'remote.git');
   const work = path.join(root, 'work');
   const other = path.join(root, 'other');
@@ -541,7 +628,10 @@ test('release-commit.sh re-runs a publish on the new main instead of rebasing a 
   // source, so it is consumed (deleted).
   const pcrFile = path.join(t.root, 'PCR.json');
   fs.writeFileSync(pcrFile, JSON.stringify({ PCR0: hex('b'), PCR1: hex('1'), PCR2: hex('3') }));
-  const publish = `node scripts/release-note.mjs publish --source ${source} --pcr-json ${pcrFile} --build-run 1 --cutover-run 2 --cutover-date 2026-12-11 --refresh-run 3 --window-start 2026-12-11T10:00:00Z --window-end 2026-12-11T10:30:00Z --out-message ${path.join(t.root, 'msg.txt')}`;
+  // Paths are single-quoted: the command is run through a shell, and a
+  // temporary directory may contain spaces.
+  const q = (s) => `'${s.replace(/'/g, `'\\''`)}'`;
+  const publish = `node scripts/release-note.mjs publish --source ${source} --pcr-json ${q(pcrFile)} --build-run 1 --cutover-run 2 --cutover-date 2026-12-11 --refresh-run 3 --window-start 2026-12-11T10:00:00Z --window-end 2026-12-11T10:30:00Z --out-message ${q(path.join(t.root, 'msg.txt'))}`;
   run(work, 'bash', ['-c', publish]);
   assert.ok(!fs.existsSync(path.join(work, 'release-notes/pending/a.md')));
 

@@ -292,7 +292,10 @@ jobs:
           node scripts/release-note.mjs pre-accept --pcr0 "$PCR0"
           RELEASE_REGENERATE="node scripts/release-note.mjs pre-accept --pcr0 $PCR0" \
             bash scripts/release-commit.sh "$(printf 'Pre-accept PCR0 %s (src %s)\n\nEnclave-Release-Run: %s' "${PCR0:0:8}" "${SRC:0:7}" "$GITHUB_RUN_ID")"
-          echo "pushed_at=$(date -u +%s)" >> "$GITHUB_OUTPUT"
+          # HEAD is now main as pushed, or main as found if it already listed
+          # the measurement; either way its newest record change is the time
+          # to measure the wait from.
+          echo "pushed_at=$(git log -1 --format=%ct HEAD -- attestation/published-pcr.json)" >> "$GITHUB_OUTPUT"
 
       # Browsers read the record straight from GitHub; ppq.ai/api/enclave-pin
       # reads it through GitHub's CDN and caches it per instance, and serves a
@@ -556,6 +559,9 @@ jobs:
           path: identity/release-identity.json
           retention-days: 90
           if-no-files-found: error
+          # A re-run of a failed job keeps the run id; replace this run's
+          # earlier upload instead of failing on the name.
+          overwrite: true
 
       # Now that the new measurement is confirmed running, drop everything from
       # the CMK allow-list except it and the measurement it replaced.
@@ -669,12 +675,15 @@ jobs:
       # fresh main and the live host, each of which leaves the entry in place
       # if it does not hold:
       #   - it is still pending;
-      #   - the newest record commit is this run's pre-accept (its
-      #     `Enclave-Release-Run:` trailer), so a hand edit or another run's
-      #     entry is never removed; any attempt of this run counts;
       #   - the host is readable and does NOT run it: an earlier attempt of
       #     this run may have swapped already, and withdrawing a running
-      #     measurement is an outage, while a stale entry is not.
+      #     measurement is an outage, while a stale entry is not;
+      #   - the newest record commit is this run's pre-accept (its
+      #     `Enclave-Release-Run:` trailer), so a hand edit or another run's
+      #     entry is never removed; any attempt of this run counts. This one
+      #     is part of the withdraw command itself (--run-id), so it holds
+      #     again when release-commit.sh re-runs the command on a main that
+      #     moved meanwhile.
       - name: Withdraw the pre-accept (the swap never started)
         id: withdraw
         if: (failure() || cancelled()) && steps.preaccept.outcome != 'skipped' && steps.swap.outcome == 'skipped'
@@ -691,9 +700,6 @@ jobs:
           git fetch -q "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" main
           git reset -q --hard FETCH_HEAD
           [ "$(node scripts/release-note.mjs status --pcr0 "$PCR0")" = pending ] || { echo "${PCR0:0:8} is not pending on main; nothing to withdraw"; exit 0; }
-          LAST=$(git log -1 --format=%B HEAD -- attestation/published-pcr.json)
-          { [[ "${LAST%%$'\n'*}" == "Pre-accept PCR0 ${PCR0:0:8} "* ]] && grep -qx "Enclave-Release-Run: $GITHUB_RUN_ID" <<<"$LAST"; } \
-            || keep "the newest record change on main is not this run's pre-accept"
           ID=$(aws ssm send-command --instance-ids "$INSTANCE_ID" --document-name AWS-RunShellScript \
             --parameters commands='["nitro-cli describe-enclaves"]' --query Command.CommandId --output text) || keep "could not ask the host what it runs"
           bash scripts/ci-ssm-wait.sh "$ID" "$INSTANCE_ID" 120
@@ -702,9 +708,11 @@ jobs:
           [ "$(jq -r .s running.json)" = Success ] || keep "could not read what the host runs"
           RUNNING=$(jq -r '.o | fromjson | if length > 0 then .[0].Measurements.PCR0 else "none" end' running.json 2>/dev/null) || keep "could not parse what the host runs"
           [ "$RUNNING" != "$PCR0" ] || keep "the host is running it (an earlier attempt swapped)"
-          node scripts/release-note.mjs withdraw --pcr0 "$PCR0"
-          RELEASE_REGENERATE="node scripts/release-note.mjs withdraw --pcr0 $PCR0" \
-            bash scripts/release-commit.sh "$(printf 'Withdraw PCR0 %s: the release stopped before the swap\n\nEnclave-Release-Run: %s' "${PCR0:0:8}" "$GITHUB_RUN_ID")"
+          WITHDRAW="node scripts/release-note.mjs withdraw --pcr0 $PCR0 --run-id $GITHUB_RUN_ID"
+          $WITHDRAW || keep "the newest record change on main is not this run's pre-accept"
+          RELEASE_REGENERATE="$WITHDRAW" \
+            bash scripts/release-commit.sh "$(printf 'Withdraw PCR0 %s: the release stopped before the swap\n\nEnclave-Release-Run: %s' "${PCR0:0:8}" "$GITHUB_RUN_ID")" \
+            || keep "main moved while withdrawing and the entry is no longer this run's pre-accept, or the push failed (log above)"
           echo "Withdrew ${PCR0:0:8} from accepted_pcr0; nothing was swapped." >> "$GITHUB_STEP_SUMMARY"
 
       # A cutover that stops after the swap leaves production degraded, and

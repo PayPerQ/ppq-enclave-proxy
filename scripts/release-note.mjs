@@ -17,7 +17,9 @@
 //   latest-source [rev]        newest first-parent commit of rev (HEAD) that changes enclave code
 //   preview  --source <sha> --pcr-json <file> --build-run <id>
 //   pre-accept --pcr0 <hex>    list a measurement ahead of `current`
-//   withdraw --pcr0 <hex>      remove a pending measurement again
+//   withdraw --pcr0 <hex> [--run-id <id>]
+//                              remove a pending measurement again (only that
+//                              run's own pre-accept, with --run-id)
 //   status --pcr0 <hex>        prints current, pending or unknown
 //   publish  --source <sha> --pcr-json <file> --build-run <id>
 //            --cutover-run <id> --cutover-date <YYYY-MM-DD> --refresh-run <id>
@@ -186,15 +188,17 @@ function cmdNew(args, cwd) {
 
 // ---------------------------------------------------------------- check
 
+// Paths are read NUL-delimited (-z) everywhere: Git quotes and escapes a
+// path with unusual characters otherwise ("enclave/src/caf\303\251.mjs"), and
+// the quoted form would not match the measured paths.
 function parseNameStatus(text) {
-  return text
-    .split('\n')
-    .filter(Boolean)
-    .map((line) => {
-      const [status, file] = line.split('\t');
-      return { status: status[0], file };
-    });
+  const parts = text.split('\0');
+  const out = [];
+  for (let i = 0; i + 1 < parts.length; i += 2) out.push({ status: parts[i][0], file: parts[i + 1] });
+  return out;
 }
+
+const splitZ = (text) => text.split('\0').filter(Boolean);
 
 /** The pull-request rule, as a pure function of what changed.
  * changes: [{status: 'A'|'M'|'D', file}]; notes: {path: text} for every
@@ -256,16 +260,16 @@ function gatherCheck(args, cwd) {
   if (args.base && args.head) {
     // CI: compare the pull request's head with where it forked from main.
     const range = `${args.base}...${args.head}`;
-    changes = parseNameStatus(git(['diff', '--name-status', '--no-renames', range], cwd));
+    changes = parseNameStatus(git(['diff', '-z', '--name-status', '--no-renames', range], cwd));
     historyDiff = git(['diff', range, '--', HISTORY], cwd);
-    const listed = git(['ls-tree', '-r', '--name-only', args.head, `${NOTES_DIR}/`], cwd).split('\n').filter((f) => f.endsWith('.md'));
+    const listed = splitZ(git(['ls-tree', '-r', '-z', '--name-only', args.head, `${NOTES_DIR}/`], cwd)).filter((f) => f.endsWith('.md'));
     for (const f of listed) notes[f] = git(['show', `${args.head}:${f}`], cwd);
   } else {
     // Local: committed and uncommitted work since this branch left main.
     const upstream = gitOk(['rev-parse', '--verify', '-q', 'origin/main'], cwd) ? 'origin/main' : 'main';
     const base = git(['merge-base', upstream, 'HEAD'], cwd).trim();
-    changes = parseNameStatus(git(['diff', '--name-status', '--no-renames', base], cwd));
-    for (const f of git(['ls-files', '--others', '--exclude-standard'], cwd).split('\n').filter(Boolean)) {
+    changes = parseNameStatus(git(['diff', '-z', '--name-status', '--no-renames', base], cwd));
+    for (const f of splitZ(git(['ls-files', '-z', '--others', '--exclude-standard'], cwd))) {
       changes.push({ status: 'A', file: f });
     }
     historyDiff = git(['diff', base, '--', HISTORY], cwd);
@@ -390,17 +394,24 @@ function prOf(subject, body) {
  * (deleted by the publish); a note edited after it is `carried`: printed at
  * its released version and kept pending, so the later edit is not lost. */
 export function collectRelease({ cwd = process.cwd(), prevSource, source, head = 'HEAD', patterns }) {
-  const atHead = new Set(listNotes(cwd, head));
-  const pending = listNotes(cwd, source).filter((f) => atHead.has(f));
+  // What the release prints is the notes as they were at the released commit:
+  // that is what the preview showed and the approver approved, so a later
+  // change on main (an edit, a rename, a deletion) never drops or rewrites
+  // it. The tree at `head` only decides what to delete: a note whose text is
+  // still unchanged there, under any name, is consumed; one edited since stays
+  // pending (carried).
+  const pending = listNotes(cwd, source);
+  const atHead = listNotes(cwd, head);
   const blob = (rev, f) => (gitOk(['rev-parse', `${rev}:${f}`], cwd) || '').trim();
-  const consumed = pending.filter((f) => blob(source, f) === blob(head, f));
-  const carried = pending.filter((f) => !consumed.includes(f));
+  const released = new Set(pending.map((f) => blob(source, f)));
+  const consumed = atHead.filter((f) => released.has(blob(head, f)));
+  const carried = pending.filter((f) => atHead.includes(f) && !consumed.includes(f));
   const inPlay = new Set(pending);
   const log = git(['log', '--first-parent', '--reverse', '--format=%H', `${prevSource}..${source}`], cwd).split('\n').filter(Boolean);
   const commits = log.map((sha) => {
     const subject = git(['log', '-1', '--format=%s', sha], cwd).trim();
     const body = git(['log', '-1', '--format=%b', sha], cwd);
-    const changes = parseNameStatus(git(['diff', '--name-status', '--no-renames', `${sha}^1`, sha], cwd));
+    const changes = parseNameStatus(git(['diff', '-z', '--name-status', '--no-renames', `${sha}^1`, sha], cwd));
     const pr = prOf(subject, body) || { ref: `\`${sha.slice(0, 7)}\``, title: subject };
     return {
       ...pr,
@@ -436,8 +447,7 @@ export function collectRelease({ cwd = process.cwd(), prevSource, source, head =
 }
 
 function listNotes(cwd, rev) {
-  const out = gitOk(['ls-tree', '-r', '--name-only', rev, `${NOTES_DIR}/`], cwd) || '';
-  return out.split('\n').filter((f) => f.endsWith('.md'));
+  return splitZ(gitOk(['ls-tree', '-r', '-z', '--name-only', rev, `${NOTES_DIR}/`], cwd) || '').filter((f) => f.endsWith('.md'));
 }
 
 // ---------------------------------------------------------------- the entry
@@ -453,6 +463,7 @@ export function joinRefs(refs) {
   return `${refs.slice(0, -1).join(', ')} and ${refs[refs.length - 1]}`;
 }
 
+const andRefs = (refs) => (refs.length > 1 ? `${refs.slice(0, -1).join(', ')} and ${refs[refs.length - 1]}` : refs[0]);
 const capitalize = (s) => (/^[a-z]/.test(s) ? s[0].toUpperCase() + s.slice(1) : s);
 const hhmm = (iso) => iso.slice(11, 16);
 
@@ -475,7 +486,7 @@ export function renderEntry({ record, items, source, pcr, date, buildRun, run })
   for (const item of [...measured, ...mentions]) item.notes.forEach((n) => n.body && lines.push(n.body));
 
   let closing = `- Built on ${prev.version} (\`${prev.source_commit}\`) with ${joinRefs(measured.map((i) => i.ref))}.`;
-  const backends = measured.flatMap((i) => i.notes.map((n) => ({ ref: i.ref, text: n.fields.backend })));
+  const backends = measured.flatMap((i) => i.notes.map((n) => ({ ref: andRefs(n.refs || [i.ref]), text: n.fields.backend })));
   const everyNoted = measured.every((i) => i.notes.length || i.edits?.length);
   if (everyNoted && backends.length && backends.every((b) => b.text === 'none')) {
     closing += ' No backend prerequisite.';
@@ -636,8 +647,23 @@ function cmdPublish(args, cwd) {
   return 0;
 }
 
+/** Whether the newest change to the record at HEAD is the pre-accept of
+ * `pcr0` made by release run `runId` (its Enclave-Release-Run trailer). */
+export function ownPreAccept(cwd, pcr0, runId) {
+  const message = git(['log', '-1', '--format=%B', 'HEAD', '--', RECORD], cwd);
+  const lines = message.split('\n');
+  return lines[0].startsWith(`Pre-accept PCR0 ${pcr0.slice(0, 8)} `) && lines.some((l) => l.trim() === `Enclave-Release-Run: ${runId}`);
+}
+
 function cmdRecord(args, cwd, op) {
   const pcr0 = needPcr0(args);
+  // A withdraw with --run-id removes only that run's own pre-accept. The
+  // release workflow passes it on every attempt, including the one
+  // release-commit.sh makes again on a main that moved, so an edit that
+  // landed in between is never undone.
+  if (args['run-id'] && !ownPreAccept(cwd, pcr0, String(args['run-id']))) {
+    throw new Error(`the newest record change is not the pre-accept of ${pcr0.slice(0, 8)} by run ${args['run-id']}; not withdrawing`);
+  }
   const file = path.join(cwd, RECORD);
   const { record, changed } = op(readJson(file), pcr0);
   if (changed) writeJson(file, record);

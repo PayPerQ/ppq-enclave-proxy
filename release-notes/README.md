@@ -34,11 +34,14 @@ not released yet), **edit that note** instead of adding another, so the entry
 does not contradict itself. Your pull request is then credited beside the
 note's own in the heading (`… (#548, #560)`).
 
-A release prints every note as it was at the commit it releases. If a note is
-edited after that commit (your pull request merged while a release was
-already built), the release prints the earlier version and keeps the note,
-with your edit, pending for the next release; the next preview flags it so
-the part already published can be trimmed.
+A release prints every note as it was at the commit it releases, which is
+what its preview showed. A note deleted or renamed on `main` after that
+commit is still printed. If a note is edited after that commit (your pull
+request merged while a release was already built), the release prints the
+earlier version and keeps the note, with your edit, pending for the next
+release. That release's preview flags it; trim the part it already published
+from the note right after it, because the next preview cannot tell which
+part that was.
 
 ## Format
 

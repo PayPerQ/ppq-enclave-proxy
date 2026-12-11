@@ -66,6 +66,18 @@ test('a published-stale or env answer is not evidence, even when it lists the me
   }
 });
 
+test('a sample that finishes after the deadline does not count, however slow the requests', async () => {
+  const w = world(() => ({ record: both, pin: { origin: 'published', accepted: both } }));
+  const fetchJson = w.fetchJson;
+  w.fetchJson = async (url) => {
+    await w.sleep(60);
+    return fetchJson(url);
+  };
+  const r = await wait(w, { timeout: 100, minAge: 0, streak: 1 });
+  assert.equal(r.ok, false, 'the only passing sample ended at 120 s, past the 100 s deadline');
+  assert.match(r.reason, /after 100s/);
+});
+
 test('an unreachable route or record fails closed', async () => {
   assert.equal((await wait(world(() => ({ record: both, pin: null })))).ok, false);
   assert.equal((await wait(world(() => ({ record: null, pin: { origin: 'published', accepted: both } })))).ok, false);
@@ -181,18 +193,22 @@ function host() {
     path.join(bin, 'nitro-cli'),
     `#!/bin/sh
 case "$1" in
-  describe-eif) c=$(cat "$3" 2>/dev/null) || exit 1; printf '{"Measurements":{"PCR0":"%s"}}' "$c" ;;
+  describe-eif) c=$(cat "$3" 2>/dev/null) || exit 1; printf '{"Measurements":{"PCR0":"%s"}}' "$c"
+    # A build rewriting the file while it is measured (same bytes, new inode).
+    if [ -n "$FAKE_REWRITE" ] && [ "$3" = "$FAKE_REWRITE" ]; then cp "$3" "$3.w" && mv "$3.w" "$3"; fi ;;
   describe-enclaves) if [ -n "$FAKE_RUNNING" ]; then printf '[{"State":"RUNNING","Measurements":{"PCR0":"%s"}}]' "$FAKE_RUNNING"; else echo '[]'; fi ;;
   *) exit 2 ;;
 esac
 `,
     { mode: 0o755 },
   );
+  // chmod that fails on the read-only step when FAKE_CHMOD_FAIL is set.
+  fs.writeFileSync(path.join(bin, 'chmod'), `#!/bin/sh\n[ -n "$FAKE_CHMOD_FAIL" ] && [ "$1" = 444 ] && exit 1\nexec /bin/chmod "$@"\n`, { mode: 0o755 });
   const eif = path.join(dir, 'build/ppq-enclave-proxy.eif');
   const stage = path.join(dir, 'eif');
   fs.mkdirSync(path.dirname(eif));
-  const run = (args, running = '') =>
-    spawnSync('bash', [path.join(ROOT, 'scripts/host-eif.sh'), ...args], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, FAKE_RUNNING: running }, encoding: 'utf8' });
+  const run = (args, running = '', env = {}) =>
+    spawnSync('bash', [path.join(ROOT, 'scripts/host-eif.sh'), ...args], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, FAKE_RUNNING: running, ...env }, encoding: 'utf8' });
   return { dir, eif, stage, run, build: (pcr0) => fs.writeFileSync(eif, pcr0) };
 }
 
@@ -268,6 +284,41 @@ test('bake-check binds the AMI to the release and restores an EIF a later build 
   const none = h.run(['bake-check', NEW, h.eif, h.stage], NEW);
   assert.notEqual(none.status, 0);
   assert.match(none.stderr, /Refusing to bake/);
+});
+
+test('bake-check keeps a newer build it has to replace, so that build can still be released', () => {
+  const h = host();
+  h.build(NEW);
+  assert.equal(h.run(['stage', NEW, h.eif, h.stage], OLD).status, 0);
+  // Build C finishes while release NEW is still rolling the fleet.
+  h.build(hex('c'));
+  const restored = h.run(['bake-check', NEW, h.eif, h.stage], NEW);
+  assert.equal(restored.status, 0, restored.stderr);
+  assert.equal(fs.readFileSync(h.eif, 'utf8'), NEW, 'the fleet boots the running image');
+  assert.equal(fs.readFileSync(path.join(h.stage, `${hex('c')}.eif`), 'utf8'), hex('c'), 'C is kept');
+  // C's release stages it although the build path no longer holds it.
+  const next = h.run(['stage', hex('c'), h.eif, h.stage], NEW);
+  assert.equal(next.status, 0, next.stderr);
+  assert.equal(next.stdout.trim(), path.join(h.stage, `${hex('c')}.eif`));
+});
+
+test('host-eif fails instead of passing on a fingerprint it could not take or a file that changed', () => {
+  const h = host();
+  const missing = h.run(['fingerprint', path.join(h.dir, 'nope.eif')], NEW);
+  assert.notEqual(missing.status, 0, 'no empty fingerprint');
+  h.build(NEW);
+  assert.equal(h.run(['stage', NEW, h.eif, h.stage], OLD).status, 0);
+  const moving = h.run(['bake-check', NEW, h.eif, h.stage], NEW, { FAKE_REWRITE: h.eif });
+  assert.notEqual(moving.status, 0);
+  assert.match(moving.stderr, /changed while it was checked/);
+});
+
+test('stage installs nothing if making the copy read-only fails', () => {
+  const h = host();
+  h.build(NEW);
+  const r = h.run(['stage', NEW, h.eif, h.stage], OLD, { FAKE_CHMOD_FAIL: '1' });
+  assert.equal(r.status, 3);
+  assert.deepEqual(fs.readdirSync(h.stage), [], 'no copy and no temporary file');
 });
 
 test('the scripts the workflows send over SSM stay small enough to inline', () => {

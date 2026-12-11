@@ -24,8 +24,9 @@
 # the service keeps running. Fleet boxes still boot the build path
 # (scripts/fleet/boot-enclave.sh), so `bake-check` makes sure that path holds
 # the running image (restoring it from the staged copy if a build replaced
-# it) and prints a fingerprint the workflow compares again once the snapshot
-# has started.
+# it, after staging that newer build so its own release can still use it)
+# and prints a fingerprint, taken around a measurement of the same file, that
+# the workflow compares again once the snapshot has started.
 #
 # usage:
 #   host-eif.sh stage <pcr0> <eif> <dir>        prints the staged path; exit 3 on a mismatch
@@ -58,17 +59,16 @@ PY
 is_pcr0() { [[ "$1" =~ ^[0-9a-f]{96}$ ]]; }
 
 # Copy $1 next to $2 and move it into place only if the copy measures $3.
+# Every step is checked here: callers run it as `copy_verified … || die`, and
+# bash ignores errexit inside a function called that way.
 copy_verified() {
-  local src=$1 dest=$2 want=$3 tmp got
-  tmp=$(mktemp "$(dirname "$dest")/.eif.XXXXXX")
-  cp "$src" "$tmp"
-  got=$(measure "$tmp")
-  if [ "$got" != "$want" ]; then
-    rm -f "$tmp"
-    return 1
+  local src=$1 dest=$2 want=$3 tmp
+  tmp=$(mktemp "$(dirname "$dest")/.eif.XXXXXX") || return 1
+  if cp "$src" "$tmp" && [ "$(measure "$tmp")" = "$want" ] && chmod 444 "$tmp" && mv -f "$tmp" "$dest"; then
+    return 0
   fi
-  chmod 444 "$tmp"
-  mv -f "$tmp" "$dest"
+  rm -f "$tmp"
+  return 1
 }
 
 cmd=${1:-}
@@ -109,19 +109,31 @@ case "$cmd" in
       [ "$run" = "$want" ] || die "the host runs ${run:0:8}…, not the release's ${want:0:8}…; refusing to bake"
     fi
     want=$run
-    if [ "$(measure "$eif")" != "$want" ]; then
+    got=$(measure "$eif")
+    if [ "$got" != "$want" ]; then
       staged="$dir/$want.eif"
       [ -s "$staged" ] && [ "$(measure "$staged")" = "$want" ] \
         || die "the EIF on disk is not the running enclave (${want:0:8}…) and there is no staged copy of it; a box booted from this AMI would run an image that is not accepted. Refusing to bake."
+      # A later build wrote $eif: stage it first, so its own release finds it
+      # there (stage never reads the build path again) instead of a rebuild.
+      if is_pcr0 "$got" && [ ! -s "$dir/$got.eif" ]; then
+        copy_verified "$eif" "$dir/$got.eif" "$got" || die "could not keep the newer build ${got:0:8}…"
+      fi
       copy_verified "$staged" "$eif" "$want" || die "could not restore $eif from $staged"
       chmod 644 "$eif"
-      echo "host-eif: restored $eif from the staged copy of ${want:0:8}… (a build had replaced it)" >&2
+      echo "host-eif: restored $eif from the staged copy of ${want:0:8}… (build ${got:0:8}… kept in $dir)" >&2
     fi
-    echo "$want $(fingerprint "$eif")"
+    # Fingerprint, measure, fingerprint: equal fingerprints mean the file
+    # measured is the file fingerprinted, even if a build writes meanwhile.
+    fp=$(fingerprint "$eif")
+    [ "$(measure "$eif")" = "$want" ] && [ "$(fingerprint "$eif")" = "$fp" ] \
+      || die "the EIF changed while it was checked (a build?); run the refresh again"
+    echo "$want $fp"
     ;;
   fingerprint)
     [ $# -eq 1 ] || die "usage: fingerprint <eif>"
-    echo "$(running) $(fingerprint "$1")"
+    fp=$(fingerprint "$1")
+    echo "$(running) $fp"
     ;;
   *)
     die "usage: host-eif.sh <stage|bake-check|fingerprint> …" 2
