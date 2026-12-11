@@ -15,6 +15,12 @@
             "if": "Bash(git * push *)",
             "command": "node \"$CLAUDE_PROJECT_DIR/scripts/release-note.mjs\" hook",
             "timeout": 30
+          },
+          {
+            "type": "command",
+            "if": "Bash(git * push)",
+            "command": "node \"$CLAUDE_PROJECT_DIR/scripts/release-note.mjs\" hook",
+            "timeout": 30
           }
         ]
       }

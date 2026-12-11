@@ -202,11 +202,11 @@ const splitZ = (text) => text.split('\0').filter(Boolean);
 
 /** The pull-request rule, as a pure function of what changed.
  * changes: [{status: 'A'|'M'|'D', file}]; notes: {path: text} for the notes
- * the change adds or edits; addsHistoryEntry: whether PUBLISHED_PCR.md gains
- * a "## v" heading. Only the notes a change touches are validated: a broken
+ * the change adds or edits; editsHistoryEntries: whether PUBLISHED_PCR.md
+ * gains or loses a "## v" heading (deleting the file loses them all). Only the notes a change touches are validated: a broken
  * note already on main must not block unrelated work (the release falls back
  * to the PR title for it and says so). */
-export function checkChanges({ changes, notes, patterns, allowRecordEdit = false, addsHistoryEntry = false }) {
+export function checkChanges({ changes, notes, patterns, allowRecordEdit = false, editsHistoryEntries = false }) {
   const errors = [];
   const enclave = changes.filter((c) => isMeasured(c.file, patterns)).map((c) => c.file);
   const touchedNotes = changes.filter(
@@ -246,7 +246,9 @@ export function checkChanges({ changes, notes, patterns, allowRecordEdit = false
       `edit, add the label "${RECORD_LABEL}" to the pull request.`,
     ];
     if (changes.some((c) => c.file === RECORD)) errors.push([`${RECORD} is edited by hand.`, ...why].join('\n'));
-    if (addsHistoryEntry) errors.push([`${HISTORY} gains a new release entry by hand.`, ...why].join('\n'));
+    if (editsHistoryEntries || changes.some((c) => c.file === HISTORY && c.status === 'D')) {
+      errors.push([`${HISTORY} gains or loses a release entry by hand.`, ...why].join('\n'));
+    }
   }
   return { errors, enclave, touchedNotes: touchedNotes.map((c) => c.file) };
 }
@@ -280,8 +282,8 @@ function gatherCheck(args, cwd) {
   for (const c of changes) {
     if (c.status !== 'D' && c.file.startsWith(`${NOTES_DIR}/`) && c.file.endsWith('.md')) notes[c.file] = readNote(c.file);
   }
-  const addsHistoryEntry = historyDiff.split('\n').some((l) => l.startsWith('+## v'));
-  return checkChanges({ changes, notes, patterns, allowRecordEdit: !!args['allow-record-edit'], addsHistoryEntry });
+  const editsHistoryEntries = historyDiff.split('\n').some((l) => l.startsWith('+## v') || l.startsWith('-## v'));
+  return checkChanges({ changes, notes, patterns, allowRecordEdit: !!args['allow-record-edit'], editsHistoryEntries });
 }
 
 function cmdCheck(args, cwd) {
@@ -309,8 +311,10 @@ function cmdCheck(args, cwd) {
 
 // ---------------------------------------------------------------- agent hook
 
-// A `git push`, also with options before the subcommand (`git -C dir push`).
-const GIT_PUSH = /\bgit(?:\s+-[cC]\s+\S+)*\s+push\b/;
+// A `git push` where a command starts (the start, or after ; & | ( or a
+// newline), also with options before the subcommand (`git -C dir push`).
+// Text that only mentions it (`git log --grep='git push'`) does not count.
+const GIT_PUSH = /(?:^|[;&|(\n])\s*git(?:\s+-[cC]\s+\S+)*\s+push\b/;
 
 /** The Claude Code hook (.claude/settings.json), run before a `git push`. It
  * runs the same check an agent runs by hand: this branch's committed and
@@ -401,11 +405,20 @@ export function collectRelease({ cwd = process.cwd(), prevSource, source, head =
   // it. The tree at `head` only decides what to delete: a note whose text is
   // still unchanged there, under any name, is consumed; one edited since stays
   // pending (carried).
+  // A note a measured commit after the released one touched is carried even
+  // if its text is back to the released one: that commit's change is not in
+  // this release and needs the note.
   const pending = listNotes(cwd, source);
   const atHead = listNotes(cwd, head);
   const blob = (rev, f) => (gitOk(['rev-parse', `${rev}:${f}`], cwd) || '').trim();
   const released = new Set(pending.map((f) => blob(source, f)));
-  const consumed = atHead.filter((f) => released.has(blob(head, f)));
+  const editedLater = new Set();
+  for (const sha of git(['log', '--first-parent', '--format=%H', `${source}..${head}`], cwd).split('\n').filter(Boolean)) {
+    const changes = parseNameStatus(git(['diff', '-z', '--name-status', '--no-renames', `${sha}^1`, sha], cwd));
+    if (!changes.some((c) => isMeasured(c.file, patterns))) continue;
+    for (const c of changes) if (c.status !== 'D' && c.file.startsWith(`${NOTES_DIR}/`)) editedLater.add(c.file);
+  }
+  const consumed = atHead.filter((f) => released.has(blob(head, f)) && !editedLater.has(f));
   const carried = pending.filter((f) => atHead.includes(f) && !consumed.includes(f));
   const inPlay = new Set(pending);
   const log = git(['log', '--first-parent', '--reverse', '--format=%H', `${prevSource}..${source}`], cwd).split('\n').filter(Boolean);
@@ -456,6 +469,10 @@ export function collectRelease({ cwd = process.cwd(), prevSource, source, head =
     const note = read(f);
     if (note) items.push({ ref: null, title: f, measured: false, notes: [note], edits: [] });
   }
+  // An edit of another PR's note credits the editor only if that note is
+  // printed; if it was invalid, the editor falls back to its title too.
+  const printed = new Set(items.flatMap((i) => i.notes.map((n) => n.file)));
+  for (const i of items) i.edits = i.edits.filter((f) => printed.has(f));
   return { items, consumed, carried, invalid };
 }
 
@@ -651,14 +668,16 @@ function cmdPublish(args, cwd) {
     windowEnd: args['window-end'],
   };
   const r = release(args, cwd, run);
+  const refs = r.items.filter((i) => i.measured).map((i) => i.ref).join(', ');
+  const message = `Publish PCR0 ${pcr.PCR0.slice(0, 8)} as ${r.entry.version} and prune ${r.record.current.pcr0.slice(0, 8)} (${refs})`;
+  // First, so a failure to write it leaves nothing published: a retry would
+  // find the measurement current and have no message to commit with.
+  if (args['out-message']) fs.writeFileSync(args['out-message'], message + '\n');
   const historyPath = path.join(cwd, HISTORY);
   fs.writeFileSync(historyPath, insertEntry(fs.readFileSync(historyPath, 'utf8'), r.entry.text));
   writeJson(recordPath, publishRecord(r.record, { version: r.entry.version, date: r.date, source: r.source, pcr }));
   for (const f of r.consumed) fs.unlinkSync(path.join(cwd, f));
   for (const f of r.carried) console.log(`kept ${f}: edited after ${r.source.slice(0, 7)}, so it stays pending for the next release`);
-  const refs = r.items.filter((i) => i.measured).map((i) => i.ref).join(', ');
-  const message = `Publish PCR0 ${pcr.PCR0.slice(0, 8)} as ${r.entry.version} and prune ${r.record.current.pcr0.slice(0, 8)} (${refs})`;
-  if (args['out-message']) fs.writeFileSync(args['out-message'], message + '\n');
   console.log(message);
   return 0;
 }

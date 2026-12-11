@@ -43,6 +43,10 @@ import {
 } from './release-note.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+// The test repositories must not depend on the developer's Git setup: a
+// global commit.gpgSign with no key at hand would fail every fixture commit.
+// Inherited by every git these tests start, including release-commit.sh's.
+Object.assign(process.env, { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'commit.gpgSign', GIT_CONFIG_VALUE_0: 'false' });
 const FIXTURES = path.join(ROOT, 'scripts/fixtures/release-notes');
 const PATTERNS = measuredPatterns(fs.readFileSync(path.join(ROOT, '.github/workflows/enclave-build.yml'), 'utf8'));
 const hex = (c) => c.repeat(96);
@@ -161,7 +165,10 @@ test('hand edits of the published record fail unless labelled', () => {
   const changes = [{ status: 'M', file: 'attestation/published-pcr.json' }];
   fails(checkChanges({ changes, notes: {}, patterns: PATTERNS }), 'manual-record-edit');
   ok(checkChanges({ changes, notes: {}, patterns: PATTERNS, allowRecordEdit: true }));
-  fails(checkChanges({ changes: [{ status: 'M', file: 'attestation/PUBLISHED_PCR.md' }], notes: {}, patterns: PATTERNS, addsHistoryEntry: true }), 'gains a new release entry');
+  fails(checkChanges({ changes: [{ status: 'M', file: 'attestation/PUBLISHED_PCR.md' }], notes: {}, patterns: PATTERNS, editsHistoryEntries: true }), 'gains or loses a release entry');
+  fails(checkChanges({ changes: [{ status: 'D', file: 'attestation/PUBLISHED_PCR.md' }], notes: {}, patterns: PATTERNS }), 'gains or loses a release entry');
+  ok(checkChanges({ changes: [{ status: 'D', file: 'attestation/PUBLISHED_PCR.md' }], notes: {}, patterns: PATTERNS, allowRecordEdit: true }));
+  // A wording fix inside an entry is fine.
   ok(checkChanges({ changes: [{ status: 'M', file: 'attestation/PUBLISHED_PCR.md' }], notes: {}, patterns: PATTERNS }));
 });
 
@@ -335,6 +342,34 @@ const quietly = (fn) => {
   }
 };
 
+test('publish changes nothing if it cannot write the commit message, so a retry still can', () => {
+  const { dir, g, commit } = repo();
+  fs.mkdirSync(path.join(dir, '.github/workflows'), { recursive: true });
+  fs.copyFileSync(path.join(ROOT, '.github/workflows/enclave-build.yml'), path.join(dir, '.github/workflows/enclave-build.yml'));
+  const base = commit('base', { 'enclave/src/a.mjs': '1', 'attestation/PUBLISHED_PCR.md': '# Published\n\n## v0.100.0 (2026-12-10) — old\n' });
+  const rec = preAccept({ ...record(), current: { ...record().current, source_commit: base.slice(0, 7) } }, hex('b')).record;
+  fs.writeFileSync(path.join(dir, 'attestation/published-pcr.json'), JSON.stringify(rec, null, 2) + '\n');
+  g('add', '-A');
+  g('commit', '-q', '-m', 'record');
+  const source = commit('Feature A (#10)', { 'enclave/src/a.mjs': '2', 'release-notes/pending/a.md': note('feature a') });
+  const pcrFile = path.join(dir, 'PCR.json');
+  fs.writeFileSync(pcrFile, JSON.stringify({ PCR0: hex('b'), PCR1: hex('1'), PCR2: hex('3') }));
+  const args = (out) => ['publish', '--source', source, '--pcr-json', pcrFile, '--build-run', '11', '--cutover-run', '22', '--cutover-date', '2026-12-11', '--refresh-run', '33', '--window-start', '2026-12-11T10:00:00Z', '--window-end', '2026-12-11T10:30:00Z', '--out-message', out];
+  const quiet = (fn) => {
+    const [log, err] = [console.log, console.error];
+    console.log = console.error = () => {};
+    try {
+      return fn();
+    } finally {
+      [console.log, console.error] = [log, err];
+    }
+  };
+  assert.equal(quiet(() => main(args(path.join(dir, 'missing/msg.txt')), dir)), 1);
+  assert.equal(g('status', '--porcelain', '--', 'attestation', 'release-notes'), '', 'nothing published, nothing deleted');
+  assert.equal(quiet(() => main(args(path.join(dir, 'msg.txt')), dir)), 0);
+  assert.match(fs.readFileSync(path.join(dir, 'msg.txt'), 'utf8'), /^Publish PCR0 bbbbbbbb as v0\.101\.0/);
+});
+
 test('latest-source is the merge main built, not the merged branch tip (real merge topology)', () => {
   // The shape of 5721928 (#562): a feature branch whose last commit changes
   // enclave code, merged with --no-ff while main moved on. A path-limited log
@@ -465,6 +500,50 @@ test('an invalid note at the released commit is not printed: its PR falls back t
   assert.ok(!text.includes('TODO'));
 });
 
+test('removing a release entry from the history needs the label, like adding one', () => {
+  const r = repo();
+  fs.mkdirSync(path.join(r.dir, '.github/workflows'), { recursive: true });
+  fs.copyFileSync(path.join(ROOT, '.github/workflows/enclave-build.yml'), path.join(r.dir, '.github/workflows/enclave-build.yml'));
+  const base = r.commit('base', { 'attestation/PUBLISHED_PCR.md': '# P\n\n## v2 (d) — b\n\n- b\n\n## v1 (d) — a\n\n- a\n' });
+  const quiet = (fn) => {
+    const log = console.log;
+    console.log = () => {};
+    try {
+      return fn();
+    } finally {
+      console.log = log;
+    }
+  };
+  const typo = r.commit('typo', { 'attestation/PUBLISHED_PCR.md': '# P\n\n## v2 (d) — b\n\n- b, fixed\n\n## v1 (d) — a\n\n- a\n' });
+  assert.equal(quiet(() => main(['check', '--base', base, '--head', typo], r.dir)), 0);
+  const removed = r.commit('drop v1', { 'attestation/PUBLISHED_PCR.md': '# P\n\n## v2 (d) — b\n\n- b, fixed\n' });
+  assert.equal(quiet(() => main(['check', '--base', typo, '--head', removed], r.dir)), 1);
+  assert.equal(quiet(() => main(['check', '--base', typo, '--head', removed, '--allow-record-edit'], r.dir)), 0);
+});
+
+test('a note a later measured PR edited stays pending even if its text is restored', () => {
+  const r = repo();
+  const base = r.commit('base', { 'enclave/src/a.mjs': '1' });
+  const source = r.commit('Feature A (#10)', { 'enclave/src/a.mjs': '2', 'release-notes/pending/a.md': note('feature a') });
+  r.commit('Fix A (#20)', { 'enclave/src/a.mjs': '3', 'release-notes/pending/a.md': note('feature a, fixed') });
+  r.commit('Revert the note text (#21)', { 'release-notes/pending/a.md': note('feature a') });
+  const { consumed, carried } = collectRelease({ cwd: r.dir, prevSource: base, source, patterns: PATTERNS });
+  assert.deepEqual(consumed, [], '#20 is not in this release and its note must survive');
+  assert.deepEqual(carried, ['release-notes/pending/a.md']);
+});
+
+test('a PR that edited an invalid shared note falls back to its title as well', () => {
+  const r = repo();
+  const base = r.commit('base', { 'enclave/src/a.mjs': '1' });
+  r.commit('Feature A (#10)', { 'enclave/src/a.mjs': '2', 'release-notes/pending/a.md': note('feature a') });
+  const source = r.commit('Fix A (#20)', { 'enclave/src/a.mjs': '3', 'release-notes/pending/a.md': '---\nheading: TODO\n---\n' });
+  const { items, invalid } = collectRelease({ cwd: r.dir, prevSource: base, source, patterns: PATTERNS });
+  assert.deepEqual(invalid.map((i) => i.file), ['release-notes/pending/a.md']);
+  assert.deepEqual(items.map((i) => [i.ref, i.notes.length, i.edits]), [['#10', 0, []], ['#20', 0, []]]);
+  const { text } = renderEntry({ record: record(), items, source, pcr: { PCR0: hex('b'), PCR1: hex('1'), PCR2: hex('3') }, date: '2026-12-11', buildRun: '1', run: null });
+  assert.match(text, /^## v0\.101\.0 \(2026-12-11\) — Feature A \(#10\); Fix A \(#20\)$/m);
+});
+
 test('paths Git would quote are still matched as enclave code and notes', () => {
   const r = repo();
   fs.mkdirSync(path.join(r.dir, '.github/workflows'), { recursive: true });
@@ -538,14 +617,14 @@ function hookRepo() {
 test('the hook blocks only commands that push, whatever Claude Code starts it for', () => {
   const r = hookRepo();
   r.commit('change a', { 'enclave/src/a.mjs': '2' });
-  for (const command of ['git push', 'git -C . push origin change', 'git -c core.quotepath=off push', 'git add -A && git commit -m x && git push --force-with-lease']) {
+  for (const command of ['git push', 'git -C . push', 'git -C . push origin change', 'git -c core.quotepath=off push', 'git add -A && git commit -m x && git push --force-with-lease', 'cd sub; git push', 'git commit -m x\ngit push']) {
     assert.equal(r.push(command).code, 2, command);
   }
   // Claude Code started the hook for this command in a live session (it could
   // not parse the heredoc): the agent was writing its note, and must not be
   // blocked for it.
   const writingTheNote = `node scripts/release-note.mjs new a && cat > release-notes/pending/a.md <<'EOF'\n---\nheading: a\n---\nEOF\nnode scripts/release-note.mjs check && git add -A && git commit -q -m "note" && git status -sb`;
-  for (const command of [writingTheNote, 'git status', 'git log -1', 'gh pr view 568']) {
+  for (const command of [writingTheNote, 'git status', 'git log -1', 'gh pr view 568', "git log --grep='git push'", 'echo "then git push"']) {
     assert.equal(r.push(command).code, 0, command);
   }
   const never = () => {
@@ -611,7 +690,7 @@ test('the hook command exits 2 with the reason on stderr, and 0 when it cannot d
 test('the hook settings start it only for git push, and every one runs the hook', () => {
   const settings = JSON.parse(fs.readFileSync(path.join(ROOT, '.claude/settings.json'), 'utf8'));
   const hooks = settings.hooks.PreToolUse.flatMap((m) => (m.matcher === 'Bash' ? m.hooks : []));
-  assert.deepEqual(hooks.map((h) => h.if).sort(), ['Bash(git * push *)', 'Bash(git push *)']);
+  assert.deepEqual(hooks.map((h) => h.if).sort(), ['Bash(git * push *)', 'Bash(git * push)', 'Bash(git push *)']);
   for (const h of hooks) assert.equal(h.command, 'node "$CLAUDE_PROJECT_DIR/scripts/release-note.mjs" hook');
 });
 
