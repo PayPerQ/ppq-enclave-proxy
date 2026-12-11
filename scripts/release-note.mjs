@@ -12,8 +12,8 @@
 //   new [name]                 create release-notes/pending/<name>.md
 //   check                      validate this branch (what CI runs on every PR)
 //     [--base <sha> --head <sha>] [--allow-record-edit]
-//   hook                       Claude Code PreToolUse hook: blocks `git push` and
-//                              `gh pr create` while the check fails (stdin: hook JSON)
+//   hook                       Claude Code hook, started before `git push`: runs
+//                              `check` and blocks the push while it fails
 //   latest-source [rev]        newest first-parent commit of rev (HEAD) that changes enclave code
 //   preview  --source <sha> --pcr-json <file> --build-run <id>
 //   pre-accept --pcr0 <hex>    list a measurement ahead of `current`
@@ -201,9 +201,11 @@ function parseNameStatus(text) {
 const splitZ = (text) => text.split('\0').filter(Boolean);
 
 /** The pull-request rule, as a pure function of what changed.
- * changes: [{status: 'A'|'M'|'D', file}]; notes: {path: text} for every
- * pending note at the head; addsHistoryEntry: whether PUBLISHED_PCR.md gains
- * a "## v" heading. */
+ * changes: [{status: 'A'|'M'|'D', file}]; notes: {path: text} for the notes
+ * the change adds or edits; addsHistoryEntry: whether PUBLISHED_PCR.md gains
+ * a "## v" heading. Only the notes a change touches are validated: a broken
+ * note already on main must not block unrelated work (the release falls back
+ * to the PR title for it and says so). */
 export function checkChanges({ changes, notes, patterns, allowRecordEdit = false, addsHistoryEntry = false }) {
   const errors = [];
   const enclave = changes.filter((c) => isMeasured(c.file, patterns)).map((c) => c.file);
@@ -214,7 +216,7 @@ export function checkChanges({ changes, notes, patterns, allowRecordEdit = false
     errors.push(
       [
         'Release note missing.',
-        'This pull request changes enclave code:',
+        'This change touches enclave code:',
         ...enclave.slice(0, 10).map((f) => `  ${f}`),
         ...(enclave.length > 10 ? [`  … and ${enclave.length - 10} more`] : []),
         'Every change to enclave code changes the enclave measurement, so it needs a note',
@@ -227,8 +229,8 @@ export function checkChanges({ changes, notes, patterns, allowRecordEdit = false
       ].join('\n'),
     );
   }
-  for (const [file, text] of Object.entries(notes)) {
-    const problems = validateNote(file, text);
+  for (const file of touchedNotes.map((c) => c.file).filter((f) => f.endsWith('.md'))) {
+    const problems = validateNote(file, notes[file] ?? '');
     if (problems.length) {
       errors.push([`${file} is not a valid release note:`, ...problems.map((p) => `  - ${p}`), `Format and examples: ${GUIDE}`].join('\n'));
     }
@@ -255,15 +257,14 @@ export function checkChanges({ changes, notes, patterns, allowRecordEdit = false
 function gatherCheck(args, cwd) {
   const patterns = readPatterns(cwd);
   let changes;
-  let notes = {};
   let historyDiff;
+  let readNote;
   if (args.base && args.head) {
     // CI: compare the pull request's head with where it forked from main.
     const range = `${args.base}...${args.head}`;
     changes = parseNameStatus(git(['diff', '-z', '--name-status', '--no-renames', range], cwd));
     historyDiff = git(['diff', range, '--', HISTORY], cwd);
-    const listed = splitZ(git(['ls-tree', '-r', '-z', '--name-only', args.head, `${NOTES_DIR}/`], cwd)).filter((f) => f.endsWith('.md'));
-    for (const f of listed) notes[f] = git(['show', `${args.head}:${f}`], cwd);
+    readNote = (f) => git(['show', `${args.head}:${f}`], cwd);
   } else {
     // Local: committed and uncommitted work since this branch left main.
     const upstream = gitOk(['rev-parse', '--verify', '-q', 'origin/main'], cwd) ? 'origin/main' : 'main';
@@ -273,12 +274,11 @@ function gatherCheck(args, cwd) {
       changes.push({ status: 'A', file: f });
     }
     historyDiff = git(['diff', base, '--', HISTORY], cwd);
-    const dir = path.join(cwd, NOTES_DIR);
-    if (fs.existsSync(dir)) {
-      for (const f of fs.readdirSync(dir).filter((n) => n.endsWith('.md'))) {
-        notes[`${NOTES_DIR}/${f}`] = fs.readFileSync(path.join(dir, f), 'utf8');
-      }
-    }
+    readNote = (f) => fs.readFileSync(path.join(cwd, f), 'utf8');
+  }
+  const notes = {};
+  for (const c of changes) {
+    if (c.status !== 'D' && c.file.startsWith(`${NOTES_DIR}/`) && c.file.endsWith('.md')) notes[c.file] = readNote(c.file);
   }
   const addsHistoryEntry = historyDiff.split('\n').some((l) => l.startsWith('+## v'));
   return checkChanges({ changes, notes, patterns, allowRecordEdit: !!args['allow-record-edit'], addsHistoryEntry });
@@ -309,54 +309,55 @@ function cmdCheck(args, cwd) {
 
 // ---------------------------------------------------------------- agent hook
 
-// Commands that publish this branch: a push, or opening a pull request.
-const PUBLISHING = [/\bgit\s+(?:-[cC]\s+\S+\s+)*push\b/, /\bgh\s+pr\s+create\b/];
+// A `git push`, also with options before the subcommand (`git -C dir push`).
+const GIT_PUSH = /\bgit(?:\s+-[cC]\s+\S+)*\s+push\b/;
 
-/** The Claude Code PreToolUse hook (.claude/settings.json). Before an agent
- * runs `git push` or `gh pr create`, apply the pull-request rule to what it
- * has committed since the branch left main, exactly as CI will. A missing or
- * invalid note blocks the command (exit 2); the reason goes to the agent, which
- * writes the note and retries. Everything else passes (exit 0), including any
- * failure of the hook itself: CI's release-note check is the backstop, and a
- * broken hook must not stop an agent's work.
+/** The Claude Code hook (.claude/settings.json), run before a `git push`. It
+ * runs the same check an agent runs by hand: this branch's committed and
+ * uncommitted work since it left main, so a note committed in the same command
+ * as the push counts. A missing or invalid note blocks the push (exit 2) and
+ * tells the agent what to write.
  *
- * The record rule (no hand edits of the published record) is left to CI,
- * where the manual-record-edit label can lift it for an emergency edit. */
-export function hookDecision(input, run = (args, cwd) => gatherCheck(args, cwd)) {
+ * The settings' `if` filters keep Claude Code from starting the hook for
+ * ordinary commands, but Claude Code still starts it for a command it cannot
+ * parse (a multi-line one with a heredoc, seen in a live session), so the
+ * hook confirms the command pushes before it blocks anything.
+ *
+ * Anything that stops the hook itself lets the push through (exit 0): CI's
+ * release-note check is the backstop, and a broken hook must not strand an
+ * agent. The record rule is left to CI, where the manual-record-edit label can
+ * lift it. */
+export function hookDecision(input, run = (args, dir) => gatherCheck(args, dir)) {
   const command = input?.tool_input?.command;
-  if (input?.tool_name !== 'Bash' || typeof command !== 'string') return { code: 0 };
-  if (!PUBLISHING.some((re) => re.test(command))) return { code: 0 };
-  const cwd = gitOk(['rev-parse', '--show-toplevel'], input.cwd || process.cwd())?.trim();
+  if (typeof command !== 'string' || !GIT_PUSH.test(command)) return { code: 0 };
+  const root = gitOk(['rev-parse', '--show-toplevel'], input.cwd || process.cwd())?.trim();
   // Another repository, or this one before release notes existed.
-  if (!cwd || !fs.existsSync(path.join(cwd, NOTES_DIR))) return { code: 0 };
-  const upstream = gitOk(['rev-parse', '--verify', '-q', 'origin/main'], cwd) ? 'origin/main' : 'main';
-  const base = gitOk(['merge-base', upstream, 'HEAD'], cwd)?.trim();
-  if (!base) return { code: 0 };
-  const result = run({ base, head: 'HEAD', 'allow-record-edit': true }, cwd);
+  if (!root || !fs.existsSync(path.join(root, NOTES_DIR))) return { code: 0 };
+  const result = run({ 'allow-record-edit': true }, root);
   if (!result.errors.length) return { code: 0 };
   return {
     code: 2,
     message: [
       'Blocked by the release-note hook (.claude/settings.json): this branch changes enclave code,',
-      'so it needs a valid release note, committed, before it is pushed or opened as a pull request.',
+      'so it needs a valid release note before it is pushed.',
       '',
       ...result.errors.flatMap((e) => [e, '']),
       'Write the note from what this branch changes (style and real examples: release-notes/README.md),',
-      'commit it, then run the command again. Do not work around this hook: CI runs the same check.',
+      'commit it with the change, then push again. Do not work around this hook: CI runs the same check.',
     ].join('\n'),
   };
 }
 
 function cmdHook() {
-  let decision;
   try {
-    decision = hookDecision(JSON.parse(fs.readFileSync(0, 'utf8')));
+    // Claude Code passes the tool call on stdin: the command and its cwd.
+    const decision = hookDecision(JSON.parse(fs.readFileSync(0, 'utf8')));
+    if (decision.message) console.error(decision.message);
+    return decision.code;
   } catch (err) {
     console.error(`release-note hook skipped: ${err.message}`);
     return 0;
   }
-  if (decision.message) console.error(decision.message);
-  return decision.code;
 }
 
 // ---------------------------------------------------------------- release contents
@@ -425,15 +426,26 @@ export function collectRelease({ cwd = process.cwd(), prevSource, source, head =
     const c = commits.find((x) => x.measured && x.touched.includes(f)) || commits.find((x) => x.added.includes(f));
     if (c) owner.set(f, c);
   }
-  const read = (f) => ({ file: f, ...parseNote(git(['show', `${source}:${f}`], cwd)) });
+  // A note that is not valid as released is not printed: its pull request
+  // falls back to its title, like one with no note, and the preview names the
+  // file. It is still consumed or carried like any other note.
+  const invalid = [];
+  const read = (f) => {
+    const text = git(['show', `${source}:${f}`], cwd);
+    const problems = validateNote(f, text);
+    if (problems.length) invalid.push({ file: f, problems });
+    return problems.length ? null : { file: f, ...parseNote(text) };
+  };
   const items = [];
   for (const c of commits) {
     const owned = pending.filter((f) => owner.get(f) === c);
     const edits = c.measured ? c.touched.filter((f) => owner.has(f) && owner.get(f) !== c) : [];
     if (!c.measured && !owned.length) continue;
-    const notes = owned.map((f) => {
+    const notes = owned.flatMap((f) => {
+      const note = read(f);
+      if (!note) return [];
       const editors = commits.filter((x) => x !== c && x.measured && x.touched.includes(f)).map((x) => x.ref);
-      return { ...read(f), refs: [c.ref, ...editors] };
+      return [{ ...note, refs: [c.ref, ...editors] }];
     });
     items.push({ ref: c.ref, title: c.title, measured: c.measured, notes, edits });
   }
@@ -441,9 +453,10 @@ export function collectRelease({ cwd = process.cwd(), prevSource, source, head =
   // range): still part of this release, as a mention, so nothing is silently
   // lost.
   for (const f of pending.filter((x) => !owner.has(x))) {
-    items.push({ ref: null, title: f, measured: false, notes: [read(f)], edits: [] });
+    const note = read(f);
+    if (note) items.push({ ref: null, title: f, measured: false, notes: [note], edits: [] });
   }
-  return { items, consumed, carried };
+  return { items, consumed, carried, invalid };
 }
 
 function listNotes(cwd, rev) {
@@ -575,11 +588,11 @@ function release(args, cwd, run) {
   const source = git(['rev-parse', args.source], cwd).trim();
   const prevSource = git(['rev-parse', record.current.source_commit], cwd).trim();
   const pcr = readPcr(args['pcr-json']);
-  const { items, consumed, carried } = collectRelease({ cwd, prevSource, source, patterns: readPatterns(cwd) });
+  const { items, consumed, carried, invalid } = collectRelease({ cwd, prevSource, source, patterns: readPatterns(cwd) });
   if (!items.some((i) => i.measured)) throw new Error(`no enclave code changed between ${record.current.source_commit} and ${source.slice(0, 7)}`);
   const date = run ? run.windowEnd.slice(0, 10) : new Date().toISOString().slice(0, 10);
   const entry = renderEntry({ record, items, source, pcr, date, buildRun: args['build-run'], run });
-  return { record, source, pcr, items, consumed, carried, entry, date };
+  return { record, source, pcr, items, consumed, carried, invalid, entry, date };
 }
 
 function privacyWarnings(items) {
@@ -596,6 +609,9 @@ function cmdPreview(args, cwd) {
     `Source \`${r.source.slice(0, 7)}\`, PCR0 \`${r.pcr.PCR0.slice(0, 8)}\`, replacing ${r.record.current.version} (\`${r.record.current.pcr0.slice(0, 8)}\`).`,
     '',
     ...(privacy.length ? [`**Privacy change** in ${privacy.join(', ')}: read those bullets before approving.`, ''] : []),
+    ...(r.invalid.length
+      ? [`**Invalid release note**: ${r.invalid.map((i) => `\`${i.file}\` (${i.problems.join('; ')})`).join(', ')}. It is not printed.`, '']
+      : []),
     ...(missing.length ? [`**No release note** for ${missing.join(', ')}: the entry uses the PR title instead.`, ''] : []),
     `Notes consumed: ${r.consumed.length ? r.consumed.map((f) => `\`${f}\``).join(', ') : 'none'}`,
     '',

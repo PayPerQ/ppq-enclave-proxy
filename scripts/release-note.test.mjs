@@ -15,7 +15,7 @@
 // A change to the wording rules shows up here as a failing golden test.
 
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -151,9 +151,10 @@ test('a dependency bump inside the enclave needs a note', () => {
   fails(checkChanges({ changes: [{ status: 'M', file: 'enclave/package-lock.json' }], notes: {}, patterns: PATTERNS }), 'Release note missing.');
 });
 
-test('every pending note is validated, not only the new one', () => {
-  const r = checkChanges({ changes: [{ status: 'M', file: 'README.md' }], notes: { 'release-notes/pending/old.md': '---\nheading: x\n---\n- y\n' }, patterns: PATTERNS });
-  fails(r, 'missing field "backend:"');
+test('only the notes a change touches are validated, so an old broken one blocks nothing else', () => {
+  const broken = '---\nheading: x\n---\n- y\n';
+  ok(checkChanges({ changes: [{ status: 'M', file: 'README.md' }], notes: { 'release-notes/pending/old.md': broken }, patterns: PATTERNS }));
+  fails(checkChanges({ changes: [{ status: 'M', file: 'release-notes/pending/old.md' }], notes: { 'release-notes/pending/old.md': broken }, patterns: PATTERNS }), 'missing field "backend:"');
 });
 
 test('hand edits of the published record fail unless labelled', () => {
@@ -451,6 +452,19 @@ test('a note deleted or renamed on main after the released commit is still print
   assert.deepEqual(carried, []);
 });
 
+test('an invalid note at the released commit is not printed: its PR falls back to its title', () => {
+  const r = repo();
+  const base = r.commit('base', { 'enclave/src/a.mjs': '1', 'enclave/src/b.mjs': '1' });
+  r.commit('Feature A (#10)', { 'enclave/src/a.mjs': '2', 'release-notes/pending/a.md': '---\nheading: TODO\n---\n' });
+  const source = r.commit('Feature B (#20)', { 'enclave/src/b.mjs': '2', 'release-notes/pending/b.md': note('feature b') });
+  const { items, consumed, invalid } = collectRelease({ cwd: r.dir, prevSource: base, source, patterns: PATTERNS });
+  assert.deepEqual(invalid.map((i) => i.file), ['release-notes/pending/a.md']);
+  assert.deepEqual(consumed.sort(), ['release-notes/pending/a.md', 'release-notes/pending/b.md'], 'consumed like any other note');
+  const { text } = renderEntry({ record: record(), items, source, pcr: { PCR0: hex('b'), PCR1: hex('1'), PCR2: hex('3') }, date: '2026-12-11', buildRun: '1', run: null });
+  assert.match(text, /^## v0\.101\.0 \(2026-12-11\) — Feature A \(#10\); feature b \(#20\)$/m);
+  assert.ok(!text.includes('TODO'));
+});
+
 test('paths Git would quote are still matched as enclave code and notes', () => {
   const r = repo();
   fs.mkdirSync(path.join(r.dir, '.github/workflows'), { recursive: true });
@@ -468,8 +482,10 @@ test('paths Git would quote are still matched as enclave code and notes', () => 
   };
   // The note name is invalid (lowercase ASCII only), which proves it was read.
   assert.equal(quiet(() => main(['check', '--base', base, '--head', source], r.dir)), 1);
-  const changes = collectRelease({ cwd: r.dir, prevSource: base, source, patterns: PATTERNS });
-  assert.deepEqual(changes.items.map((i) => [i.ref, i.measured, i.notes.map((n) => n.file)]), [['#10', true, ['release-notes/pending/café.md']]]);
+  const release = collectRelease({ cwd: r.dir, prevSource: base, source, patterns: PATTERNS });
+  assert.deepEqual(release.items.map((i) => [i.ref, i.measured]), [['#10', true]]);
+  // Read, and refused by name, so the PR falls back to its title.
+  assert.deepEqual(release.invalid.map((i) => i.file), ['release-notes/pending/café.md']);
   r.g('rm', '-q', 'release-notes/pending/café.md');
   const fixed = r.commit('Accents, valid note name (#12)', { 'release-notes/pending/accents.md': note('accents') });
   assert.equal(quiet(() => main(['check', '--base', source, '--head', fixed], r.dir)), 0);
@@ -509,79 +525,94 @@ test('withdraw --run-id removes only that run\'s own pre-accept', () => {
 
 // ---------------------------------------------------------------- the agent hook
 
-test('the hook only looks at pushes and new pull requests', () => {
-  const never = () => {
-    throw new Error('the check must not run');
-  };
-  for (const input of [
-    { tool_name: 'Bash', tool_input: { command: 'git status && git log -1' } },
-    { tool_name: 'Bash', tool_input: { command: 'gh pr view 568' } },
-    { tool_name: 'Edit', tool_input: { file_path: 'x' } },
-    { tool_name: 'Bash', tool_input: {} },
-    null,
-  ]) {
-    assert.deepEqual(hookDecision(input, never), { code: 0 }, JSON.stringify(input));
-  }
-});
-
 function hookRepo() {
   const r = repo();
   fs.mkdirSync(path.join(r.dir, '.github/workflows'), { recursive: true });
   fs.copyFileSync(path.join(ROOT, '.github/workflows/enclave-build.yml'), path.join(r.dir, '.github/workflows/enclave-build.yml'));
   r.commit('base', { 'enclave/src/a.mjs': '1', 'README.md': 'r', 'release-notes/pending/.gitkeep': '' });
   r.g('checkout', '-q', '-b', 'change');
-  const push = (command = 'git add -A && git commit -m x && git push -u origin HEAD') => hookDecision({ tool_name: 'Bash', tool_input: { command }, cwd: r.dir });
+  const push = (command = 'git push -u origin HEAD') => hookDecision({ tool_name: 'Bash', tool_input: { command }, cwd: r.dir });
   return { ...r, push };
 }
 
-test('the hook blocks a push or a new pull request of enclave code until a note is committed', () => {
+test('the hook blocks only commands that push, whatever Claude Code starts it for', () => {
+  const r = hookRepo();
+  r.commit('change a', { 'enclave/src/a.mjs': '2' });
+  for (const command of ['git push', 'git -C . push origin change', 'git -c core.quotepath=off push', 'git add -A && git commit -m x && git push --force-with-lease']) {
+    assert.equal(r.push(command).code, 2, command);
+  }
+  // Claude Code started the hook for this command in a live session (it could
+  // not parse the heredoc): the agent was writing its note, and must not be
+  // blocked for it.
+  const writingTheNote = `node scripts/release-note.mjs new a && cat > release-notes/pending/a.md <<'EOF'\n---\nheading: a\n---\nEOF\nnode scripts/release-note.mjs check && git add -A && git commit -q -m "note" && git status -sb`;
+  for (const command of [writingTheNote, 'git status', 'git log -1', 'gh pr view 568']) {
+    assert.equal(r.push(command).code, 0, command);
+  }
+  const never = () => {
+    throw new Error('the check must not run');
+  };
+  assert.deepEqual(hookDecision({ tool_name: 'Bash', tool_input: {} }, never), { code: 0 });
+  assert.deepEqual(hookDecision(null, never), { code: 0 });
+});
+
+test('the hook blocks a push of enclave code until the branch has a valid note', () => {
   const r = hookRepo();
   assert.equal(r.push().code, 0, 'nothing changed yet');
   r.commit('docs', { 'README.md': 'r2' });
   assert.equal(r.push().code, 0, 'no enclave code changed');
 
   r.commit('change a', { 'enclave/src/a.mjs': '2' });
-  for (const command of ['git push', 'git -C . push origin change', 'gh pr create --fill', 'cd x && git push --force-with-lease']) {
-    const d = r.push(command);
-    assert.equal(d.code, 2, command);
-    assert.match(d.message, /Blocked by the release-note hook/);
-    assert.match(d.message, /enclave\/src\/a\.mjs/);
-    assert.match(d.message, /release-notes\/README\.md/);
-  }
+  const d = r.push();
+  assert.equal(d.code, 2);
+  assert.match(d.message, /Blocked by the release-note hook/);
+  assert.match(d.message, /enclave\/src\/a\.mjs/);
+  assert.match(d.message, /release-notes\/README\.md/);
 
+  // Written but not committed yet passes: agents often commit and push in
+  // one command (`git add -A && git commit … && git push`), which the hook
+  // sees before the commit runs. A push that leaves the note behind is
+  // caught by CI.
   r.write('release-notes/pending/a.md', note('a changes'));
-  assert.equal(r.push('git push').code, 2, 'a note that is not committed is not pushed either');
+  assert.equal(r.push().code, 0);
   r.g('add', '-A');
   r.g('commit', '-q', '-m', 'note');
-  assert.equal(r.push('git push').code, 0);
+  assert.equal(r.push().code, 0);
 
   r.commit('break the note', { 'release-notes/pending/a.md': '---\nheading: TODO\n---\n' });
-  assert.equal(r.push('git push').code, 2, 'an invalid note blocks too');
+  assert.equal(r.push().code, 2, 'an invalid note blocks too');
 });
 
 test('the hook leaves the record rule to CI, where the label can lift it', () => {
   const r = hookRepo();
   r.commit('emergency', { 'attestation/published-pcr.json': '{}\n' });
-  assert.equal(r.push('git push').code, 0);
+  assert.equal(r.push().code, 0);
 });
 
 test('the hook command exits 2 with the reason on stderr, and 0 when it cannot decide', () => {
   const r = hookRepo();
   r.commit('change a', { 'enclave/src/a.mjs': '2' });
   const script = path.join(ROOT, 'scripts/release-note.mjs');
-  const run = (stdin) => {
-    try {
-      execFileSync('node', [script, 'hook'], { cwd: ROOT, input: stdin, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
-      return { status: 0 };
-    } catch (err) {
-      return { status: err.status, stderr: err.stderr };
-    }
-  };
-  const blocked = run(JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'git push' }, cwd: r.dir }));
+  const run = (stdin, cwd = os.tmpdir()) => spawnSync('node', [script, 'hook'], { cwd, input: stdin, encoding: 'utf8' });
+  const push = (cwd) => JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'git push' }, cwd });
+  const blocked = run(push(r.dir));
   assert.equal(blocked.status, 2);
   assert.match(blocked.stderr, /Release note missing/);
-  assert.equal(run('not json').status, 0);
-  assert.equal(run(JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'git push' }, cwd: os.tmpdir() })).status, 0, 'not a git repository');
+  assert.equal(run('not json', r.dir).status, 0, 'unreadable input');
+  assert.equal(run(push(os.tmpdir())).status, 0, 'not a git repository');
+  fs.rmSync(path.join(r.dir, 'release-notes'), { recursive: true });
+  assert.equal(run(push(r.dir)).status, 0, 'a branch from before release notes');
+  r.g('checkout', '-q', '--', 'release-notes');
+  fs.rmSync(path.join(r.dir, '.github'), { recursive: true });
+  const broken = run(push(r.dir));
+  assert.equal(broken.status, 0, 'a failure of the hook itself lets the push through');
+  assert.match(broken.stderr, /release-note hook skipped/);
+});
+
+test('the hook settings start it only for git push, and every one runs the hook', () => {
+  const settings = JSON.parse(fs.readFileSync(path.join(ROOT, '.claude/settings.json'), 'utf8'));
+  const hooks = settings.hooks.PreToolUse.flatMap((m) => (m.matcher === 'Bash' ? m.hooks : []));
+  assert.deepEqual(hooks.map((h) => h.if).sort(), ['Bash(git * push *)', 'Bash(git push *)']);
+  for (const h of hooks) assert.equal(h.command, 'node "$CLAUDE_PROJECT_DIR/scripts/release-note.mjs" hook');
 });
 
 // release-commit.sh against a local "GitHub": a bare repository as main.

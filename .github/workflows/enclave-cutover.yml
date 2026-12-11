@@ -5,9 +5,9 @@ name: Enclave release
 # approval, no pull requests:
 #
 #   plan     no approval, no AWS. Finds the newest commit on main that changes
-#            enclave code and its successful build, validates the pending
-#            release notes and shows the history entry the release will write.
-#            With dry_run it stops here.
+#            enclave code and its successful build, and shows the history
+#            entry the release will write, flagging a missing or invalid note
+#            (that PR gets its title instead). With dry_run it stops here.
 #   cutover  gated on `production-enclave`. Copies the build's image to a
 #            path no build writes and measures the copy (scripts/host-eif.sh),
 #            lists its PCR0 in accepted_pcr0 (committed to main by
@@ -153,9 +153,6 @@ jobs:
           fi
           echo "build run $RUN measured ${PCR0:0:8}"
           { echo "pcr0=$PCR0"; echo "source=$SRC"; echo "run=$RUN"; } >> "$GITHUB_OUTPUT"
-
-      - name: Validate the pending release notes
-        run: node scripts/release-note.mjs check --base HEAD --head HEAD
 
       - name: Preview the release
         env:

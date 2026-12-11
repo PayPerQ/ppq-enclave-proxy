@@ -23,11 +23,13 @@ node scripts/release-note.mjs check              # must print "ok"
 ```
 
 Agents do not have to remember this. The Claude Code hook in
-`.claude/settings.json` runs the same `check` before every `git push` and
-`gh pr create`, and blocks them until a committed, valid note is there; the
-reason it prints says what to write. The `release-note` check runs it again on
-every pull request and fails one that got past the hook. If a note is missing
-anyway, the release uses the pull request's title and its preview says so.
+`.claude/settings.json` runs the same `check` before every `git push` (Claude
+Code starts it for nothing else) and blocks the push until a valid note is
+there; the reason it prints says what to write. The `release-note` check runs
+it again on every pull request and fails one that got past the hook. Both
+validate only the notes a change adds or edits. If a note is missing or
+invalid anyway, the release uses the pull request's title and its preview
+says so.
 
 If your change alters something a pending note already describes (merged but
 not released yet), **edit that note** instead of adding another, so the entry

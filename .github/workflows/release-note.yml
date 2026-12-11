@@ -3,11 +3,12 @@ name: Release note
 # Every pull request that changes enclave code carries a release note in
 # release-notes/pending/; the Enclave release workflow turns the pending notes
 # into the release's PUBLISHED_PCR.md entry. Agents meet the same rule
-# earlier: the Claude Code hook in .claude/settings.json blocks `git push` and
-# `gh pr create` until the note is committed. This check is the backstop for
-# anything that got past it, with the fix in its failure message. It also
-# refuses hand edits of the published record (the release writes it) unless
-# the PR carries `manual-record-edit`.
+# earlier: the Claude Code hook in .claude/settings.json runs it before every
+# `git push` and blocks the push until the note is there. This check is the
+# backstop for anything that got past it (another tool, a disabled hook), with
+# the fix in its failure message. It validates only the notes the pull request
+# adds or edits, and refuses hand edits of the published record (the release
+# writes it) unless the PR carries `manual-record-edit`.
 #
 # It runs on EVERY pull request, with no paths filter, and passes at once when
 # no enclave code changed, so it can be made a required check without leaving
