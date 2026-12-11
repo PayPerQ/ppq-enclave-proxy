@@ -213,6 +213,22 @@ test('past maxTitled paragraphs, the fallback without a call', async () => {
   assert.equal(reasoningOf(out), '**Modelled**\n\nOne.\n\n**Modelled**\n\nTwo.\n\n**Three**\n\nThree.\n\n');
 });
 
+test('one breaker failure per response, however many paragraphs were in flight', async () => {
+  const breaker = createTitleBreaker({ threshold: 2, coolOffMs: 60_000 });
+  let calls = 0;
+  const requestTitle = async () => {
+    calls += 1;
+    throw new Error('503');
+  };
+  // Three paragraphs in one delta: all three ask before the first failure lands
+  await run(claudeStream(['One.\n\nTwo.\n\nThree.\n\n']), { breaker, requestTitle });
+  assert.equal(calls, 3);
+  assert.equal(breaker.allows(), true);
+  // A second failing response is a second failure: the breaker opens
+  await run(claudeStream(['Four.\n\n']), { breaker, requestTitle });
+  assert.equal(breaker.allows(), false);
+});
+
 test('an open breaker skips the call; it opens after repeated failures and closes after its cool-off', async () => {
   let now = 0;
   const breaker = createTitleBreaker({ threshold: 2, coolOffMs: 1000, now: () => now });

@@ -347,7 +347,13 @@ export function transformPayload(payload, opts = {}) {
   }
 
   if (payload.model.includes('anthropic')) {
+    // Claude's reasoning as the direct relay sends it has no signature; a
+    // client that sends it back must not reach Anthropic through OpenRouter
+    // with it. Only OpenRouter's body: the direct builders work on their own
+    // copy (server.mjs basePayload), which drops `reasoning_details` for
+    // Anthropic anyway. Keep in sync with hp chatPayload.ts.
     if (Array.isArray(payload.messages)) {
+      payload.messages = dropUnsignedClaudeReasoning(payload.messages);
       addCachePromptMarks(payload.messages);
     }
 
@@ -591,6 +597,40 @@ const markLastCacheableBlock = (msg) => {
     .pop();
   host.cache_control = { type: 'ephemeral' };
 };
+
+/** anthropic.mjs CLAUDE_REASONING_FORMAT, repeated here: anthropic.mjs imports this module */
+const CLAUDE_THINKING_FORMAT = 'anthropic-claude-v1';
+
+/**
+ * The messages with Claude thinking that carries no signature taken out of
+ * their assistant turns' `reasoning_details`. The direct Claude relay
+ * (anthropic.mjs claudeReasoningDelta) never sends a signature, so a client
+ * that replays what it got would hand OpenRouter thinking blocks Anthropic
+ * cannot verify, and the turn could fail ("Invalid signature in thinking
+ * block"). A block with a signature on any of its entries (same `index`:
+ * OpenRouter's own output) is kept whole. Returns the same array when nothing
+ * is dropped; never edits a message in place. Port of hp
+ * anthropicChatTranslator.ts dropUnsignedClaudeReasoning.
+ */
+export function dropUnsignedClaudeReasoning(messages) {
+  let changed = false;
+  const out = messages.map((m) => {
+    if (m?.role !== 'assistant' || !Array.isArray(m.reasoning_details)) return m;
+    const signedBlocks = new Set(
+      m.reasoning_details
+        .filter((d) => typeof d?.signature === 'string' && d.signature !== '')
+        .map((d) => d.index),
+    );
+    const kept = m.reasoning_details.filter(
+      (d) => !(d?.type === 'reasoning.text' && d?.format === CLAUDE_THINKING_FORMAT && !signedBlocks.has(d.index)),
+    );
+    if (kept.length === m.reasoning_details.length) return m;
+    changed = true;
+    const { reasoning_details: _dropped, ...rest } = m;
+    return kept.length > 0 ? { ...rest, reasoning_details: kept } : rest;
+  });
+  return changed ? out : messages;
+}
 
 /**
  * Inject Anthropic ephemeral cache_control breakpoints for clients that do not
