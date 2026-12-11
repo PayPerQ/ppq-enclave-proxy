@@ -102,9 +102,11 @@ docker_mounts() { awk -v root="$DOCKER_ROOT/" 'index($2, root) == 1 { print $2 }
 echo "before: $(disk)"
 
 if [ -n "$THRESHOLD_GB" ]; then
-  avail="$(df --output=avail -BG / | tail -1 | tr -dc '0-9')"
-  if [ "$avail" -ge "$THRESHOLD_GB" ]; then
-    echo "${avail}G free, at or above ${THRESHOLD_GB}G: nothing to do"
+  # In bytes: `df -BG` rounds up, so 11.5G free would read as 12G and pass a
+  # threshold of 12.
+  avail_bytes="$(df --output=avail -B1 / | tail -1 | tr -dc '0-9')"
+  if [ "$avail_bytes" -ge $((THRESHOLD_GB * 1024 * 1024 * 1024)) ]; then
+    echo "$((avail_bytes / 1024 / 1024 / 1024))G free, at or above ${THRESHOLD_GB}G: nothing to do"
     exit 0
   fi
 fi
