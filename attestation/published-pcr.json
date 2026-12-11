@@ -28,6 +28,7 @@
     "pcr2": "ec150cc91851e0de189042b8e166a1a711cecda20dc6bad96d2c0bace97dc2420be8a0eff7acc4f297e3b5842bd42c4b"
   },
   "accepted_pcr0": [
+    "50b783171ced6f86758834f70f05931508ef827e15797cecfefbd67f56dd8b828cfc96945669c276506c73e36b0c0c24",
     "aa330bedb1ab77f582bc1fadbc2d1dee3edaf0b6f59eceda37c58f41069ac59c865d930f4e373ab5c155d487ae647864"
   ],
   "provenance": {
