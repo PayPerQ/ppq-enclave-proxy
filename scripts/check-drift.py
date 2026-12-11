@@ -786,7 +786,7 @@ def main() -> int:
             problem(
                 f"build box root filesystem is {used}% full -- rebuilds will fail "
                 "silently and there is no path to an emergency rollback "
-                "(docker builder prune -af; docker image prune -af)"
+                "(on the box: sudo bash scripts/ci-reclaim-build-box.sh)"
             )
         else:
             ok(f"build box disk {used}% used")
