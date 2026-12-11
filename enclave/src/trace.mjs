@@ -80,6 +80,8 @@ export const ROUTE_PROVIDERS = Object.freeze([
   'abliteration',
   // Respan's gateway (horse-power #1462).
   'respan',
+  // Claude on Venice's chat wire (horse-power #1571).
+  'venice-claude',
 ]);
 
 /** How a response ended, from the enclave's point of view. */

@@ -15,6 +15,8 @@
 // projected field the chat wire cannot express skips the CANDIDATE
 // (`unmappable_field`), never the request.
 import { randomBytes } from 'node:crypto';
+import { effortForBudget } from './anthropic.mjs';
+import { CLAUDE_REASONING_DETAILS_FORMAT, isEphemeralCacheControl } from './eligibility.mjs';
 import { MAX_PENDING_CHARS } from './responsesMessages.mjs';
 
 /**
@@ -31,6 +33,14 @@ import { MAX_PENDING_CHARS } from './responsesMessages.mjs';
  *    reasons at its default. output_config.format (structured output) SKIPS.
  *  - service_tier: row-originated on the /messages projection; the chat
  *    projection sets it again from the row.
+ *
+ * CLAUDE MODE (`{ claude: true }`, horse-power #1571): the candidate serves a
+ * Claude model on a chat wire that carries Anthropic's `cache_control` marks
+ * and signed thinking, so those are kept instead of dropped:
+ *  - `cache_control` on system, user text, tool_result and tool definitions.
+ *  - signed `thinking` blocks ⇄ `reasoning_details` entries.
+ *  - thinking / output_config.effort → `reasoning_effort` (`none` when off).
+ *  - context_management SKIPS unless it only keeps all thinking.
  */
 export const MESSAGES_CHAT_MAPPABLE_FIELDS = new Set([
   'model',
@@ -62,7 +72,55 @@ const TOOL_KEYS = new Set(['type', 'name', 'description', 'input_schema', 'cache
  * refused the whole request for a client that sets it on every tool
  * (2026-11-30).
  */
-const TOOL_DROPPED_KEYS = new Set(['defer_loading']);
+const TOOL_DROPPED_KEYS = new Set(['defer_loading', 'eager_input_streaming']);
+
+/** A `cache_control` mark to carry, or undefined. Claude mode only. */
+const markOf = (block, claude) =>
+  claude && block?.cache_control !== undefined && isEphemeralCacheControl(block.cache_control) ? block.cache_control : undefined;
+
+/** A text part, with the block's cache mark in Claude mode. */
+function textPart(block, claude) {
+  const mark = markOf(block, claude);
+  return mark ? { type: 'text', text: block.text, cache_control: mark } : { type: 'text', text: block.text };
+}
+
+/**
+ * The `reasoning_effort` a Claude request's `thinking` and
+ * `output_config.effort` ask for, or a skip field. `none` = thinking off.
+ */
+function claudeEffortFor(projected) {
+  const thinking = projected.thinking;
+  const effort = projected.output_config?.effort;
+  if (thinking === undefined || thinking === null || thinking?.type === 'disabled') {
+    // Effort also shapes a non-thinking answer; only the default is the same
+    // with nothing sent.
+    if (effort !== undefined && effort !== null && effort !== 'high') return { skip: 'output_config.effort' };
+    return { effort: 'none' };
+  }
+  if (typeof thinking !== 'object' || Array.isArray(thinking)) return { skip: 'thinking' };
+  if (thinking.type === 'adaptive') {
+    if (effort !== undefined && effort !== null && typeof effort !== 'string') return { skip: 'output_config.effort' };
+    return { effort: effort ?? 'high' };
+  }
+  if (thinking.type === 'enabled' && Number.isInteger(thinking.budget_tokens) && thinking.budget_tokens > 0) {
+    // A budget and an effort are two settings; this wire has one.
+    if (effort !== undefined && effort !== null) return { skip: 'output_config.effort' };
+    return { effort: effortForBudget(thinking.budget_tokens) };
+  }
+  return { skip: 'thinking' };
+}
+
+/** True when `context_management` asks for nothing but keeping all thinking. */
+function keepsAllThinking(cm) {
+  if (cm === undefined || cm === null) return true;
+  if (typeof cm !== 'object' || Array.isArray(cm)) return false;
+  for (const key of Object.keys(cm)) if (key !== 'edits') return false;
+  if (cm.edits === undefined) return true;
+  if (!Array.isArray(cm.edits)) return false;
+  return cm.edits.every(
+    (e) => e !== null && typeof e === 'object' && typeof e.type === 'string' && e.type.startsWith('clear_thinking_') && e.keep === 'all' && Object.keys(e).length === 2,
+  );
+}
 
 const skip = (reason, offendingField) => (offendingField ? { skip: reason, offendingField } : { skip: reason });
 
@@ -91,7 +149,7 @@ function toolResultText(content) {
  * A `system` entry becomes a chat system message in place. Any other role
  * skips.
  */
-function appendTurn(message, out) {
+function appendTurn(message, out, claude = false) {
   const role = message?.role;
   if (role !== 'user' && role !== 'assistant' && role !== 'system') return 'messages.role';
   const blocks = typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : message.content;
@@ -113,11 +171,25 @@ function appendTurn(message, out) {
   if (role === 'assistant') {
     const texts = [];
     const toolCalls = [];
+    const signed = [];
     for (const block of blocks) {
       switch (block?.type) {
         case 'text':
           if (typeof block.text !== 'string') return 'messages.content';
           if (block.text !== '') texts.push(block.text);
+          break;
+        case 'thinking':
+          // Claude mode: a signed block goes back as the entry it came from.
+          // Elsewhere, and unsigned, it is dropped (below).
+          if (claude && typeof block.signature === 'string' && block.signature !== '') {
+            signed.push({
+              type: 'reasoning.text',
+              text: typeof block.thinking === 'string' ? block.thinking : '',
+              signature: block.signature,
+              format: CLAUDE_REASONING_DETAILS_FORMAT,
+              index: signed.length,
+            });
+          }
           break;
         case 'tool_use':
           if (typeof block.id !== 'string' || typeof block.name !== 'string') return 'messages.content';
@@ -127,7 +199,6 @@ function appendTurn(message, out) {
             function: { name: block.name, arguments: JSON.stringify(block.input ?? {}) },
           });
           break;
-        case 'thinking':
         case 'redacted_thinking':
           // Prior-turn thinking is DROPPED: its signature means nothing to
           // another model (responsesMessages.mjs's posture).
@@ -141,6 +212,7 @@ function appendTurn(message, out) {
     if (texts.length === 0 && toolCalls.length === 0) return null;
     const turn = { role: 'assistant', content: texts.length > 0 ? texts.join('\n\n') : null };
     if (toolCalls.length > 0) turn.tool_calls = toolCalls;
+    if (signed.length > 0) turn.reasoning_details = signed;
     out.push(turn);
     return null;
   }
@@ -151,7 +223,7 @@ function appendTurn(message, out) {
     switch (block?.type) {
       case 'text':
         if (typeof block.text !== 'string') return 'messages.content';
-        if (block.text !== '') parts.push({ type: 'text', text: block.text });
+        if (block.text !== '') parts.push(textPart(block, claude));
         break;
       case 'image': {
         // The /messages gate admitted it (user turn, image-capable row,
@@ -170,7 +242,13 @@ function appendTurn(message, out) {
         if (text === null) return 'messages.content';
         // The chat wire has no error flag on a tool message; say it in-band so
         // the model is not told a failed call succeeded.
-        tools.push({ role: 'tool', tool_call_id: block.tool_use_id, content: block.is_error === true ? `Error: ${text}` : text });
+        const result = block.is_error === true ? `Error: ${text}` : text;
+        const mark = markOf(block, claude);
+        tools.push({
+          role: 'tool',
+          tool_call_id: block.tool_use_id,
+          content: mark && result !== '' ? [{ type: 'text', text: result, cache_control: mark }] : result,
+        });
         break;
       }
       default:
@@ -179,8 +257,8 @@ function appendTurn(message, out) {
   }
   out.push(...tools);
   if (parts.length > 0) {
-    const textOnly = parts.every((p) => p.type === 'text');
-    out.push({ role: 'user', content: textOnly && parts.length === 1 ? parts[0].text : parts });
+    const plain = parts.length === 1 && parts[0].type === 'text' && parts[0].cache_control === undefined;
+    out.push({ role: 'user', content: plain ? parts[0].text : parts });
   }
   return null;
 }
@@ -194,10 +272,11 @@ function appendTurn(message, out) {
  *
  * @returns {{ payload: object } | { skip: string, offendingField?: string }}
  */
-export function messagesToChatRequest(projected) {
+export function messagesToChatRequest(projected, { claude = false } = {}) {
   for (const key of Object.keys(projected)) {
     if (!MESSAGES_CHAT_MAPPABLE_FIELDS.has(key)) return skip('unmappable_field', key);
   }
+  if (claude && !keepsAllThinking(projected.context_management)) return skip('unmappable_field', 'context_management');
 
   const oc = projected.output_config;
   if (oc !== undefined && oc !== null) {
@@ -211,6 +290,12 @@ export function messagesToChatRequest(projected) {
   const system = projected.system;
   if (typeof system === 'string') {
     if (system !== '') messages.push({ role: 'system', content: system });
+  } else if (Array.isArray(system) && claude) {
+    // Block boundaries and cache marks are kept: they are the cache prefix.
+    const parts = system
+      .filter((b) => b?.type === 'text' && typeof b.text === 'string' && b.text !== '')
+      .map((b) => textPart(b, true));
+    if (parts.length > 0) messages.push({ role: 'system', content: parts });
   } else if (Array.isArray(system)) {
     const text = system
       .filter((b) => b?.type === 'text' && typeof b.text === 'string' && b.text !== '')
@@ -222,12 +307,17 @@ export function messagesToChatRequest(projected) {
   }
 
   for (const message of Array.isArray(projected.messages) ? projected.messages : []) {
-    const bailField = appendTurn(message, messages);
+    const bailField = appendTurn(message, messages, claude);
     if (bailField) return skip('unmappable_field', bailField);
   }
   if (!messages.some((m) => m.role === 'user' || m.role === 'tool')) return skip('unmappable_field', 'messages');
 
   const payload = { model: projected.model, messages, stream: projected.stream === true };
+  if (claude) {
+    const asked = claudeEffortFor(projected);
+    if (asked.skip) return skip('unmappable_field', asked.skip);
+    payload.reasoning_effort = asked.effort;
+  }
   if (typeof projected.max_tokens === 'number') payload.max_tokens = projected.max_tokens;
   for (const key of ['temperature', 'top_p', 'top_k']) {
     if (projected[key] !== undefined && projected[key] !== null) payload[key] = projected[key];
@@ -252,7 +342,8 @@ export function messagesToChatRequest(projected) {
       }
       const fn = { name: tool.name, parameters: tool.input_schema ?? { type: 'object', properties: {} } };
       if (typeof tool.description === 'string' && tool.description !== '') fn.description = tool.description;
-      tools.push({ type: 'function', function: fn });
+      const mark = markOf(tool, claude);
+      tools.push(mark ? { type: 'function', function: fn, cache_control: mark } : { type: 'function', function: fn });
     }
     payload.tools = tools;
 
@@ -298,12 +389,29 @@ export function anthropicUsageFromChat(usage) {
   const output = Number(u.completion_tokens ?? 0) || 0;
   const read = Number(u.prompt_tokens_details?.cached_tokens ?? u.cache_read_input_tokens ?? 0) || 0;
   const write = Number(u.prompt_tokens_details?.cache_write_tokens ?? u.cache_creation_input_tokens ?? 0) || 0;
-  return {
+  const out = {
     input_tokens: Math.max(0, prompt - read - write),
     output_tokens: output,
     cache_read_input_tokens: read,
     cache_creation_input_tokens: write,
   };
+  // The write split by lifetime, when the upstream reports it (Venice, for Claude).
+  const w5 = u.prompt_tokens_details?.cache_creation_5m_input_tokens;
+  const w1 = u.prompt_tokens_details?.cache_creation_1h_input_tokens;
+  if (Number.isFinite(w5) || Number.isFinite(w1)) {
+    out.cache_creation = {
+      ephemeral_5m_input_tokens: Number.isFinite(w5) ? w5 : 0,
+      ephemeral_1h_input_tokens: Number.isFinite(w1) ? w1 : 0,
+    };
+  }
+  return out;
+}
+
+/** The Claude thinking entries of a chat delta or message, in order. */
+function claudeThinkingEntries(part) {
+  const details = part?.reasoning_details;
+  if (!Array.isArray(details)) return [];
+  return details.filter((e) => e !== null && typeof e === 'object' && e.type === 'reasoning.text');
 }
 
 /** An upstream error object's message, bounded and never echoing structure. */
@@ -335,7 +443,9 @@ export const REASONING_PING_MS = 15_000;
  * as an error rather than being silently lost (chat servers emit calls one
  * after another; this has not been seen on Venice). Reasoning deltas are not
  * relayed (the direct paths' posture), but keep the connection alive with
- * `ping`.
+ * `ping`. With `relayThinking` (a Claude model, horse-power #1571) each
+ * `reasoning_details` entry streams as a `thinking` block: its text as
+ * `thinking_delta`, its signature as `signature_delta`.
  *
  * message_start carries the WIRE model the provider echoed (the first chunk's
  * `model`), for hp's served-model tripwire; the relay's ModelKeyRewriter maps
@@ -344,8 +454,9 @@ export const REASONING_PING_MS = 15_000;
  * emitted on message_delta just before message_stop.
  */
 export class ChatToMessagesSse {
-  constructor({ upstreamModel, now = Date.now } = {}) {
+  constructor({ upstreamModel, relayThinking = false, now = Date.now } = {}) {
     this.model = upstreamModel;
+    this.relayThinking = relayThinking === true;
     this.now = now;
     this.id = `msg_${randomBytes(12).toString('hex')}`;
     this.buffer = '';
@@ -408,6 +519,25 @@ export class ChatToMessagesSse {
     }
     out += this._event('content_block_stop', { index: this.open.index });
     this.open = null;
+    return out;
+  }
+
+  /** One Claude thinking entry → the `thinking` block it belongs to. */
+  _thinking(entry) {
+    const key = Number.isInteger(entry.index) ? entry.index : 0;
+    let out = '';
+    if (!this.open || this.open.kind !== 'thinking' || this.open.key !== key) {
+      out += this._flushTools() + this._close();
+      const index = this.nextIndex++;
+      this.open = { index, kind: 'thinking', key };
+      out += this._event('content_block_start', { index, content_block: { type: 'thinking', thinking: '', signature: '' } });
+    }
+    if (typeof entry.text === 'string' && entry.text !== '') {
+      out += this._event('content_block_delta', { index: this.open.index, delta: { type: 'thinking_delta', thinking: entry.text } });
+    }
+    if (typeof entry.signature === 'string' && entry.signature !== '') {
+      out += this._event('content_block_delta', { index: this.open.index, delta: { type: 'signature_delta', signature: entry.signature } });
+    }
     return out;
   }
 
@@ -569,6 +699,9 @@ export class ChatToMessagesSse {
     ) {
       this.reasoned = true;
     }
+    if (this.relayThinking) {
+      for (const entry of claudeThinkingEntries(delta)) out += this._thinking(entry);
+    }
 
     // A refusal is the model's answer: shown as text, stop_reason 'refusal'
     // (the Responses translator's shape for it).
@@ -615,7 +748,7 @@ export class ChatToMessagesSse {
  * unparseable). An `error` member, or a body with no choice, becomes
  * Anthropic's `error` object.
  */
-export function chatJsonToMessage(body, { upstreamModel }) {
+export function chatJsonToMessage(body, { upstreamModel, relayThinking = false }) {
   const error = (message) => ({ type: 'error', error: { type: 'api_error', message } });
   if (!body || typeof body !== 'object' || Array.isArray(body)) return error('upstream response was not a chat completion');
   if (body.error) return error(`upstream ${upstreamErrorText(body.error)}`);
@@ -625,6 +758,19 @@ export function chatJsonToMessage(body, { upstreamModel }) {
   }
   const msg = choice.message;
   const content = [];
+  if (relayThinking) {
+    // Entries sharing an `index` are one block: text joined, the signature
+    // from whichever entry carries it. A block with no signature is dropped.
+    const blocks = new Map();
+    for (const entry of claudeThinkingEntries(msg)) {
+      const key = Number.isInteger(entry.index) ? entry.index : 0;
+      const block = blocks.get(key) ?? { type: 'thinking', thinking: '', signature: '' };
+      if (typeof entry.text === 'string') block.thinking += entry.text;
+      if (typeof entry.signature === 'string' && entry.signature !== '') block.signature = entry.signature;
+      blocks.set(key, block);
+    }
+    for (const block of blocks.values()) if (block.signature !== '') content.push(block);
+  }
   if (typeof msg.content === 'string' && msg.content !== '') content.push({ type: 'text', text: msg.content });
   const refused = typeof msg.refusal === 'string' && msg.refusal !== '';
   if (refused) content.push({ type: 'text', text: msg.refusal });
@@ -666,8 +812,9 @@ export function chatJsonToMessage(body, { upstreamModel }) {
  * emits the Message — the ResponsesJsonToMessages contract.
  */
 export class ChatJsonToMessages {
-  constructor({ upstreamModel }) {
+  constructor({ upstreamModel, relayThinking = false }) {
     this.model = upstreamModel;
+    this.relayThinking = relayThinking === true;
     this.contentType = 'application/json';
     this.streaming = false;
     this.wireModel = undefined;
@@ -704,7 +851,7 @@ export class ChatJsonToMessages {
       out =
         parsed === undefined
           ? { type: 'error', error: { type: 'api_error', message: 'upstream response body was not JSON' } }
-          : chatJsonToMessage(parsed, { upstreamModel: this.model });
+          : chatJsonToMessage(parsed, { upstreamModel: this.model, relayThinking: this.relayThinking });
       if (parsed && typeof parsed.model === 'string') this.wireModel = parsed.model;
     }
     if (out.type === 'error') this.failed = true;

@@ -53,7 +53,9 @@ export const FAMILY_BINDINGS = Object.freeze({
   // `gateway.respan.ai` is Respan's gateway to the same API (horse-power
   // #1462); FAMILY_HOST_PROVIDERS and the `respan` provider binding below hold
   // it to model ids that name Anthropic as the upstream.
-  'anthropic/': ['api.anthropic.com', 'gateway.respan.ai'],
+  // `api.venice.ai` serves Claude on its chat wire (horse-power #1571), as
+  // provider `venice-claude` only (FAMILY_HOST_PROVIDERS).
+  'anthropic/': ['api.anthropic.com', 'gateway.respan.ai', 'api.venice.ai'],
   // OpenAI frontier models are served from Bedrock's OpenAI-Responses surface
   // (bedrock-mantle), the only endpoint that carries them. Two regions are
   // provisioned, so both are legitimate.
@@ -121,7 +123,10 @@ export const MODEL_BINDINGS = Object.freeze({
  */
 export const FAMILY_HOST_PROVIDERS = Object.freeze({
   'openai/': Object.freeze({ 'ppq-foundry.services.ai.azure.com': Object.freeze(['azure']) }),
-  'anthropic/': Object.freeze({ 'gateway.respan.ai': Object.freeze(['respan']) }),
+  'anthropic/': Object.freeze({
+    'gateway.respan.ai': Object.freeze(['respan']),
+    'api.venice.ai': Object.freeze(['venice-claude']),
+  }),
 });
 
 /**
@@ -263,6 +268,14 @@ export const PROVIDER_BINDINGS = Object.freeze({
     api_style: 'openai',
   }),
   venice: Object.freeze({ hosts: Object.freeze(['api.venice.ai']), key_ref: 'venice', api_style: 'openai' }),
+  // Claude models on Venice's chat wire (horse-power #1571): the Venice host
+  // and key, Claude wire ids only.
+  'venice-claude': Object.freeze({
+    hosts: Object.freeze(['api.venice.ai']),
+    key_ref: 'venice',
+    api_style: 'openai',
+    upstream_model: /^claude-[a-z0-9-]+$/,
+  }),
   abliteration: Object.freeze({
     hosts: Object.freeze(['api.abliteration.ai']),
     key_ref: 'abliteration',

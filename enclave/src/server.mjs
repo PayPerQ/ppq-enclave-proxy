@@ -156,6 +156,7 @@ import {
   computeSessionAffinity,
   createTunnelFetch,
   ABLITERATION_HOST,
+  VENICE_CLAUDE_PROVIDER,
   FOUNDRY_HOST,
   RESPAN_HOST,
   OPENAI_HOST,
@@ -2551,8 +2552,10 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
   // translated usage frame; the literal replacer would turn that into
   // `openai/gpt-5.5-2026-04-23`, so the key rewriter (which knows the dated
   // form) serves that style (horse-power #1156).
+  // A Claude wire id (`claude-sonnet-5-5`) is a string Claude is asked to
+  // write, so on the chat wire that serves it only the model key is rewritten.
   const rewriter = chosenDirect
-    ? chosen.spec.apiStyle === 'openai-responses'
+    ? chosen.spec.apiStyle === 'openai-responses' || chosen.spec.provider === VENICE_CLAUDE_PROVIDER
       ? new ModelKeyRewriter(chosen.spec.upstreamModel, chosen.spec.orSlug)
       : directResponseRewriter(chosen.spec.upstreamModel, chosen.spec.orSlug)
     : new Rebrander();

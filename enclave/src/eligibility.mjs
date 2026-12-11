@@ -783,6 +783,49 @@ export const FIREWORKS_WIRE_PROVIDERS = new Set(['fireworks', 'foundry']);
 export const ANTHROPIC_WIRE_PROVIDERS = new Set(['anthropic', 'respan']);
 
 /**
+ * Direct providers that serve Claude on a chat-completions wire carrying
+ * Anthropic's `cache_control` marks and signed `reasoning_details`
+ * (horse-power #1571): both are kept for these rows, and assistant reasoning
+ * content parts are admitted and dropped by the provider's shaping
+ * (upstreams.mjs). Mirror of hp types.ts CLAUDE_CHAT_WIRE_PROVIDERS.
+ */
+export const CLAUDE_CHAT_WIRE_PROVIDERS = new Set(['venice-claude']);
+
+/** The `format` of a Claude thinking block in `reasoning_details`. */
+export const CLAUDE_REASONING_DETAILS_FORMAT = 'anthropic-claude-v1';
+
+/**
+ * The signed Claude thinking entries of a `reasoning_details` array, rebuilt
+ * with only the members the wire reads, or undefined when there are none. An
+ * unsigned entry or another format is another route's echo. Mirror of hp
+ * eligibility.ts.
+ */
+export function claudeReasoningDetails(details) {
+  if (!Array.isArray(details)) return undefined;
+  const out = [];
+  for (const entry of details) {
+    if (
+      entry === null ||
+      typeof entry !== 'object' ||
+      entry.type !== 'reasoning.text' ||
+      entry.format !== CLAUDE_REASONING_DETAILS_FORMAT ||
+      typeof entry.signature !== 'string' ||
+      entry.signature === ''
+    ) {
+      continue;
+    }
+    out.push({
+      type: 'reasoning.text',
+      text: typeof entry.text === 'string' ? entry.text : '',
+      signature: entry.signature,
+      format: CLAUDE_REASONING_DETAILS_FORMAT,
+      index: out.length,
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+/**
  * Direct providers OpenRouter routes to under `provider.data_collection:
  * 'deny'` (verified per provider with an `only` pin, 2026-11-12), so the
  * direct row may absorb that member (#436). A ZDR row qualifies without being
@@ -818,6 +861,9 @@ export const IMAGE_DIRECT_PROVIDERS = new Set([
   'respan',
   'bedrock',
   'venice',
+  // Claude on Venice's chat wire (horse-power #1571). Row-gated; upstreams.mjs
+  // holds the media set and the per-message cap. Mirror of hp.
+  'venice-claude',
   // Abliteration AI (horse-power #1371): png, jpeg and webp data URIs accepted
   // on both vision rows, billed as input tokens (probed 2026-11-23). Row-gated;
   // upstreams.mjs holds the 4-images-per-request cap. Mirror of hp.
@@ -907,6 +953,9 @@ const OPENROUTER_PROVIDER_REFS = {
   // Respan's gateway pinned to Anthropic first-party (horse-power #1462): a
   // caller ignoring `anthropic` is kept off it too.
   respan: ['respan', 'anthropic'],
+  // Claude on Venice (horse-power #1571): a caller ignoring `venice` or
+  // `anthropic` is kept off it.
+  'venice-claude': ['venice-claude', 'venice', 'anthropic'],
 };
 
 /**
@@ -943,6 +992,8 @@ const OPENROUTER_PROVIDER_PIN_REFS = {
   // ['anthropic', ...]`) is judged here too, so without the alias no Claude
   // request would reach this row.
   respan: ['respan', 'anthropic'],
+  // Not an alias for `anthropic`: a pin on Anthropic goes to the next row.
+  'venice-claude': ['venice-claude'],
 };
 
 /** Lowercase, drop an endpoint variant (`fireworks/fast` → `fireworks`), spaces → dashes. */
@@ -1310,7 +1361,9 @@ export function evaluateDirectEligibility({ payload, path, modelSuffixes, row })
       // that speaks the message-level `reasoning_content` field instead, drawing
       // a schema 400 (a burned attempt + a false allowlist-drift alarm) ahead of
       // the clean OpenRouter bail those rows take today. Assistant turns only.
-      const allowReasoningParts = message.role === 'assistant' && ANTHROPIC_WIRE_PROVIDERS.has(row?.provider);
+      const allowReasoningParts =
+        message.role === 'assistant' &&
+        (ANTHROPIC_WIRE_PROVIDERS.has(row?.provider) || CLAUDE_CHAT_WIRE_PROVIDERS.has(row?.provider));
       // Fireworks-stack rows take a narrower media set than the shared
       // validator clears (see FIREWORKS_IMAGE_MEDIA_TYPES).
       const imageMediaTypes =
@@ -1841,8 +1894,11 @@ export function projectAllowedFields(payload, row, path = '/chat/completions') {
     // messages are CLONED — the never-mutate contract covers the client
     // payload's nested objects, which the OpenRouter fallback still sends.
     // Message-level cache_control: kept for anthropic rows (translator
-    // attaches to the last block), stripped elsewhere. Mirror of hp.
-    const keepCacheControl = ANTHROPIC_WIRE_PROVIDERS.has(row.provider);
+    // attaches to the last block) and Claude chat-wire rows (the provider's
+    // shaping places it), stripped elsewhere. Signed Claude
+    // `reasoning_details` are kept for Claude chat-wire rows. Mirror of hp.
+    const keepCacheControl = ANTHROPIC_WIRE_PROVIDERS.has(row.provider) || CLAUDE_CHAT_WIRE_PROVIDERS.has(row.provider);
+    const keepClaudeReasoning = CLAUDE_CHAT_WIRE_PROVIDERS.has(row.provider);
     if (Array.isArray(body.messages)) {
       const needsRewrite = body.messages.some(
         (m) =>
@@ -1870,6 +1926,10 @@ export function projectAllowedFields(payload, row, path = '/chat/completions') {
           const { reasoning, reasoning_details, cache_control, cot_id: _cotId, ...rest } = m;
           if (keepCacheControl && cache_control !== undefined) {
             rest.cache_control = cache_control;
+          }
+          if (keepClaudeReasoning && m.role === 'assistant') {
+            const signed = claudeReasoningDetails(reasoning_details);
+            if (signed) rest.reasoning_details = signed;
           }
           // Assistant turns only — eligibility already bailed the field on
           // any other role, so this is a belt against a future call site.

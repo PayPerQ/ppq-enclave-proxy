@@ -17,6 +17,7 @@ import { computeVertexSafetyLabel } from './routing.mjs';
 import {
   FIREWORKS_WIRE_PROVIDERS,
   evaluateDirectEligibility,
+  isEphemeralCacheControl,
   isWebSearchServerTool,
   projectAllowedFields,
 } from './eligibility.mjs';
@@ -346,6 +347,133 @@ function applyVeniceParameters(body, candidate, basePayload) {
   return undefined;
 }
 
+/** Claude models on Venice's chat wire (horse-power #1571). */
+export const VENICE_CLAUDE_PROVIDER = 'venice-claude';
+
+/**
+ * The projected chat fields Venice carries to Claude as sent. Any other
+ * projected field skips the candidate; the next one serves the request.
+ */
+export const VENICE_CLAUDE_MAPPABLE_FIELDS = new Set([
+  'model',
+  'messages',
+  'stream',
+  'stream_options',
+  'temperature',
+  'top_p',
+  'top_k',
+  'max_tokens',
+  'max_completion_tokens',
+  'stop',
+  'tools',
+  'tool_choice', // `auto` only: Venice does not forward a forced choice
+  'parallel_tool_calls', // `true` only
+  'response_format', // `text` only: `json_object` is not forwarded
+  'n', // 1 only
+  'reasoning_effort',
+  'user', // dropped, as on the Anthropic wire
+]);
+
+/** `reasoning_effort` values Venice takes for Claude; `xhigh` not on the 4.6 pair. */
+const VENICE_CLAUDE_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+const VENICE_CLAUDE_NO_XHIGH = /^claude-(opus|sonnet)-4-6$/;
+
+/** Images per message when hp's candidate does not say. */
+export const VENICE_CLAUDE_DEFAULT_MAX_IMAGES_PER_MESSAGE = 10;
+
+const CLAUDE_REASONING_PART_TYPES = new Set(['reasoning', 'thinking', 'redacted_thinking', 'redacted_reasoning']);
+
+/** A copy of one chat message in the shape Venice takes for Claude, or a skip. */
+function veniceClaudeMessage(message) {
+  if (message === null || typeof message !== 'object') return { message };
+  const { cache_control: mark, reasoning_content: _echo, ...out } = message;
+  if (Array.isArray(out.content)) {
+    // Replayed reasoning parts carry no signature; the signed form rides
+    // `reasoning_details`.
+    out.content = out.content.filter((part) => !CLAUDE_REASONING_PART_TYPES.has(part?.type));
+    for (const part of out.content) {
+      if (part?.cache_control !== undefined && !isEphemeralCacheControl(part.cache_control)) {
+        return { skip: 'unsupported_message_field', offendingField: 'cache_control' };
+      }
+    }
+    if (out.content.length === 0) out.content = message.role === 'assistant' ? null : '';
+  }
+  if (mark === undefined) return { message: out };
+  // A message-level mark: Venice reads it there on a tool message, and inside
+  // the content everywhere else.
+  if (out.role === 'tool') return { message: { ...out, cache_control: mark } };
+  if (typeof out.content === 'string' && out.content !== '') {
+    out.content = [{ type: 'text', text: out.content, cache_control: mark }];
+  } else if (Array.isArray(out.content)) {
+    const last = out.content.findLastIndex((part) => part?.type === 'text');
+    if (last >= 0) {
+      out.content = out.content.map((part, i) => (i === last ? { ...part, cache_control: mark } : part));
+    }
+  }
+  return { message: out };
+}
+
+/**
+ * Venice's request shape for a Claude model, applied to the projected body in
+ * place. Returns a skip when the request cannot ride this wire unchanged.
+ */
+function applyVeniceClaudeParameters(body, candidate) {
+  for (const key of Object.keys(body)) {
+    if (!VENICE_CLAUDE_MAPPABLE_FIELDS.has(key)) return { skip: 'unmappable_field', offendingField: key };
+  }
+  if (body.n !== undefined && body.n !== 1) return { skip: 'unmappable_field', offendingField: 'n' };
+  delete body.n;
+  delete body.user;
+  if (body.response_format !== undefined && body.response_format?.type !== 'text') {
+    return { skip: 'response_format_unsupported' };
+  }
+  delete body.response_format;
+  if (body.parallel_tool_calls === false) return { skip: 'unmappable_field', offendingField: 'parallel_tool_calls' };
+  delete body.parallel_tool_calls;
+  if (body.tool_choice !== undefined && body.tool_choice !== null && body.tool_choice !== 'auto') {
+    return { skip: 'unmappable_field', offendingField: 'tool_choice' };
+  }
+  if (Array.isArray(body.tools) && body.tools.some((t) => t?.type !== 'function')) {
+    return { skip: 'unmappable_field', offendingField: 'tools' };
+  }
+  if (!Array.isArray(body.tools) || body.tools.length === 0) {
+    delete body.tools;
+    delete body.tool_choice;
+  }
+  if (body.max_completion_tokens !== undefined && body.max_tokens !== undefined) delete body.max_tokens;
+
+  // Venice applies its own default effort when none is sent, so "no
+  // reasoning asked for" is stated.
+  let effort = body.reasoning_effort;
+  delete body.reasoning_effort;
+  if (effort === 'minimal') effort = 'low';
+  if (effort === 'xhigh' && VENICE_CLAUDE_NO_XHIGH.test(String(body.model ?? ''))) effort = 'high';
+  if (effort === undefined || effort === null || effort === 'none') body.reasoning = { enabled: false };
+  else if (VENICE_CLAUDE_EFFORTS.has(effort)) body.reasoning_effort = effort;
+  else return { skip: 'unmappable_field', offendingField: 'reasoning_effort' };
+
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  // The current Claude models refuse a trailing assistant turn (prefill).
+  if (messages[messages.length - 1]?.role === 'assistant') return { skip: 'unmappable_field', offendingField: 'messages' };
+  const shaped = [];
+  for (const message of messages) {
+    const result = veniceClaudeMessage(message);
+    if (result.skip) return result;
+    shaped.push(result.message);
+  }
+  body.messages = shaped;
+
+  const maxImages =
+    Number.isInteger(candidate.max_images_per_message) && candidate.max_images_per_message >= 0
+      ? candidate.max_images_per_message
+      : VENICE_CLAUDE_DEFAULT_MAX_IMAGES_PER_MESSAGE;
+  const imageSkip = veniceImageSkip(body.messages, maxImages);
+  if (imageSkip) return imageSkip;
+
+  body.venice_parameters = { include_venice_system_prompt: false };
+  return undefined;
+}
+
 function isAbliterationCandidate(candidate) {
   return candidate?.provider === 'abliteration' || candidate?.host === 'api.abliteration.ai';
 }
@@ -573,6 +701,10 @@ export function buildChatDirectBody(payload, candidate) {
   const elig = evaluateDirectEligibility({ payload, path: '/chat/completions', modelSuffixes: [], row });
   if (!elig.eligible) return { skip: elig.reason || 'ineligible', offendingField: elig.offendingField };
   const body = projectAllowedFields(payload, row);
+  if (candidate.provider === VENICE_CLAUDE_PROVIDER) {
+    const claudeSkip = applyVeniceClaudeParameters(body, candidate);
+    return claudeSkip ?? { body };
+  }
   const veniceSkip = applyVeniceParameters(body, candidate, payload);
   if (veniceSkip) return veniceSkip;
   const abliterationSkip = applyAbliterationParameters(body, candidate, payload);
@@ -597,7 +729,7 @@ export function buildMessagesChatBody(payload, candidate) {
 }
 
 /** Providers buildMessagesChatBody serves. */
-export const MESSAGES_CHAT_TRANSLATED_PROVIDERS = new Set(['venice', 'abliteration']);
+export const MESSAGES_CHAT_TRANSLATED_PROVIDERS = new Set(['venice', 'abliteration', VENICE_CLAUDE_PROVIDER]);
 
 /**
  * Opaque, stable per-conversation key for Fireworks' `x-session-affinity`

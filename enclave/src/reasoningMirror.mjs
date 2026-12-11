@@ -73,7 +73,9 @@ export const THOUGHT_FLAG = /"thought"\s*:\s*true/;
  * (`reasoning_content`, #256) and Vertex (thought parts, #432). One gate for
  * server.mjs, so a provider is added here and nowhere else.
  */
-export const REASONING_MIRROR_PROVIDERS = new Set([...FIREWORKS_WIRE_PROVIDERS, 'vertex']);
+// `venice-claude` (horse-power #1571) streams `reasoning_content` beside its
+// own `reasoning_details`; only `reasoning` is added.
+export const REASONING_MIRROR_PROVIDERS = new Set([...FIREWORKS_WIRE_PROVIDERS, 'vertex', 'venice-claude']);
 const THINK_OPEN = '<think>';
 const THINK_CLOSE = '</think>';
 
