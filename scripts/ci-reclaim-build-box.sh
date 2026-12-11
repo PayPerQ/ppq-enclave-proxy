@@ -65,8 +65,27 @@ if [ "$(id -u)" != 0 ]; then
   exit 1
 fi
 
-DOCKER_ROOT="$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || true)"
-DOCKER_ROOT="${DOCKER_ROOT:-/var/lib/docker}"
+# One reclaim at a time, and a caller that arrives while another is running
+# waits for it. The build workflow calls this before a build as well as after
+# one: without the lock, a reclaim still deleting from the previous run could
+# overlap the next run's build.
+exec 9>/run/ci-reclaim-build-box.lock
+if ! flock -w 900 9; then
+  echo "another reclaim has held the lock for 15 minutes: giving up" >&2
+  exit 1
+fi
+
+# Everything below asks the daemon what it holds, so it has to be answering.
+# A daemon that is down (a reclaim killed half way, a failed start) is started
+# first. One that will not answer is a reason to stop, never to delete: its
+# containers cannot be listed, so nothing says the store is unused.
+if ! docker info >/dev/null 2>&1; then
+  systemctl start docker.service || true
+fi
+if ! DOCKER_ROOT="$(docker info --format '{{.DockerRootDir}}')"; then
+  echo "Docker is not answering: not resetting it" >&2
+  exit 1
+fi
 # The paths below are deleted recursively: refuse anything but an absolute
 # path with at least two components.
 case "$DOCKER_ROOT" in
@@ -96,7 +115,12 @@ if pgrep -f 'docker build|docker buildx|nitro-cli build-enclave|scripts/build-en
   exit 1
 fi
 # The box runs no containers. One that exists is somebody's work: leave it.
-if [ -n "$(docker ps -aq 2>/dev/null || true)" ]; then
+# A listing that fails is not an empty listing.
+if ! containers="$(docker ps -aq)"; then
+  echo "could not list containers: not resetting Docker" >&2
+  exit 1
+fi
+if [ -n "$containers" ]; then
   echo "containers exist on this box: not resetting Docker" >&2
   docker ps -a >&2 || true
   exit 1
