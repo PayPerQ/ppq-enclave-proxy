@@ -59,6 +59,11 @@ case "$THRESHOLD_GB" in
     fi
     ;;
 esac
+# Base 10 whatever was typed: bash arithmetic reads a leading zero as octal,
+# so 010 would mean 8 and 08 would be an error.
+if [ -n "$THRESHOLD_GB" ]; then
+  THRESHOLD_GB=$((10#$THRESHOLD_GB))
+fi
 
 if [ "$(id -u)" != 0 ]; then
   echo "must run as root" >&2
