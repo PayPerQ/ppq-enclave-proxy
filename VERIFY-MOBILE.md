@@ -150,11 +150,14 @@ This is the app's step 1 for private voice, and the basis of claim 3.
 node scripts/check-live-attestation.mjs --host api.ppq.ai
 ```
 
-The script fetches a fresh attestation from every box behind the load
-balancer, verifies the signature chain to the AWS Nitro root, checks the nonce
-and the validity dates, and compares PCR0 with
+The script fetches a fresh attestation from the box your connection lands on,
+verifies the signature chain to the AWS Nitro root, checks the nonce and the
+validity dates, confirms the served certificate is the one the attestation
+commits to, and compares PCR0 with
 `attestation/published-pcr.json`, the same file the app reads. A clean run ends
-with `LIVE ATTESTATION: clean`.
+with `LIVE ATTESTATION: clean`. The load balancer has several boxes behind it;
+run it a few times, or pass their addresses with `--targets`, to sample more
+than one.
 
 **Do not trust the root certificate in this repository.** Download Amazon's
 copy and compare fingerprints. Both must match each other and the fingerprint
@@ -193,11 +196,13 @@ curl -s "https://api.ppq.ai/attestation?nonce=$(openssl rand -hex 16)" | jq -r .
 
 This is the app's steps 1 to 3 for private chat, run with the same open-source
 verifier the app uses ([`@tinfoilsh/verifier`](https://www.npmjs.com/package/@tinfoilsh/verifier)).
-Work in an empty directory outside the clone.
+The script is written for version 1.4.0, the one app version 0.0.10 ships;
+later major versions changed the API and reject it with a usage error. Work in
+an empty directory outside the clone.
 
 ```bash
 mkdir tinfoil-check && cd tinfoil-check
-npm init -y >/dev/null && npm install @tinfoilsh/verifier
+npm init -y >/dev/null && npm install @tinfoilsh/verifier@1.4.0
 curl -s https://api.ppq.ai/private/attestation > bundle.json
 cat > check.mjs <<'EOF'
 import { Verifier } from '@tinfoilsh/verifier';
@@ -319,7 +324,9 @@ results above mean anything.
   in quietly, because every change is a public commit and anyone can rebuild
   the image, but the app does not rebuild it for you.
 - **Standard-model providers see your prompt.** The enclave keeps PayPerQ out;
-  it does not blind Anthropic, OpenAI or Google. For OpenAI's models, parts of
+  it does not blind Anthropic, OpenAI or Google, or a gateway the request
+  reaches them through (Respan, OpenRouter). The receipt in Check 5 names the
+  host the enclave connected to. For OpenAI's models, parts of
   the request are also sent to OpenAI's moderation endpoint and numeric scores
   are reported to PayPerQ; see the README's
   [Lab moderation](README.md#lab-moderation-the-one-thing-derived-from-content)
