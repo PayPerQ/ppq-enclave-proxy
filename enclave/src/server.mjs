@@ -193,6 +193,12 @@ import {
 import { authorizeHeaders } from './authorizeHeaders.mjs';
 import { hasTitleIntent, rebuildTitlePayload } from './titleRequest.mjs';
 import {
+  createOpenRouterTitler,
+  createTitleBreaker,
+  ReasoningTitleStage,
+  wantsReasoningTitles,
+} from './reasoningTitles.mjs';
+import {
   createBalanceBackoff,
   isBalanceBackoffRefusal,
   presentedCredentialKey,
@@ -241,6 +247,15 @@ const execFileAsync = promisify(execFile);
 // Per-worker request counters, surfaced on /health (counters.mjs). Enum keys
 // and integers only.
 const counters = createCounters();
+// Claude reasoning titles (reasoningTitles.mjs): one breaker per worker, so
+// an OpenAI outage stops the title calls for every reply this worker serves,
+// and one titler over the OpenRouter tunnel, on PayPerQ's own key.
+const reasoningTitleBreaker = createTitleBreaker();
+let reasoningTitler = null;
+const requestReasoningTitle = (paragraph) => {
+  reasoningTitler ??= createOpenRouterTitler({ port: cfg.orPort, host: cfg.orHost, key: OPENROUTER_API_KEY });
+  return reasoningTitler(paragraph);
+};
 
 // Identity stamped on every request trace (trace.mjs): the image version, and
 // the EC2 instance id when the parent supplied one (send-init.sh reads it from
@@ -2697,8 +2712,26 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
         ? new ResponsesJsonToChat({ upstreamModel: chosen.spec.upstreamModel })
         : new ResponsesToChatSse({ upstreamModel: chosen.spec.upstreamModel, upstream: chosen.spec.provider })
       : chosen.spec.apiStyle === 'anthropic'
-        ? new MessagesToChatSse({ upstreamModel: chosen.spec.upstreamModel })
+        ? new MessagesToChatSse({ upstreamModel: chosen.spec.upstreamModel, relayThinking: chosen.spec.relayThinking === true })
         : null;
+  // Step titles for Claude's reasoning (reasoningTitles.mjs), only for a
+  // caller that asked for them (the web app) and only on a served Messages
+  // stream whose thinking is relayed. Sits between the translator and every
+  // stage below it; its output re-enters the pipeline through
+  // `forwardTranslated`, in order.
+  const titleStage =
+    translator instanceof MessagesToChatSse &&
+    chosen.spec.relayThinking === true &&
+    chosen.statusCode >= 200 &&
+    chosen.statusCode < 300 &&
+    wantsReasoningTitles(req.headers)
+      ? new ReasoningTitleStage({
+          requestTitle: requestReasoningTitle,
+          breaker: reasoningTitleBreaker,
+          onTitle: (outcome) => counters.reasoningTitle(outcome),
+          emit: (buf) => forwardTranslated(buf),
+        })
+      : null;
   // What the upstream's bytes are once translated. The stages below (mirror,
   // citations, restorer) are built for THIS dialect, which is not always the
   // one the client receives.
@@ -2970,15 +3003,31 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
       if (kind) traceRec.markFirstToken(kind);
     }
     outcome.feed(raw);
-    let translated = translator ? translator.feed(raw) : raw;
+    const translated = translator ? translator.feed(raw) : raw;
     if (translator && translated.length === 0) return;
     // The counter sees the ORIGINAL deltas: the mirror can triple a line's
     // size, and a line past the counter's MAX_LINE_CHARS is dropped, which
     // would under-bill an aborted stream. Each original chunk is counted here
     // exactly once; the mirror's tail below is never fed to it. With
     // redaction on it counts the placeholder text the upstream generated, not
-    // the restored surfaces, as the Messages/Responses relay does.
+    // the restored surfaces, as the Messages/Responses relay does. Ahead of
+    // the title stage, so a reasoning title (ours, not the model's) is never
+    // billed to the caller.
     outputCounter.feed(translated);
+    if (titleStage) {
+      // An in-band error ended the answer: the error goes out now, not behind
+      // a title request, and what is held goes out with its fallback title
+      if (translator.failed) titleStage.abort(translated);
+      else titleStage.push(translated);
+      return;
+    }
+    forwardTranslated(translated);
+  });
+  // Every translated chunk from here to the client: the restorer, mirror,
+  // citations, extractor, rewriter and receipt gate. Called from the data
+  // handler, or by the title stage when a held paragraph has its title.
+  function forwardTranslated(translatedChunk) {
+    let translated = translatedChunk;
     // Placeholders back to surfaces first, so every stage below (mirror,
     // citations, rewriter) sees the text the client gets. The extractor reads
     // the upstream's own bytes instead, ahead of the restore: usage, cost,
@@ -3010,7 +3059,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
     }
     const out = rewriter.feed(chunk);
     release(receiptGate.feed(out, extractor.result.model));
-  });
+  }
   // Settle exactly once, from whichever of 'end' / 'error' fires first. An
   // upstream stream error used to skip settlement entirely: the user had the
   // partial answer, and whatever usage the stream had already reported — or,
@@ -3265,6 +3314,9 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
   // point from which it has an upstream to cancel. Same synchronous block as
   // `src.on('error')` below, so the destroy always has a handler to land in.
   onClientGone = () => {
+    // Nobody is reading: a paragraph waiting for its title must not hold the
+    // settle. Later frames pass straight through to the extractor.
+    titleStage?.abort();
     reportEnclaveError(ERROR_CODES.CLIENT_ABORT, {
       request_id: requestId,
       settle_id: settleId,
@@ -3286,11 +3338,26 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
   const abortedBeforeWired = clientGone;
 
   src.on('end', () => {
+    if (titleStage) {
+      // Paragraphs still waiting for their titles go out first (each within
+      // the stage's deadline), the translator's tail behind them, then the
+      // stream ends as below.
+      const translatorTail = translator.finish();
+      // The stream ended before message_stop: the tail is an error frame,
+      // which waits on no title either
+      if (translator.failed) titleStage.abort(translatorTail);
+      else if (translatorTail.length > 0) titleStage.push(translatorTail);
+      titleStage.finish().then(() => endStream(Buffer.alloc(0)));
+      return;
+    }
+    endStream(translator ? translator.finish() : Buffer.alloc(0));
+  });
+  function endStream(translatorTail) {
     // Drain the stages in order: what one still holds goes through every
     // stage after it, then the extractor/rewriter path. The translator and
     // the mirror/citations never share a response (`!translator` gates), so
     // without redaction this is each stage's own tail, as before.
-    let tail = translator ? translator.finish() : Buffer.alloc(0);
+    let tail = translatorTail;
     // A deferred status line (non-streaming translated answer): the body is
     // whole, so it is a 502 for the error envelope and the upstream's status
     // otherwise. A no-op when the line already went out. An assembled answer
@@ -3396,9 +3463,12 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
       traceRec.setStreamEnd(capHit ? 'cap_hit' : 'clean');
     }
     settleNow();
-  });
+  }
   src.on('error', (e) => {
     log(`upstream stream error: ${e.message}`);
+    // What the title stage still holds goes out now, with fallback titles,
+    // ahead of whatever the error path writes.
+    titleStage?.abort();
     if (clientGone) {
       // The client had already hung up and the res 'close' handler cancelled
       // the upstream: this error is that cancellation (or the upstream dying
@@ -7126,6 +7196,7 @@ function requestRouter(req, res) {
       // restoration misses): never a surface, a placeholder or the mapping.
       pii_redaction: counters.piiSnapshot(),
       moderation: counters.moderationSnapshot(),
+      reasoning_titles: counters.reasoningTitlesSnapshot(),
       // Tinfoil's router key for Class B private/* requests (#210): whether
       // one has been verified, when, and against which measurement. Never the
       // key. `configured: false` means no ATC tunnel — private/* requests on
