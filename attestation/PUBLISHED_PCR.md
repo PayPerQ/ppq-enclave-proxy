@@ -8,6 +8,28 @@ Rebuild from the tagged commit with `./scripts/build-enclave.sh` and confirm you
 get the identical `PCR0`. If it matches, the running enclave is provably built
 from this source.
 
+## v0.102.0 (2026-12-11) — Claude thinking a client sends back without a signature is dropped before OpenRouter, and a failing answer counts once toward the reasoning-title breaker (#572)
+
+- On a Claude request bound for OpenRouter, Claude thinking in an assistant turn's `reasoning_details` that carries no signature (`reasoning.text`, `anthropic-claude-v1`, as the direct routes relay it since #567) is dropped before the request leaves. Anthropic cannot verify unsigned thinking blocks, so a client replaying them could fail the turn. Blocks that carry a signature, OpenRouter's own, are kept whole. Less leaves the enclave, nothing new.
+- Reasoning titles: when several paragraphs of one answer are waiting on titles and the title model fails, that answer counts once toward the worker's breaker. One answer can no longer pause titles for every answer on the worker.
+- Claude turns on the anthropic and respan routes ask for `thinking.display: "summarized"` on adaptive-thinking models and relay the summary as `reasoning` and `reasoning_details` (`anthropic-claude-v1`), the shape OpenRouter sends. A caller that opts out (`include_reasoning: false`, `reasoning.exclude`) gets none, and signatures are never relayed.
+- A caller that sends `x-ppq-reasoning-titles: 1` (the web app, for Claude models) gets each paragraph of that summary behind a `**Title**` line. **This adds a recipient for that reasoning**: each paragraph, up to 1,200 characters and with PII placeholders not restored, is sent to `openai/gpt-4o-mini` over OpenRouter on PayPerQ's key, with `provider: { zdr: true }`. Not the prompt, not the answer. Without the header nothing is sent.
+- A title that fails or does not come within 2 s is the paragraph's opening words. Titles are never billed to the caller. `/health` counts them as `reasoning_titles` (`model` / `fallback`); counts only.
+- With `transcribe_in_enclave` set in the init blob, and the enclave configured with horse-power's passthrough host and the settle secret, an Upgrade to exactly `/ws/transcribe` on the api path is answered by the enclave. Otherwise it is piped to horse-power as before. The switch is the host's and off unless set, so nothing changes until it is (#565; backend prerequisite: PayPerQ/horse-power#1560).
+- When the enclave answers the route, the audio goes from the enclave to the provider only: Deepgram (`mip_opt_out=true` always), or Tinfoil's realtime endpoint, opened only to a certificate whose SPKI SHA-256 equals the TLS key in the router's verified attestation, with no fallback to Deepgram. **horse-power no longer receives the audio**: it gets a control socket over the settle tunnel carrying the client's `auth`, byte counts and `close`, never audio or transcripts.
+- A client may seal the session to the enclave's attested HPKE key (`hello` / `hello_ack`, then AES-256-GCM frames both ways), and `ready` relays the Tinfoil attestation the enclave verified. `/health` reports `transcribe: { in_enclave, sessions }`.
+- Built on v0.101.0 (`819de44`) with #572 alone. Backend counterpart: PayPerQ/horse-power#1565.
+
+| | |
+|---|---|
+| PCR0 | `48fe7700c4ffef7896d051b9db88b9f456d8d8684a8abe09bc5d056b1fa0cc08e0b836b3f8c7aaaf639f99957fe16942` |
+| PCR1 | `4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493` (unchanged) |
+| PCR2 | `9f56648f274052320e7d41ed096062248fd22283da9562bc3f4ef2725a1f41c32e0dbc008a6ec43554dfcd46fe631fa9` |
+| Source | `4d6da2f` |
+| Build | run 48831166397 |
+| Cutover | run 48836843688; fleet refresh 48839212542, Successful (17:50Z–18:07Z) |
+| Previous | `50b783171ced6f86758834f70f05931508ef827e15797cecfefbd67f56dd8b828cfc96945669c276506c73e36b0c0c24` (v0.101.0) pruned |
+
 ## v0.101.0 (2026-12-11) — Serve /ws/transcribe inside the enclave, behind a switch (#565); Claude turns on the direct routes relay the reasoning summary, titled by a second model for callers that ask (#567)
 
 - Claude turns on the anthropic and respan routes ask for `thinking.display: "summarized"` on adaptive-thinking models and relay the summary as `reasoning` and `reasoning_details` (`anthropic-claude-v1`), the shape OpenRouter sends. A caller that opts out (`include_reasoning: false`, `reasoning.exclude`) gets none, and signatures are never relayed.
