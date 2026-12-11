@@ -8,6 +8,26 @@ Rebuild from the tagged commit with `./scripts/build-enclave.sh` and confirm you
 get the identical `PCR0`. If it matches, the running enclave is provably built
 from this source.
 
+## v0.101.0 (2026-12-11) — Serve /ws/transcribe inside the enclave, behind a switch (#565); Claude turns on the direct routes relay the reasoning summary, titled by a second model for callers that ask (#567)
+
+- Claude turns on the anthropic and respan routes ask for `thinking.display: "summarized"` on adaptive-thinking models and relay the summary as `reasoning` and `reasoning_details` (`anthropic-claude-v1`), the shape OpenRouter sends. A caller that opts out (`include_reasoning: false`, `reasoning.exclude`) gets none, and signatures are never relayed.
+- A caller that sends `x-ppq-reasoning-titles: 1` (the web app, for Claude models) gets each paragraph of that summary behind a `**Title**` line. **This adds a recipient for that reasoning**: each paragraph, up to 1,200 characters and with PII placeholders not restored, is sent to `openai/gpt-4o-mini` over OpenRouter on PayPerQ's key, with `provider: { zdr: true }`. Not the prompt, not the answer. Without the header nothing is sent.
+- A title that fails or does not come within 2 s is the paragraph's opening words. Titles are never billed to the caller. `/health` counts them as `reasoning_titles` (`model` / `fallback`); counts only.
+- With `transcribe_in_enclave` set in the init blob, and the enclave configured with horse-power's passthrough host and the settle secret, an Upgrade to exactly `/ws/transcribe` on the api path is answered by the enclave. Otherwise it is piped to horse-power as before. The switch is the host's and off unless set, so nothing changes until it is (#565; backend prerequisite: PayPerQ/horse-power#1560).
+- When the enclave answers the route, the audio goes from the enclave to the provider only: Deepgram (`mip_opt_out=true` always), or Tinfoil's realtime endpoint, opened only to a certificate whose SPKI SHA-256 equals the TLS key in the router's verified attestation, with no fallback to Deepgram. **horse-power no longer receives the audio**: it gets a control socket over the settle tunnel carrying the client's `auth`, byte counts and `close`, never audio or transcripts.
+- A client may seal the session to the enclave's attested HPKE key (`hello` / `hello_ack`, then AES-256-GCM frames both ways), and `ready` relays the Tinfoil attestation the enclave verified. `/health` reports `transcribe: { in_enclave, sessions }`.
+- Built on v0.100.0 (`3547d45`) with #565 and #567. Backend counterpart of #567: PayPerQ/horse-power#1565.
+
+| | |
+|---|---|
+| PCR0 | `50b783171ced6f86758834f70f05931508ef827e15797cecfefbd67f56dd8b828cfc96945669c276506c73e36b0c0c24` |
+| PCR1 | `4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493` (unchanged) |
+| PCR2 | `30f9feb53bba963fc5afadd4c2785072a105f5fb96488f153824f20cc197d6e911a6f9d029ac16659ab6c42b1dd11131` |
+| Source | `819de44` |
+| Build | run 48823877254 |
+| Cutover | run 48828602813; fleet refresh 48830386844, Successful (17:05Z–17:27Z) |
+| Previous | `aa330bedb1ab77f582bc1fadbc2d1dee3edaf0b6f59eceda37c58f41069ac59c865d930f4e373ab5c155d487ae647864` (v0.100.0) pruned |
+
 ## v0.100.0 (2026-12-10) — GPT turns on the direct routes ask for and relay reasoning summaries (#562); settles count OpenRouter's search tool and only the tool calls that executed (#559)
 
 - GPT turns on the openai, azure and bedrock routes ask for `reasoning.summary: 'auto'` and relay the summary as `reasoning` and `reasoning_details`, the shape OpenRouter sends.
