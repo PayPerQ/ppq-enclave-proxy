@@ -8,17 +8,35 @@ name: Enclave fleet refresh (bake AMI + roll the fleet)
 # (scripts/fleet/boot-enclave.sh) and must pass the target group's /health
 # check before the old one is retired.
 #
-# Runs automatically after a successful cutover, or by hand.
+# Then `publish` finishes the release: if the fleet now runs the measurement
+# the release pre-accepted, it makes it `current`, prunes the outgoing one,
+# writes the PUBLISHED_PCR.md entry from release-notes/pending/ and deletes
+# the notes it used, in one commit to main (scripts/release-commit.sh). A
+# refresh of the measurement that is already current publishes nothing.
+#
+# What it publishes is the identity the release run recorded once it saw the
+# host run the measurement (its `release-identity` artifact: PCR0, source,
+# build run), checked against that build, never the host checkout or "the
+# newest run": scripts/release-run.mjs identity. The bake refuses unless the
+# host runs that measurement, and anything that would leave a pending release
+# unpublished (no fleet to roll, a failed lookup) fails the run.
+#
+# Dispatched by the Enclave release workflow after a successful cutover, or by
+# hand. There is no workflow_run trigger: it never fired (every run since
+# September was this dispatch), and a successful dry run of the release would
+# otherwise have been enough to roll the fleet.
 on:
-  workflow_run:
-    workflows: ["Enclave cutover (swap + re-pin)"]
-    types: [completed]
   workflow_dispatch:
     inputs:
       reason:
         description: 'Why (free text, goes in the AMI description)'
         required: false
         default: 'manual'
+        type: string
+      cutover_run:
+        description: 'The Enclave release run that swapped the host (set by that run; by hand, set it to finish that release, or leave empty to find the run that recorded the running measurement)'
+        required: false
+        default: ''
         type: string
 
 concurrency:
@@ -34,13 +52,37 @@ env:
 
 jobs:
   refresh:
-    # Only after a cutover that SUCCEEDED; a failed one must not be baked.
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 150
     permissions:
       contents: read
+      # To read the release run's identity and its build's PCR.json.
+      actions: read
+    outputs:
+      pcr0: ${{ steps.host.outputs.pcr0_full }}
+      sha: ${{ steps.host.outputs.sha }}
+      rolled: ${{ steps.roll.outputs.rolled }}
+      window_start: ${{ steps.roll.outputs.start }}
+      window_end: ${{ steps.roll.outputs.end }}
     steps:
+      # For scripts/: the wait helper, host-eif.sh and release-run.mjs.
+      - name: Check out main
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          persist-credentials: false
+
+      # Verify the successful cutover and its build before baking the host
+      - name: Read the release this refresh finishes
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CUTOVER_RUN: ${{ inputs.cutover_run }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CUTOVER_RUN" ]; then echo "no cutover_run: a refresh by hand, of whatever the host runs"; exit 0; fi
+          node scripts/release-run.mjs identity --repo "$GITHUB_REPOSITORY" --cutover-run "$CUTOVER_RUN" --require-cutover-success --out-dir identity | tee -a "$GITHUB_OUTPUT"
+
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
         with:
@@ -64,28 +106,40 @@ jobs:
       # refused unless the EIF on disk measures the same as the running
       # enclave; a cutover, which swaps the running enclave to the new EIF
       # first, is the only path that changes what the fleet runs.
+      #
+      # scripts/host-eif.sh bake-check does that check, and also requires the
+      # release's measurement when there is one. If a build replaced the EIF
+      # after the cutover, it restores it from the copy the cutover staged and
+      # measured (the swap ran that copy), so a merge during a release no
+      # longer strands it. It prints a fingerprint of the file, compared again
+      # once the AMI's snapshot has started.
       - name: Read the host's running measurement, the EIF on disk, and the checkout
         id: host
+        env:
+          WANT: ${{ steps.release.outputs.pcr0 }}
         run: |
           set -euo pipefail
+          HOST_EIF=$(gzip -9c scripts/host-eif.sh | base64 -w0)
           CID=$(aws ssm send-command --instance-ids "$INSTANCE_ID" --document-name AWS-RunShellScript \
-            --parameters "commands=[\"nitro-cli describe-enclaves | python3 -c 'import sys,json; e=json.load(sys.stdin); print(e[0][\\\"Measurements\\\"][\\\"PCR0\\\"] if e and e[0][\\\"State\\\"]==\\\"RUNNING\\\" else \\\"none\\\")'; git -c safe.directory=$CHECKOUT -C $CHECKOUT rev-parse --short HEAD; nitro-cli describe-eif --eif-path $CHECKOUT/build/ppq-enclave-proxy.eif | python3 -c 'import sys,json; print(json.load(sys.stdin)[\\\"Measurements\\\"][\\\"PCR0\\\"])'\"]" \
+            --parameters "commands=[\"set -eo pipefail; H=\$(mktemp); echo $HOST_EIF | base64 -d | gunzip > \$H; bash \$H bake-check $WANT $CHECKOUT/build/ppq-enclave-proxy.eif /var/lib/ppq-enclave/eif; rm -f \$H; git -c safe.directory=$CHECKOUT -C $CHECKOUT rev-parse --short HEAD\"]" \
             --query Command.CommandId --output text)
-          for i in $(seq 1 30); do sleep 5; st=$(aws ssm get-command-invocation --command-id "$CID" --instance-id "$INSTANCE_ID" --query Status --output text 2>/dev/null); case "$st" in Success|Failed|Cancelled|TimedOut) break;; esac; done
-          OUT=$(aws ssm get-command-invocation --command-id "$CID" --instance-id "$INSTANCE_ID" --query StandardOutputContent --output text)
+          bash scripts/ci-ssm-wait.sh "$CID" "$INSTANCE_ID" 600
+          aws ssm get-command-invocation --command-id "$CID" --instance-id "$INSTANCE_ID" \
+            --query '{s:Status,o:StandardOutputContent,e:StandardErrorContent}' --output json > host.json
+          jq -r '.o, .e' host.json
+          [ "$(jq -r .s host.json)" = Success ] || { echo "::error::$(jq -r .e host.json | grep host-eif | tail -1)"; exit 1; }
           # Full 96-hex measurements are compared; only the AMI name and the
           # job output carry the 8-character prefix.
-          RUNNING=$(echo "$OUT" | sed -n 1p); SHA=$(echo "$OUT" | sed -n 2p); EIF=$(echo "$OUT" | sed -n 3p)
-          echo "running pcr0: $RUNNING"; echo "eif on disk : $EIF"; echo "checkout: $SHA"
-          [ "$RUNNING" != "none" ] || { echo "::error::no RUNNING enclave on the host; refusing to bake"; exit 1; }
+          RUNNING=$(jq -r .o host.json | sed -n 1p | cut -d' ' -f1); FP=$(jq -r .o host.json | sed -n 1p | cut -d' ' -f2); SHA=$(jq -r .o host.json | sed -n 2p)
+          echo "running pcr0: $RUNNING"; echo "eif fingerprint: $FP"; echo "checkout: $SHA"
           [[ "$RUNNING" =~ ^[0-9a-f]{96}$ ]] || { echo "::error::could not read the running measurement (got '$RUNNING'); refusing to bake"; exit 1; }
-          [[ "$EIF" =~ ^[0-9a-f]{96}$ ]] || { echo "::error::could not measure $CHECKOUT/build/ppq-enclave-proxy.eif (got '$EIF'); refusing to bake"; exit 1; }
-          [ "$EIF" = "$RUNNING" ] || { echo "::error::the EIF on disk (${EIF:0:8}…) is not the running enclave (${RUNNING:0:8}…): a box booted from this AMI would run an image that is not accepted. Run the cutover for it first, or restore the running EIF to $CHECKOUT/build/. Refusing to bake."; exit 1; }
+          [[ "$FP" =~ ^[0-9]+:[0-9]+:[0-9]+:[0-9a-f]{64}$ ]] || { echo "::error::could not fingerprint the EIF (got '$FP'); refusing to bake"; exit 1; }
+          [ -z "$WANT" ] || [ "$RUNNING" = "$WANT" ] || { echo "::error::the host runs ${RUNNING:0:8}, not the release's ${WANT:0:8}; refusing to bake"; exit 1; }
           PCR0=${RUNNING:0:8}
           # SSM runs as root; without safe.directory git prints nothing for the
           # checkout and the AMI would be named after an empty commit.
           [[ "$SHA" =~ ^[0-9a-f]{7,}$ ]] || { echo "::error::could not read the host checkout commit (got '$SHA')"; exit 1; }
-          echo "pcr0=$PCR0" >> "$GITHUB_OUTPUT"; echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          { echo "pcr0=$PCR0"; echo "sha=$SHA"; echo "pcr0_full=$RUNNING"; echo "fingerprint=$FP"; } >> "$GITHUB_OUTPUT"
 
       - name: Bake the AMI from the host
         id: ami
@@ -96,6 +150,8 @@ jobs:
           REASON: ${{ inputs.reason || 'after cutover' }}
           SHA: ${{ steps.host.outputs.sha }}
           PCR0: ${{ steps.host.outputs.pcr0 }}
+          RUNNING_FULL: ${{ steps.host.outputs.pcr0_full }}
+          FINGERPRINT: ${{ steps.host.outputs.fingerprint }}
         run: |
           set -euo pipefail
           REASON="$(printf '%s' "$REASON" | tr -c 'A-Za-z0-9 ._:/#@-' '_' | cut -c1-120)"
@@ -105,6 +161,28 @@ jobs:
             --tag-specifications "ResourceType=image,Tags=[{Key=Name,Value=ppq-enclave-host},{Key=pcr0,Value=$PCR0},{Key=commit,Value=$SHA}]" \
             --query ImageId --output text)
           echo "ami=$AMI" >> "$GITHUB_OUTPUT"
+          # The snapshot is taken while the host keeps running (--no-reboot),
+          # and a build could rewrite the EIF meanwhile. Once the snapshot
+          # exists (its point in time has passed), the EIF and the running
+          # enclave must be exactly what was checked before create-image;
+          # otherwise this AMI is not used.
+          for i in $(seq 1 60); do
+            SNAP=$(aws ec2 describe-images --image-ids "$AMI" --query 'Images[0].BlockDeviceMappings[0].Ebs.SnapshotId' --output text 2>/dev/null || true)
+            [[ "$SNAP" == snap-* ]] && break
+            sleep 5
+          done
+          [[ "$SNAP" == snap-* ]] || { echo "::error::$AMI has no snapshot after 5 minutes; not using it"; exit 1; }
+          HOST_EIF=$(gzip -9c scripts/host-eif.sh | base64 -w0)
+          CID=$(aws ssm send-command --instance-ids "$INSTANCE_ID" --document-name AWS-RunShellScript \
+            --parameters "commands=[\"set -eo pipefail; H=\$(mktemp); echo $HOST_EIF | base64 -d | gunzip > \$H; bash \$H fingerprint $CHECKOUT/build/ppq-enclave-proxy.eif; rm -f \$H\"]" \
+            --query Command.CommandId --output text)
+          bash scripts/ci-ssm-wait.sh "$CID" "$INSTANCE_ID" 600
+          AFTER=$(aws ssm get-command-invocation --command-id "$CID" --instance-id "$INSTANCE_ID" --query StandardOutputContent --output text | sed -n 1p)
+          if [ "$AFTER" != "$RUNNING_FULL $FINGERPRINT" ]; then
+            echo "::error::the EIF or the running enclave changed while $AMI was being taken (before: ${RUNNING_FULL:0:8} $FINGERPRINT, after: $AFTER); not using it. Run the refresh again."
+            exit 1
+          fi
+          echo "EIF and running enclave unchanged across the snapshot ($SNAP)"
           # `aws ec2 wait image-available` gives up after ~10 min; this image takes longer.
           for i in $(seq 1 120); do
             ST=$(aws ec2 describe-images --image-ids "$AMI" --query 'Images[0].State' --output text)
@@ -126,12 +204,25 @@ jobs:
 
       # One box at a time, new one healthy before the old one goes. The
       # warmup covers the enclave's own boot (KMS unseal, S3 pull, init).
+      # The start and end times go in the release's history entry: the roll is
+      # when boxes actually switched to the new measurement.
       - name: Roll the fleet
+        id: roll
         run: |
           set -euo pipefail
-          if ! aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$ASG" --query 'AutoScalingGroups[0].AutoScalingGroupName' --output text 2>/dev/null | grep -q "$ASG"; then
-            echo "no autoscaling group named $ASG yet; AMI + launch template updated, nothing to roll"; exit 0
+          # A failed lookup is an error, not "no group": skipping the roll
+          # green would leave a pending release unpublished with nothing red.
+          if ! FOUND=$(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$ASG" --query 'AutoScalingGroups[0].AutoScalingGroupName' --output text 2>&1); then
+            echo "::error::could not look up the autoscaling group $ASG: $FOUND"; exit 1
           fi
+          if [ "$FOUND" != "$ASG" ]; then
+            # The AWS CLI prints "None" when the group does not exist. Publish
+            # then refuses a pending release (nothing rolled).
+            echo "::warning::no autoscaling group named $ASG; AMI + launch template updated, nothing rolled"
+            echo "rolled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "start=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           # MaxHealthyPercentage 150 makes the comment above true: launch before
           # terminate. With MinHealthyPercentage 100 alone, each old box began
           # draining the moment its replacement launched, so for the ~2 min boot
@@ -147,7 +238,7 @@ jobs:
             R=$(aws autoscaling describe-instance-refreshes --auto-scaling-group-name "$ASG" --instance-refresh-ids "$ID" \
                   --query 'InstanceRefreshes[0].[Status,PercentageComplete,StatusReason]' --output text)
             echo "[$i] $R"
-            case "$R" in Successful*) exit 0;; Failed*|Cancelled*|RollbackSuccessful*|RollbackFailed*) echo "::error::instance refresh did not succeed: $R"; exit 1;; esac
+            case "$R" in Successful*) { echo "end=$(date -u +%Y-%m-%dT%H:%M:%SZ)"; echo "rolled=true"; } >> "$GITHUB_OUTPUT"; exit 0;; Failed*|Cancelled*|RollbackSuccessful*|RollbackFailed*) echo "::error::instance refresh did not succeed: $R"; exit 1;; esac
             sleep 30
           done
           echo "::error::instance refresh still running after 90 min"; exit 1
@@ -162,4 +253,76 @@ jobs:
             echo "- AMI: \`${{ steps.ami.outputs.ami }}\`"
             echo "- launch template: \`$LAUNCH_TEMPLATE\` (default version updated)"
             echo "- ASG: \`$ASG\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The publish, which used to be its own pull request. Runs after every
+  # successful refresh and does nothing unless the fleet now runs the
+  # measurement the release pre-accepted, so a refresh by hand of the current
+  # measurement publishes nothing and a re-run after a publish is a no-op. A
+  # pending measurement it cannot publish (the fleet did not roll, or no
+  # release run recorded it) fails this job rather than pass quietly.
+  publish:
+    needs: refresh
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      # To commit the publish to main.
+      contents: write
+      # To read the release run's identity, its jobs and its build's PCR.json.
+      actions: read
+    steps:
+      - name: Check out main
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Publish the measurement the fleet now runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUNNING: ${{ needs.refresh.outputs.pcr0 }}
+          ROLLED: ${{ needs.refresh.outputs.rolled }}
+          WINDOW_START: ${{ needs.refresh.outputs.window_start }}
+          WINDOW_END: ${{ needs.refresh.outputs.window_end }}
+          CUTOVER_RUN: ${{ inputs.cutover_run }}
+        run: |
+          set -euo pipefail
+          STATUS=$(node scripts/release-note.mjs status --pcr0 "$RUNNING")
+          case "$STATUS" in
+            current) echo "the fleet runs the published measurement ${RUNNING:0:8}; nothing to publish"; exit 0 ;;
+            pending) ;;
+            *) echo "::error::the fleet runs ${RUNNING:0:8}, which attestation/published-pcr.json does not list at all"; exit 1 ;;
+          esac
+          [ "$ROLLED" = true ] || { echo "::error::${RUNNING:0:8} is pending but the fleet did not roll, so it is not published; the release stays pending"; exit 1; }
+
+          # The release run, its build and source, bound to the running
+          # measurement (scripts/release-run.mjs identity). By hand with no
+          # cutover_run, the newest release run that recorded this
+          # measurement and whose cutover job succeeded; none = fail.
+          node scripts/release-run.mjs identity --repo "$GITHUB_REPOSITORY" --cutover-run "$CUTOVER_RUN" \
+            --pcr0 "$RUNNING" --require-cutover-success --out-dir identity > identity.env
+          cat identity.env
+          get() { sed -n "s/^$1=//p" identity.env; }
+          SRC=$(get source); BUILD=$(get build_run); CUTOVER=$(get cutover_run); CUTOVER_DATE=$(get cutover_date); PCR_JSON=$(get pcr_json)
+          [ "$(get pcr0)" = "$RUNNING" ] || { echo "::error::the release identity does not name ${RUNNING:0:8}"; exit 1; }
+          git cat-file -e "$SRC^{commit}" || { echo "::error::source ${SRC:0:7} is not in main's history"; exit 1; }
+          git merge-base --is-ancestor "$SRC" HEAD || { echo "::error::source ${SRC:0:7} is not on main"; exit 1; }
+          cp "$PCR_JSON" PCR.json
+
+          # Every value below was validated (hex, run ids, ISO times), so the
+          # command can be re-run as a string if main moves (release-commit.sh).
+          PUBLISH="node scripts/release-note.mjs publish --source $SRC --pcr-json PCR.json --build-run $BUILD --cutover-run $CUTOVER --cutover-date $CUTOVER_DATE --refresh-run $GITHUB_RUN_ID --window-start $WINDOW_START --window-end $WINDOW_END --out-message message.txt"
+          [[ "$CUTOVER_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ && "$WINDOW_START" =~ ^[0-9T:Z-]+$ && "$WINDOW_END" =~ ^[0-9T:Z-]+$ ]] || { echo "::error::malformed dates"; exit 1; }
+          $PUBLISH
+          git status --short
+          RELEASE_REGENERATE="$PUBLISH" RELEASE_MESSAGE_FILE=message.txt bash scripts/release-commit.sh "$(cat message.txt)"
+          {
+            echo "## Published"
+            echo
+            cat message.txt
+            echo
+            echo '```markdown'
+            git show HEAD:attestation/PUBLISHED_PCR.md | awk '/^## v/{n++} n==1'
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

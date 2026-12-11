@@ -14,6 +14,12 @@
 #      PASSTHROUGH_HOST (optional) — Host/SNI for routes the enclave proxies to
 #        horse-power instead of serving (api.ppq.ai on the enclave). Empty
 #        keeps unknown routes at 404.
+#      TRANSCRIBE_IN_ENCLAVE (optional) — "1" serves /ws/transcribe inside the
+#        enclave (enclave/src/transcribe.mjs) instead of proxying it. Takes
+#        effect only with PASSTHROUGH_HOST and ENCLAVE_SETTLE_SECRET set;
+#        without either the route stays proxied. Once it is in effect there
+#        is no falling back: a horse-power that does not take the metered
+#        control session means every session is refused, not proxied.
 #      ENCLAVE_CID (default 16)
 #      ACME_STORE_KEY_ID (optional) — CMK for the sealed certificate store
 #        (#83). Absent leaves the store inert: the enclave runs no seal/unseal
@@ -172,6 +178,7 @@ fi
 # local process for the call's duration (CodeRabbit, PR #17).
 BLOB=$(BL_REGION="$REGION" BL_SETTLE_HOST="$SETTLE_HOST" \
   BL_PASSTHROUGH_HOST="${PASSTHROUGH_HOST:-}" \
+  BL_TRANSCRIBE_IN_ENCLAVE="${TRANSCRIBE_IN_ENCLAVE:-}" \
   BL_BOX_ID="${BOX_ID:-}" \
   BL_SETTLE_SECRET="$ENCLAVE_SETTLE_SECRET" \
   BL_SAFETY_SECRET="${SAFETY_IDENTIFIER_SECRET:-}" \
@@ -202,6 +209,7 @@ BLOB=$(BL_REGION="$REGION" BL_SETTLE_HOST="$SETTLE_HOST" \
   BL_ACME_CI_TOKEN="${ACME_CI_TOKEN:-}" \
   jq -n '{region: env.BL_REGION, settle_host: env.BL_SETTLE_HOST,
     passthrough_host: env.BL_PASSTHROUGH_HOST,
+    transcribe_in_enclave: env.BL_TRANSCRIBE_IN_ENCLAVE,
     box_id: env.BL_BOX_ID,
     settle_secret: env.BL_SETTLE_SECRET, safety_secret: env.BL_SAFETY_SECRET,
     openrouter_key_ciphertext: env.BL_OR_CT, openrouter_key_plaintext: env.BL_OR_PT,

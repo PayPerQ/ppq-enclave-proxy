@@ -105,11 +105,13 @@ too. See [Tinfoil private models](#tinfoil-private-models-private-the-relay-and-
 text-to-speech (`/v1/audio/speech`, so the text a user has read aloud is as
 private as the chat it came from; Voxtral is sealed to Tinfoil's router, so for
 it the speech provider is blind too). Every other PayPerQ route that reaches
-the enclave on `api.ppq.ai` (image and video generation, transcription,
+the enclave on `api.ppq.ai` (image and video generation, batch transcription,
 balance, data endpoints) is
 [passed through](#routes-the-enclave-does-not-serve-the-transparent-proxy) to
 horse-power verbatim; those requests transit the enclave but carry no privacy
-claim.
+claim. Live speech-to-text (`/ws/transcribe`) is
+[served in the enclave](#live-transcription-wstranscribe) when the box is
+switched to it, and proxied like the rest when it is not.
 
 **The guarantee is only meaningful if the client verifies attestation** and
 pins the published `PCR0` before sending anything. A client that skips
@@ -305,7 +307,9 @@ a client address (`x-forwarded-*`, `x-real-ip`, `x-client-ip`,
 is stripped and the enclave adds its own MAC'd pair; and `/hp/health` is
 rewritten to horse-power's `/health` for a monitor that wants the backend's
 answer through the same hostname. An `Upgrade` request on the api path goes to
-horse-power whatever its path, enclave routes included. The proxy allows 512
+horse-power whatever its path, enclave routes included, with one exception:
+`/ws/transcribe` when `transcribe_in_enclave` is set
+([below](#live-transcription-wstranscribe)). The proxy allows 512
 requests in flight (503 beyond that), waits 240 s for a status line, and keeps
 idle upstream sockets for 30 s.
 
@@ -365,19 +369,27 @@ described in [OPERATIONS.md](OPERATIONS.md).
 ## Rotation: how a new image reaches production
 
 Every change to the enclave is a new measurement, so shipping is a trust event
-and is done by CI, in the open, in this order:
+and is done by CI, in the open, in this order. A maintainer starts one run of
+**Enclave release** (`enclave-cutover.yml`) and approves it; the rest follows
+on its own:
 
-| Workflow | What it does |
+| Step | What it does |
 |---|---|
-| `enclave-build.yml` | Reproducible build; emits `PCR.json` and a Sigstore attestation over it. Runs on every push to `main` that touches a measured path |
-| *pre-accept* (a PR to `published-pcr.json`) | Adds the incoming `PCR0` to `accepted_pcr0` **alongside** the current one, so a client that honours the list keeps accepting the enclave through the swap. The cutover refuses to run until this has merged |
-| `enclave-cutover.yml` | Gated on the `production-enclave` environment. Adds the new `PCR0` to the KMS allow-list, swaps the running enclave on the build host, delivers Bedrock credentials, verifies the measurement, prunes KMS to {running, previous}, smoke-tests, re-pins the web app's fallback, then dispatches the fleet refresh |
+| `enclave-build.yml` | Reproducible build; emits `PCR.json` and a Sigstore attestation over it. Runs on every push to `main` that touches a measured path. Each such pull request carries a release note in `release-notes/pending/`, enforced by the Claude Code hook in `.claude/settings.json` and the `release-note` check ([format](release-notes/README.md)) |
+| Enclave release: *plan* | No approval, no AWS. Picks the build of the newest measured commit on `main` (and refuses while it is still building or failed), validates the pending notes and shows the history entry the release will write. A dry run stops here |
+| Enclave release: *pre-accept* | After approval on the `production-enclave` environment, adds the incoming `PCR0` to `accepted_pcr0` **alongside** the current one and waits until clients are served that list, so a client that honours it keeps accepting the enclave through the swap. Withdrawn again if the run stops before the swap |
+| Enclave release: *cutover* | Adds the new `PCR0` to the KMS allow-list, swaps the running enclave on the build host, delivers Bedrock credentials, verifies the measurement, prunes KMS to {running, previous}, smoke-tests, re-pins the web app's fallback, then dispatches the fleet refresh |
 | `enclave-fleet-refresh.yml` | Refuses if the EIF on disk differs from the running enclave; otherwise bakes an AMI from the build host, points the launch template at it, rolls the autoscaling group |
-| *publish* (a PR) | Makes the new measurement `current` and prunes the outgoing one from `accepted_pcr0` and from the KMS allow-list |
+| Fleet refresh: *publish* | Makes the new measurement `current`, prunes the outgoing one from `accepted_pcr0`, and turns the release notes into the `attestation/PUBLISHED_PCR.md` entry, deleting the notes it used |
 | `enclave-drift.yml` | Every six hours: compares what is published against what every healthy box behind `enclave.ppq.ai` actually serves, from the outside, the way a client would; also reads the Azure standby's certificate for `api.ppq.ai`. Opens (and later closes) a canonical "Enclave drift detected" issue |
 
 A stale entry in `accepted_pcr0` silently re-admits a retired image, so the
 prune is part of the release, not housekeeping.
+
+The record changes (pre-accept, withdraw, publish) are commits to `main` by
+`github-actions[bot]` through `scripts/release-commit.sh`, made only inside a
+release a maintainer approved. Each passes the same `release-note` and record
+checks a pull request gets, recorded on that commit, before it is pushed.
 
 ## Verifying the enclave
 
@@ -987,6 +999,10 @@ enclave/
                           direct-provider dialects and signing
     tinfoil.mjs           the private/* models: the client-sealed relay, Tinfoil attestation
                           verification, and the EHBP client half that seals on a caller's behalf
+    transcribe.mjs        live speech-to-text (/ws/transcribe): the session, the sealed channel,
+                          the Deepgram and Tinfoil realtime dialects, metering to horse-power
+    wsFrames.mjs          RFC 6455 framing and handshakes, both roles, with an SPKI pin on the
+                          client side (no WebSocket dependency in the image)
     inputEstimate.mjs, outputCount.mjs
                           token estimation for the pre-flight credit check, and output counting
     cost.mjs, settleQueue.mjs, receipt.mjs, rebrand.mjs, webSearchTransforms.mjs
@@ -1245,6 +1261,79 @@ provider we route to exhibits. The Class A private relay (`/private/v1/...`)
 carries a body sealed to Tinfoil, so no keepalive can be inserted there; that
 client streams. The trace's `streaming` says whether the **caller** asked for a
 stream (`stream: true`), so this class of request is visible in the data.
+
+### Live transcription (`/ws/transcribe`)
+
+With `transcribe_in_enclave` set in the init blob (and `passthrough_host`
+armed), an `Upgrade` to exactly `/ws/transcribe` on the api path is answered by
+the enclave instead of being piped to horse-power. `/health` reports the switch
+as `transcribe.in_enclave`. The message protocol is the one horse-power speaks
+(`auth`, `audio`, `finalize`, `config`, `close`; `auth_result`, `ready`,
+`transcript`, `finalized`, `error`), so an existing client keeps working.
+
+**Where the audio goes.** To the speech provider, from inside the enclave, and
+nowhere else:
+
+- `provider: "deepgram"` (the default): `wss://api.deepgram.com/v1/listen`,
+  always with `mip_opt_out=true`.
+- `provider: "tinfoil"`: `wss://inference.tinfoil.sh/v1/realtime`, Voxtral
+  realtime. Tinfoil's EHBP does not cover WebSockets, so the assurance here is
+  the connection itself: the enclave verifies the router's attestation
+  (`tinfoil.mjs`, the same verifier as `private/*`) and opens the socket only
+  to a certificate whose SPKI SHA-256 is the TLS key that attestation commits
+  to. A mismatch drops the cached attestation, verifies once more, and then
+  fails the session; nothing is sent, the API key included, and the session
+  never falls back to Deepgram.
+
+**What horse-power sees.** A second WebSocket, over the settle tunnel, marked
+`x-ppq-enclave-metered: 1` and authenticated with `x-enclave-secret`. On it
+the enclave forwards the client's `auth` (the API key, tool id, provider and
+model), then `{"type":"meter","bytes":N}` counts as audio flows, then `close`.
+horse-power authorizes, holds and bills from those counts. It receives no
+audio and no transcript. If horse-power does not answer `metered: true` with
+the provider the client asked for, the enclave ends the session before
+contacting a provider, so an older horse-power cannot be fed audio by
+accident.
+
+**The sealed session.** TLS already ends in the enclave, but a mobile client
+cannot pin the served certificate to the attestation. So a client may seal the
+session to the enclave's attested HPKE key instead:
+
+1. The client verifies `/attestation` (COSE signature, AWS Nitro root, `PCR0`
+   against `attestation/published-pcr.json`) and takes the HPKE public key from
+   the signed document.
+2. It sets up an HPKE sender (base mode, DHKEM(X25519, HKDF-SHA256),
+   HKDF-SHA256, AES-256-GCM) with `info = "ppq-ws-transcribe/v1"` and sends,
+   in the clear, `{"type":"hello","v":1,"enc":"<hex encapsulated key>"}`.
+3. Both sides export two keys from that context, `"ppq-ws-transcribe/v1 c2s"`
+   and `"ppq-ws-transcribe/v1 s2c"`, 32 bytes each.
+4. Every later message, in both directions, is
+   `{"type":"sealed","d":"<base64 of ciphertext and tag>"}`: AES-256-GCM, no
+   AAD, nonce = four zero bytes then an 8-byte big-endian counter that starts
+   at 0 for each direction. The first sealed message from the enclave is
+   `{"type":"hello_ack","v":1,"n":"<32 hex chars>"}`.
+5. `n` is fresh for each connection, and the client's sealed `auth` must
+   carry it back as `"n"`. A recorded `hello` and the frames after it derive
+   the same keys on a new connection, but cannot name that connection's `n`,
+   so a replay is refused before anything reaches horse-power.
+
+After a `hello` there is no way back to plain messages: one that is not
+sealed, or does not open, ends the session. Only the enclave that holds the
+attested key can produce `hello_ack`, which is what tells the client its audio
+is going to the measured code and not to something in front of it.
+
+For a Tinfoil session `ready` carries
+`{"tinfoil":{"bundle":…,"tls_public_key":"<hex>"}}`: the attestation bundle
+the enclave verified and the key it pinned the socket to, so the client can
+run Tinfoil's verifier itself and compare.
+
+**What this does not claim.** The audio is plaintext inside this enclave, as
+chat prompts are. A private session is verified enclave to verified enclave;
+it is not sealed from the device to Tinfoil. The switch itself is the host's:
+with it off, or on a box built before this route, `/ws/transcribe` is the
+proxy's, and a client that does not send `hello` cannot tell the two apart.
+A client that requires `hello_ack` can, and gets no session from a box that
+would have proxied it.
 
 ### Tinfoil private models (`private/*`): the relay, and the seal on your behalf
 
