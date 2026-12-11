@@ -393,6 +393,10 @@ checks a pull request gets, recorded on that commit, before it is pushed.
 
 ## Verifying the enclave
 
+Step-by-step audit guides, written to be handed to an AI agent:
+[VERIFY.md](VERIFY.md) for the web app and the API, and
+[VERIFY-MOBILE.md](VERIFY-MOBILE.md) for the mobile app.
+
 The privacy guarantee only holds if the client checks attestation *before*
 sending a query. `GET /attestation?nonce=<hex>` returns an AWS-signed (Nitro
 Security Module) COSE_Sign1 document that echoes the nonce and commits to
