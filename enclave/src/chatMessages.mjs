@@ -103,6 +103,8 @@ function claudeEffortFor(projected) {
     return { effort: effort ?? 'high' };
   }
   if (thinking.type === 'enabled' && Number.isInteger(thinking.budget_tokens) && thinking.budget_tokens > 0) {
+    // A budget and an effort are two settings; this wire has one.
+    if (effort !== undefined && effort !== null) return { skip: 'output_config.effort' };
     return { effort: effortForBudget(thinking.budget_tokens) };
   }
   return { skip: 'thinking' };

@@ -243,6 +243,7 @@ test('Messages → chat, Claude mode: thinking and effort', () => {
   assert.equal(effort({ thinking: { type: 'enabled', budget_tokens: 1024 } }).payload.reasoning_effort, 'low');
   assert.equal(effort({ thinking: { type: 'enabled', budget_tokens: 20000 } }).payload.reasoning_effort, 'high');
   assert.deepEqual(effort({ output_config: { effort: 'low' } }), { skip: 'unmappable_field', offendingField: 'output_config.effort' });
+  assert.deepEqual(effort({ thinking: { type: 'enabled', budget_tokens: 20000 }, output_config: { effort: 'low' } }), { skip: 'unmappable_field', offendingField: 'output_config.effort' });
   assert.deepEqual(effort({ thinking: { type: 'enabled' } }), { skip: 'unmappable_field', offendingField: 'thinking' });
   assert.deepEqual(effort({ thinking: 'on' }), { skip: 'unmappable_field', offendingField: 'thinking' });
 });
