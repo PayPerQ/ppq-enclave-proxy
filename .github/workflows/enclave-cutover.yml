@@ -1,6 +1,27 @@
-name: Enclave cutover (swap + re-pin)
+name: Enclave release
 
-# Swaps the running enclave to a freshly built image and re-pins the frontend.
+# Releases the latest enclave build: pre-accept, swap, re-pin, then (in
+# enclave-fleet-refresh.yml) roll the fleet and publish. One manual run, one
+# approval, no pull requests:
+#
+#   plan     no approval, no AWS. Finds the newest commit on main that changes
+#            enclave code and its successful build, and shows the history
+#            entry the release will write, flagging a missing or invalid note
+#            (that PR gets its title instead). With dry_run it stops here.
+#   cutover  gated on `production-enclave`. Copies the build's image to a
+#            path no build writes and measures the copy (scripts/host-eif.sh),
+#            lists its PCR0 in accepted_pcr0 (committed to main by
+#            scripts/release-commit.sh), waits for live proof that clients
+#            are served that list, then swaps to the copy, verifies,
+#            smoke-tests and re-pins as before, records the release identity
+#            and dispatches the fleet refresh. If it fails or is cancelled
+#            before the swap, it withdraws a pre-accept it made itself.
+#   publish  the fleet refresh's last job: makes the measurement `current`,
+#            prunes the outgoing one, turns release-notes/pending/ into the
+#            PUBLISHED_PCR.md entry and deletes the notes it used.
+#
+# The trusted list therefore changes only when someone runs this, never on a
+# merge, so nothing stacks up between releases.
 #
 # WHY THIS IS NOT TRIGGERED BY A MERGE
 # -----------------------------------
@@ -16,15 +37,21 @@ name: Enclave cutover (swap + re-pin)
 # So the cutover is manual and gated on the `production-enclave` environment.
 # The frontend now accepts a PREVIOUS PCR0 alongside the current one during a
 # rollover (accepted_pcr0 in attestation/published-pcr.json, which this
-# workflow requires to already hold the incoming measurement); the reference
+# workflow lists the incoming measurement in before the swap); the reference
 # clients under client/ and the npm proxy still pin one value, so a human
 # still decides when to pay the drain.
 on:
   workflow_dispatch:
     inputs:
+      dry_run:
+        description: 'Dry run: show what would be released and change nothing'
+        required: false
+        default: false
+        type: boolean
       pcr0:
-        description: 'Expected PCR0 of the built image (from the Enclave build run)'
-        required: true
+        description: 'Optional: expected PCR0. Leave empty to release the latest build; if set, it must equal it'
+        required: false
+        default: ''
         type: string
       # Enclave sizing (#52 scaling). Defaults are today's box. All three must
       # agree with /etc/nitro_enclaves/allocator.yaml on the host; workers > 1
@@ -69,9 +96,95 @@ env:
   VERCEL_PROJECT: prj_okP7wMOuvNYiJvbyYBH7bdVgceWx
 
 jobs:
-  cutover:
+  # What would be released, before anyone approves anything. No environment,
+  # so no approval and no environment secrets; no AWS. Its summary is the
+  # preview the approver reads before clicking Approve on the cutover job.
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # To find the build run and download its PCR.json.
+      actions: read
+    outputs:
+      pcr0: ${{ steps.build.outputs.pcr0 }}
+      source: ${{ steps.build.outputs.source }}
+      build_run: ${{ steps.build.outputs.run }}
+    steps:
+      # main, whatever branch the run was started from: the release is of
+      # main, and its preview must be too.
+      - name: Check out main
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The image on the build host is always the latest build (one box, one
+      # build directory), so "the latest build" is the only thing a release
+      # can ship. Refuse while a newer enclave change is still building or
+      # its build failed: releasing the previous image would leave merged
+      # code out while its release note was consumed.
+      - name: Find the build to release
+        id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASKED: ${{ inputs.pcr0 }}
+        run: |
+          set -euo pipefail
+          # First-parent: the merge commit main built, not the merged
+          # branch's last commit (see latestSource in the script).
+          SRC=$(node scripts/release-note.mjs latest-source)
+          echo "newest commit on main that changes enclave code: $SRC"
+          # Builds of main only: a dispatch from another branch at the same
+          # commit runs that branch's copy of the build workflow.
+          RUN_JSON=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/enclave-build.yml/runs?head_sha=$SRC&branch=main&per_page=20" \
+            --jq '[.workflow_runs[] | select(.head_branch == "main" and .head_sha == "'"$SRC"'")] | sort_by(.created_at) | last // empty')
+          [ -n "$RUN_JSON" ] || { echo "::error::no Enclave build run for ${SRC:0:7}; run the Enclave build workflow for it first"; exit 1; }
+          RUN=$(jq -r .id <<<"$RUN_JSON"); STATUS=$(jq -r .status <<<"$RUN_JSON"); CONCLUSION=$(jq -r .conclusion <<<"$RUN_JSON")
+          [ "$STATUS" = completed ] || { echo "::error::the build of ${SRC:0:7} (run $RUN) is still $STATUS; run the release again when it finishes"; exit 1; }
+          [ "$CONCLUSION" = success ] || { echo "::error::the build of ${SRC:0:7} (run $RUN) ended '$CONCLUSION'; fix and rebuild before releasing"; exit 1; }
+          gh run download "$RUN" -R "$GITHUB_REPOSITORY" -n PCR.json -D build
+          PCR0=$(jq -r .PCR0 build/PCR.json)
+          [[ "$PCR0" =~ ^[0-9a-f]{96}$ ]] || { echo "::error::build $RUN has no valid PCR0 in PCR.json"; exit 1; }
+          if [ -n "$ASKED" ] && [ "$ASKED" != "$PCR0" ]; then
+            echo "::error::the pcr0 input (${ASKED:0:8}) is not the latest build (${PCR0:0:8} from ${SRC:0:7}); leave it empty to release the latest build"
+            exit 1
+          fi
+          echo "build run $RUN measured ${PCR0:0:8}"
+          { echo "pcr0=$PCR0"; echo "source=$SRC"; echo "run=$RUN"; } >> "$GITHUB_OUTPUT"
+
+      - name: Preview the release
+        env:
+          PCR0: ${{ steps.build.outputs.pcr0 }}
+          SRC: ${{ steps.build.outputs.source }}
+          RUN: ${{ steps.build.outputs.run }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          STATUS=$(node scripts/release-note.mjs status --pcr0 "$PCR0")
+          if [ "$STATUS" = current ]; then
+            MSG="PCR0 ${PCR0:0:8} is already the published measurement. Running the cutover again re-swaps and re-verifies the same image; nothing will be published."
+            echo "$MSG"; { echo "## Release preview"; echo; echo "$MSG"; } >> "$GITHUB_STEP_SUMMARY"
+          else
+            # The record after the pre-accept must still be one clients
+            # accept (current plus at most one other measurement).
+            node scripts/release-note.mjs pre-accept --pcr0 "$PCR0" >/dev/null
+            python3 scripts/check-drift.py --record-only
+            git checkout -- attestation/published-pcr.json
+            node scripts/release-note.mjs preview --source "$SRC" --pcr-json build/PCR.json --build-run "$RUN" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$DRY_RUN" = true ]; then
+            { echo; echo "**Dry run: nothing was changed.** Run again without dry run to release."; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  cutover:
+    needs: plan
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    # The wait for clients is bounded at 20 minutes; the swap's retries and
+    # the rest fit in the remainder.
+    timeout-minutes: 60
     # Configured 2026-09-02: required reviewer + a deployment branch policy
     # restricting this environment to `main`. The branch policy is the load
     # bearing half — workflow_dispatch runs from ANY branch, so without it
@@ -80,9 +193,8 @@ jobs:
     # environment-scoped for that reason; repo-scoped secrets get no such gate.
     environment: production-enclave
     permissions:
-      contents: read
-      # To dispatch the fleet refresh at the end (workflow_run never fired).
-      actions: write
+      # To commit the pre-accept (or its withdrawal) to main.
+      contents: write
     steps:
       # Needed for scripts/ci-ssm-wait.sh. The cutover otherwise operates
       # entirely on the box; this checkout is the runner's copy, not what gets
@@ -92,7 +204,7 @@ jobs:
       # here, not as a half-formed command on the production host.
       - name: Validate inputs
         env:
-          PCR0: ${{ inputs.pcr0 }}
+          PCR0: ${{ needs.plan.outputs.pcr0 }}
           CPUS: ${{ inputs.cpus }}
           MEM: ${{ inputs.memory_mib }}
           WORKERS: ${{ inputs.workers }}
@@ -104,9 +216,16 @@ jobs:
           [[ "$WORKERS" =~ ^[0-9]{1,2}$ ]] && [ "$WORKERS" -ge 1 ] && [ "$WORKERS" -le 64 ] || { echo "::error::workers must be an integer 1..64"; exit 1; }
           echo "inputs ok: pcr0=${PCR0:0:8} cpus=$CPUS memory_mib=$MEM workers=$WORKERS"
 
-      - name: Check out this commit
+      # main as it is now, not the commit the run was started at: an approval
+      # can wait hours, and a re-run reuses the original commit, so a record
+      # read from that copy can be stale (a pre-accept an earlier attempt
+      # already made looks missing). The environment's branch policy still
+      # pins the run itself to main.
+      - name: Check out main
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          ref: main
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Configure AWS credentials
@@ -116,21 +235,79 @@ jobs:
           aws-secret-access-key: ${{ secrets.ENCLAVE_AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
 
-      - name: Check the built image matches the requested PCR0
+      # Copy the built image to /var/lib/ppq-enclave/eif/<pcr0>.eif, measure
+      # the copy, and keep it only if it is the approved measurement. The
+      # build path is rewritten in place by every build and the build
+      # workflow has its own concurrency group, so a merge during this run
+      # could replace it; the swap below runs the copy instead (and
+      # re-measures it first). Done before the pre-accept, so a mismatch
+      # changes nothing at all. scripts/host-eif.sh says more.
+      - name: Stage the approved image on the host
+        env:
+          PCR0: ${{ needs.plan.outputs.pcr0 }}
         run: |
           set -euo pipefail
+          HOST_EIF=$(gzip -9c scripts/host-eif.sh | base64 -w0)
           ID=$(aws ssm send-command --instance-ids "$INSTANCE_ID" \
-            --document-name AWS-RunShellScript \
-            --parameters commands="[\"cat $CHECKOUT/build/PCR.json\"]" \
+            --document-name AWS-RunShellScript --timeout-seconds 300 \
+            --parameters commands="[\"set -eo pipefail; H=\$(mktemp); echo $HOST_EIF | base64 -d | gunzip > \$H; bash \$H stage $PCR0 $CHECKOUT/build/ppq-enclave-proxy.eif /var/lib/ppq-enclave/eif; rm -f \$H\"]" \
             --query Command.CommandId --output text)
-          bash scripts/ci-ssm-wait.sh "$ID" "$INSTANCE_ID"
+          bash scripts/ci-ssm-wait.sh "$ID" "$INSTANCE_ID" 600
           aws ssm get-command-invocation --command-id "$ID" --instance-id "$INSTANCE_ID" \
-            --query StandardOutputContent --output text > PCR.json
-          BUILT=$(python3 -c 'import json;print(json.load(open("PCR.json"))["PCR0"])')
-          echo "built=$BUILT"
-          echo "asked=${{ inputs.pcr0 }}"
-          # Refuse to swap something other than what the operator reviewed.
-          test "$BUILT" = "${{ inputs.pcr0 }}"
+            --query '{s:Status,o:StandardOutputContent,e:StandardErrorContent}' --output json > stage.json
+          jq -r '.o, .e' stage.json
+          if [ "$(jq -r .s stage.json)" != Success ]; then
+            echo "::error::the image on the host is not the approved build ${PCR0:0:8} (a later build replaced it?). Nothing was changed. Rebuild and run the release again."
+            exit 1
+          fi
+
+      # The pre-accept, which used to be its own pull request. It is a
+      # mechanical one-line change to the record, made only after a maintainer
+      # approved this job, and committed straight to main (see
+      # scripts/release-commit.sh for why and how it still passes the
+      # release-note and record checks). A re-run finds it already listed.
+      #
+      # The commit carries an `Enclave-Release-Run:` trailer naming this run:
+      # that is how the withdraw below knows the pending entry is its own and
+      # not a hand edit or another run's (attempts of one run share the id).
+      # pushed_at is when the record change reached main, from which the wait
+      # below measures; for an entry already listed, that commit's time.
+      - name: Pre-accept the measurement
+        id: preaccept
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PCR0: ${{ needs.plan.outputs.pcr0 }}
+          SRC: ${{ needs.plan.outputs.source }}
+        run: |
+          set -euo pipefail
+          STATUS=$(node scripts/release-note.mjs status --pcr0 "$PCR0")
+          if [ "$STATUS" != unknown ]; then
+            echo "PCR0 ${PCR0:0:8} is already $STATUS in accepted_pcr0"
+            echo "pushed_at=$(git log -1 --format=%ct HEAD -- attestation/published-pcr.json)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          node scripts/release-note.mjs pre-accept --pcr0 "$PCR0"
+          RELEASE_REGENERATE="node scripts/release-note.mjs pre-accept --pcr0 $PCR0" \
+            bash scripts/release-commit.sh "$(printf 'Pre-accept PCR0 %s (src %s)\n\nEnclave-Release-Run: %s' "${PCR0:0:8}" "${SRC:0:7}" "$GITHUB_RUN_ID")"
+          # HEAD is now main as pushed, or main as found if it already listed
+          # the measurement; either way its newest record change is the time
+          # to measure the wait from.
+          echo "pushed_at=$(git log -1 --format=%ct HEAD -- attestation/published-pcr.json)" >> "$GITHUB_OUTPUT"
+
+      # Browsers read the record straight from GitHub; ppq.ai/api/enclave-pin
+      # reads it through GitHub's CDN and caches it per instance, and serves a
+      # stale copy (`published-stale`) or the build-time value (`env`) when it
+      # cannot refresh. Swap only on live, positive evidence that clients are
+      # served the new list: several consecutive `published` answers listing
+      # it, after the caches can have turned over. Bounded at 20 minutes and
+      # fail closed; it runs on every attempt, including a re-run that found
+      # the measurement already listed. The rules: waitForClients in
+      # scripts/release-run.mjs.
+      - name: Wait until clients are served the new list
+        env:
+          PCR0: ${{ needs.plan.outputs.pcr0 }}
+          PUSHED_AT: ${{ steps.preaccept.outputs.pushed_at }}
+        run: node scripts/release-run.mjs wait-clients --repo "$GITHUB_REPOSITORY" --pcr0 "$PCR0" --pushed-at "$PUSHED_AT" --timeout 1200
 
       # FAIL CLOSED IF CLIENTS DO NOT ALREADY ACCEPT THIS MEASUREMENT.
       #
@@ -156,7 +333,7 @@ jobs:
           set -euo pipefail
           python3 - <<'PY'
           import json,sys
-          want = "${{ inputs.pcr0 }}".lower()
+          want = "${{ needs.plan.outputs.pcr0 }}".lower()
           doc = json.load(open('attestation/published-pcr.json'))
           accepted = [p.lower() for p in doc.get('accepted_pcr0', [])]
           print('requested:', want)
@@ -170,10 +347,8 @@ jobs:
           print('every client that verifies attestation would fall back to the')
           print('non-attested path the moment the enclave changed.')
           print()
-          print('Merge a PR to main adding it to accepted_pcr0 FIRST, wait ~5 minutes')
-          print('for the route cache to turn over, then re-run this workflow. Set')
-          print('`current` and prune the outgoing entry in a second PR once the')
-          print('swap is verified.')
+          print('The "Pre-accept the measurement" step above should have listed it;')
+          print('read its log. Nothing has been swapped.')
           sys.exit(1)
           PY
 
@@ -192,9 +367,12 @@ jobs:
       - name: Grant the incoming measurement KMS access
         run: |
           set -euo pipefail
-          python3 scripts/kms-pcr0-allow.py --grant "${{ inputs.pcr0 }}"
+          python3 scripts/kms-pcr0-allow.py --grant "${{ needs.plan.outputs.pcr0 }}"
 
       - name: Swap the running enclave
+        id: swap
+        env:
+          PCR0: ${{ needs.plan.outputs.pcr0 }}
         run: |
           set -euo pipefail
           # The api arm's two switches come from SSM /ppq-enclave/fleet-config
@@ -207,17 +385,28 @@ jobs:
           # malformed parameter stops the command instead of silently
           # starting the enclave with the arm off. An absent key is the
           # documented "off" and stays empty.
+          # It runs the image staged above, never the build path, and
+          # re-measures it first (host-eif.sh stage is idempotent and only
+          # returns a copy that measures PCR0). A mismatch stops the command
+          # before run-host.sh, which is what terminates the running enclave,
+          # so the running service is left alone.
           # run-host.sh occasionally dies on a socat race before the enclave is
           # up (`set -eu`); the documented remedy is simply to retry.
+          HOST_EIF=$(gzip -9c scripts/host-eif.sh | base64 -w0)
           for attempt in 1 2 3; do
             ID=$(aws ssm send-command --instance-ids "$INSTANCE_ID" \
               --document-name AWS-RunShellScript --timeout-seconds 900 \
-              --parameters commands="[\"set -eo pipefail; cd $CHECKOUT; PP=\$(aws ssm get-parameter --name /ppq-enclave/fleet-config --region us-east-1 --query Parameter.Value --output text | jq -r '.inbound_pp_socket // empty'); HOME=/root NITRO_CLI_ARTIFACTS=/home/ec2-user/nitro-artifacts ENCLAVE_CPUS=${{ inputs.cpus }} ENCLAVE_MEMORY_MIB=${{ inputs.memory_mib }} SETTLE_HOST=backend.ppq.ai REGION=us-east-1 ENCLAVE_CID=16 EIF=$CHECKOUT/build/ppq-enclave-proxy.eif INBOUND_PP_SOCKET=\$PP bash scripts/run-host.sh\"]" \
+              --parameters commands="[\"set -eo pipefail; cd $CHECKOUT; H=\$(mktemp); echo $HOST_EIF | base64 -d | gunzip > \$H; STAGED=\$(bash \$H stage $PCR0 $CHECKOUT/build/ppq-enclave-proxy.eif /var/lib/ppq-enclave/eif); rm -f \$H; PP=\$(aws ssm get-parameter --name /ppq-enclave/fleet-config --region us-east-1 --query Parameter.Value --output text | jq -r '.inbound_pp_socket // empty'); HOME=/root NITRO_CLI_ARTIFACTS=/home/ec2-user/nitro-artifacts ENCLAVE_CPUS=${{ inputs.cpus }} ENCLAVE_MEMORY_MIB=${{ inputs.memory_mib }} SETTLE_HOST=backend.ppq.ai REGION=us-east-1 ENCLAVE_CID=16 EIF=\$STAGED INBOUND_PP_SOCKET=\$PP bash scripts/run-host.sh\"]" \
               --query Command.CommandId --output text)
             bash scripts/ci-ssm-wait.sh "$ID" "$INSTANCE_ID"
             S=$(aws ssm get-command-invocation --command-id "$ID" --instance-id "$INSTANCE_ID" --query Status --output text)
             echo "attempt $attempt -> $S"
             [ "$S" = Success ] && break
+            ERR=$(aws ssm get-command-invocation --command-id "$ID" --instance-id "$INSTANCE_ID" --query StandardErrorContent --output text || true)
+            if grep -q 'eif-refused' <<<"$ERR"; then
+              echo "::error::the staged image no longer measures ${PCR0:0:8}; run-host.sh never ran, so the previous enclave is still running"
+              exit 1
+            fi
             sleep 10
           done
           test "$S" = Success
@@ -342,7 +531,34 @@ jobs:
           ok = e['State']=='RUNNING' and e['Flags']=='NONE'
           sys.exit(0 if ok else 1)
           PY
-          grep -q "${{ inputs.pcr0 }}" enclaves.json
+          grep -q "${{ needs.plan.outputs.pcr0 }}" enclaves.json
+
+      # What this run released, written only now that the host is seen running
+      # it. The fleet refresh reads it back (scripts/release-run.mjs identity)
+      # to publish exactly this source, build and run, rather than whatever
+      # the host checkout or the newest run happens to be.
+      - name: Record the release identity
+        env:
+          PCR0: ${{ needs.plan.outputs.pcr0 }}
+          SRC: ${{ needs.plan.outputs.source }}
+          BUILD_RUN: ${{ needs.plan.outputs.build_run }}
+        run: |
+          set -euo pipefail
+          mkdir -p identity
+          jq -n --arg pcr0 "$PCR0" --arg source "$SRC" --arg build_run "$BUILD_RUN" --arg cutover_run "$GITHUB_RUN_ID" \
+            '{pcr0: $pcr0, source: $source, build_run: $build_run, cutover_run: $cutover_run}' > identity/release-identity.json
+          cat identity/release-identity.json
+
+      - name: Upload the release identity
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-identity
+          path: identity/release-identity.json
+          retention-days: 90
+          if-no-files-found: error
+          # A re-run of a failed job keeps the run id; replace this run's
+          # earlier upload instead of failing on the name.
+          overwrite: true
 
       # Now that the new measurement is confirmed running, drop everything from
       # the CMK allow-list except it and the measurement it replaced.
@@ -368,7 +584,7 @@ jobs:
         continue-on-error: true
         run: |
           set -uo pipefail
-          python3 scripts/kms-pcr0-allow.py --prune-keeping-previous "${{ inputs.pcr0 }}" || {
+          python3 scripts/kms-pcr0-allow.py --prune-keeping-previous "${{ needs.plan.outputs.pcr0 }}" || {
             echo "::warning::KMS allow-list prune failed — see #11. Stale entries mean"
             echo "::warning::retired measurements can still decrypt; the drift check reports it."
           }
@@ -413,7 +629,7 @@ jobs:
           python3 - <<'PY'
           import json,os,urllib.request
           T=os.environ['VERCEL_TOKEN']; P=os.environ['VERCEL_PROJECT']
-          NEW="${{ inputs.pcr0 }}"
+          NEW="${{ needs.plan.outputs.pcr0 }}"
           def call(m,u,b=None):
               r=urllib.request.Request(u,method=m,headers={'Authorization':'Bearer '+T,'Content-Type':'application/json'},
                                        data=json.dumps(b).encode() if b else None)
@@ -449,17 +665,65 @@ jobs:
               print(f'{len(others)} non-production scope(s) patched; they take effect on their next deploy')
           PY
 
+      # A pre-accepted measurement that never ran must not stay trusted: a
+      # stale entry silently re-admits an image (see published-pcr.json).
+      # Runs on failure AND on cancellation (including the job timeout), and
+      # only when this attempt never started the swap. Then three checks on
+      # fresh main and the live host, each of which leaves the entry in place
+      # if it does not hold:
+      #   - it is still pending;
+      #   - the host is readable and does NOT run it: an earlier attempt of
+      #     this run may have swapped already, and withdrawing a running
+      #     measurement is an outage, while a stale entry is not;
+      #   - the newest record commit is this run's pre-accept (its
+      #     `Enclave-Release-Run:` trailer), so a hand edit or another run's
+      #     entry is never removed; any attempt of this run counts. This one
+      #     is part of the withdraw command itself (--run-id), so it holds
+      #     again when release-commit.sh re-runs the command on a main that
+      #     moved meanwhile.
+      - name: Withdraw the pre-accept (the swap never started)
+        id: withdraw
+        if: (failure() || cancelled()) && steps.preaccept.outcome != 'skipped' && steps.swap.outcome == 'skipped'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PCR0: ${{ needs.plan.outputs.pcr0 }}
+        run: |
+          set -euo pipefail
+          keep() {
+            echo "::warning::left ${PCR0:0:8} in accepted_pcr0: $1"
+            { echo "## Pre-accept left in place"; echo; echo "\`${PCR0:0:8}\` stays in \`accepted_pcr0\`: $1."; echo; echo "Run the release again, or withdraw it with a \`manual-record-edit\` pull request once nothing runs it."; } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          }
+          git fetch -q "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" main
+          git reset -q --hard FETCH_HEAD
+          [ "$(node scripts/release-note.mjs status --pcr0 "$PCR0")" = pending ] || { echo "${PCR0:0:8} is not pending on main; nothing to withdraw"; exit 0; }
+          ID=$(aws ssm send-command --instance-ids "$INSTANCE_ID" --document-name AWS-RunShellScript \
+            --parameters commands='["nitro-cli describe-enclaves"]' --query Command.CommandId --output text) || keep "could not ask the host what it runs"
+          bash scripts/ci-ssm-wait.sh "$ID" "$INSTANCE_ID" 120
+          aws ssm get-command-invocation --command-id "$ID" --instance-id "$INSTANCE_ID" \
+            --query '{s:Status,o:StandardOutputContent}' --output json > running.json || keep "could not read what the host runs"
+          [ "$(jq -r .s running.json)" = Success ] || keep "could not read what the host runs"
+          RUNNING=$(jq -r '.o | fromjson | if length > 0 then .[0].Measurements.PCR0 else "none" end' running.json 2>/dev/null) || keep "could not parse what the host runs"
+          [ "$RUNNING" != "$PCR0" ] || keep "the host is running it (an earlier attempt swapped)"
+          WITHDRAW="node scripts/release-note.mjs withdraw --pcr0 $PCR0 --run-id $GITHUB_RUN_ID"
+          $WITHDRAW || keep "the newest record change on main is not this run's pre-accept"
+          RELEASE_REGENERATE="$WITHDRAW" \
+            bash scripts/release-commit.sh "$(printf 'Withdraw PCR0 %s: the release stopped before the swap\n\nEnclave-Release-Run: %s' "${PCR0:0:8}" "$GITHUB_RUN_ID")" \
+            || keep "main moved while withdrawing and the entry is no longer this run's pre-accept, or the push failed (log above)"
+          echo "Withdrew ${PCR0:0:8} from accepted_pcr0; nothing was swapped." >> "$GITHUB_STEP_SUMMARY"
+
       # A cutover that stops after the swap leaves production degraded, and
       # there is NO rollback: the box keeps one EIF and each build overwrites
       # it, so reverting means a ~25 minute rebuild. Nothing here can undo it,
-      # so the least this can do is refuse to look routine.
+      # so the least this can do is refuse to look routine. Cancellation
+      # counts: a cancelled swap keeps running on the box.
       - name: Report a half-finished cutover
-        if: failure()
+        if: (failure() || cancelled()) && steps.swap.outcome != 'skipped'
         run: |
           {
             echo "## :rotating_light: Cutover did not complete"
             echo
-            echo "The enclave may already be swapped to \`${{ inputs.pcr0 }}\` while"
+            echo "The enclave may already be swapped to \`${{ needs.plan.outputs.pcr0 }}\` while"
             echo "clients still pin the previous measurement. If so, every client that"
             echo "verifies attestation is falling back to the **non-attested path**"
             echo "right now. Chat keeps working; confidentiality coverage does not."
@@ -470,7 +734,8 @@ jobs:
             echo "1. \`curl -s https://ppq.ai/api/enclave-pin\` and compare \`pcr0\`"
             echo "   and \`accepted\` with \`nitro-cli describe-enclaves\` on the box."
             echo "2. If the running measurement is not in \`accepted\`, the fix is a PR"
-            echo "   adding it to \`accepted_pcr0\` in \`attestation/published-pcr.json\`."
+            echo "   labelled \`manual-record-edit\` adding it to \`accepted_pcr0\` in"
+            echo "   \`attestation/published-pcr.json\`."
             echo "   That file is the authority — **not** the Vercel env var, which"
             echo "   PayPerQ/PPQdotAI#2733 demoted to a fallback."
             echo "3. Check \`origin\` in that response. \`published\` means the repo file"
@@ -478,21 +743,6 @@ jobs:
             echo "   build-time constant is being served instead."
             echo "4. There is no rollback EIF. Reverting the enclave is a rebuild."
           } >> "$GITHUB_STEP_SUMMARY"
-
-      # The fleet learns a new measurement through a new AMI (enclave-fleet-
-      # refresh.yml). Its `workflow_run` trigger never fired for this workflow
-      # in practice, so dispatch it explicitly once the smoke test and re-pin
-      # have passed. Failure here is reported, not fatal: the cutover itself is
-      # complete, and the refresh can be re-run by hand.
-      - name: Dispatch the fleet refresh
-        if: success()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh workflow run enclave-fleet-refresh.yml --repo "${{ github.repository }}" \
-            -f reason="after cutover to ${{ inputs.pcr0 }}" \
-            && echo "fleet refresh dispatched" \
-            || echo "::warning::could not dispatch the fleet refresh; run it by hand"
 
       - name: Summary
         if: success()
@@ -502,11 +752,53 @@ jobs:
             echo
             echo "| | |"
             echo "|---|---|"
-            echo "| PCR0 | \`${{ inputs.pcr0 }}\` |"
+            echo "| PCR0 | \`${{ needs.plan.outputs.pcr0 }}\` |"
             echo "| Smoke model | \`${SMOKE_MODEL:-n/a}\` |"
             echo "| Production re-pinned | yes |"
             echo
             echo "Enclave capture dips while already-open tabs still hold the previous"
             echo "pin, and recovers as they reload. Non-production Vercel scopes were"
             echo "patched but take effect on their next deploy."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Manual publication checks the cutover job's conclusion, so a dispatch
+  # failure must leave the verified cutover recorded as successful
+  dispatch:
+    needs: [plan, cutover]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch the fleet refresh
+        id: dispatch
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PCR0: ${{ needs.plan.outputs.pcr0 }}
+        run: |
+          set -uo pipefail
+          for _ in 1 2 3; do
+            if gh workflow run enclave-fleet-refresh.yml --repo "$GITHUB_REPOSITORY" --ref main \
+                 -f reason="after cutover to ${PCR0:0:8}" -f cutover_run="$GITHUB_RUN_ID"; then
+              echo "fleet refresh dispatched"
+              exit 0
+            fi
+            sleep 20
+          done
+          echo "::error::could not dispatch the fleet refresh, which rolls the fleet and publishes this release"
+          exit 1
+
+      - name: Report the fleet refresh that was not dispatched
+        if: failure() && steps.dispatch.outcome == 'failure'
+        run: |
+          {
+            echo "## :warning: Cutover complete, fleet refresh not dispatched"
+            echo
+            echo "The host runs \`${{ needs.plan.outputs.pcr0 }}\` and clients accept it, but the"
+            echo "fleet has not rolled and the release is **not published** (it stays pending)."
+            echo
+            echo "Finish it: Actions → **Enclave fleet refresh** → Run workflow on \`main\` with"
+            echo "\`cutover_run\` = \`${{ github.run_id }}\`. It checks this run's recorded identity"
+            echo "before baking and publishing."
           } >> "$GITHUB_STEP_SUMMARY"

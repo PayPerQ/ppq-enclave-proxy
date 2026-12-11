@@ -237,14 +237,60 @@ remaining as drift.
 
 ## Releasing an image
 
-Every change under `enclave/src`, `enclave/boot.sh` or `enclave/Dockerfile` is
-a new measurement. The sequence is in the README's
-[Rotation](README.md#rotation-how-a-new-image-reaches-production) table; the
-operational notes are:
+Every change under the measured paths (the `paths:` filter of
+`enclave-build.yml`, mirrored by `MEASURED` in `scripts/check-drift.py`) is a
+new measurement. Releasing one is a single run:
 
-- The cutover **refuses to run** unless the incoming `PCR0` is already in
-  `accepted_pcr0` alongside the current one. Do the pre-accept PR first.
-- **One pending measurement at a time.** The record may hold `current` plus
+1. Merge the code. Its pull request carries a note in `release-notes/pending/`
+   ([format](release-notes/README.md)), written by the agent that made the
+   change: the Claude Code hook in `.claude/settings.json` blocks its
+   `git push` until it does, and the `release-note` check fails a pull
+   request without one. The build runs on the merge.
+2. Actions → **Enclave release** → Run workflow, on `main`. Tick `dry_run` to
+   see the entry it would write and change nothing.
+3. Read the preview in the run's summary (notes marked `privacy: changes`,
+   and pull requests whose note is missing or invalid, are flagged) and
+   approve the `production-enclave` deployment.
+
+Everything after the approval is automatic: pre-accept, the wait for clients,
+cutover, fleet refresh and publish, about forty minutes. The sequence is in
+the README's [Rotation](README.md#rotation-how-a-new-image-reaches-production)
+table; the operational notes are:
+
+- The release **refuses to start** while the newest enclave change is still
+  building or its build failed: the build host holds one image, the latest,
+  and releasing an older one would leave merged code out.
+- It swaps to a copy of the build it measured itself
+  (`/var/lib/ppq-enclave/eif/<pcr0>.eif`, `scripts/host-eif.sh`), so a merge
+  that rebuilds during a release cannot change what is swapped or baked.
+- It swaps only once `ppq.ai/api/enclave-pin` answers `origin: published`
+  with the new measurement in `accepted` several times in a row, at least six
+  minutes after the pre-accept reached main, and gives up after twenty
+  minutes. A stale or `env` answer never counts.
+- If it fails or is cancelled **before the swap**, it withdraws its own
+  pre-accept (the commit's `Enclave-Release-Run:` trailer), unless the host
+  is already running it or cannot be read; the summary says which.
+- If it stops **after the swap** (smoke test, re-pin), open that same run and
+  use **Re-run failed jobs**, after fixing the cause. The re-run keeps the
+  run's plan, so it finishes the measurement it swapped to, and every step is
+  safe to repeat: the staged copy is reused, an already-listed measurement is
+  not pre-accepted twice, the release identity replaces its earlier upload.
+  Do **not** start a new release instead: it picks the newest build, which
+  may be a later merge, and refuses to pre-accept that while this
+  measurement is still pending.
+- A green release run has dispatched the fleet refresh; if the dispatch
+  fails the run fails and its summary says how to finish: run **Enclave fleet
+  refresh** on `main` with `cutover_run` set to that run's id. That is only
+  for a cutover that succeeded (it recorded the release identity); a cutover
+  that failed after the swap is finished by re-running it, as above. The refresh
+  publishes what that run recorded (its `release-identity` artifact) and
+  fails, rather than passing quietly, when a pending measurement cannot be
+  published (no fleet rolled, no matching release run). By hand with
+  `cutover_run` empty it finds the release run that recorded the running
+  measurement.
+- **One pending measurement at a time.** The release refuses to pre-accept
+  while another measurement is pending, so it never stacks; the rest of this
+  note is why, and what a hand edit must respect. The record may hold `current` plus
   one other entry, never more, and `accepted_pcr0` must list `current`.
   Deployed web clients (PPQdotAI `utils/app/enclavePin.ts`) read only the
   first two `accepted_pcr0` entries (`MAX_ACCEPTED_PINS = 2`) and, if
@@ -264,14 +310,17 @@ operational notes are:
   the reference clients under `client/` pin one measurement and never honour
   a wider list.
   Instead of stacking, either
-  - **publish first**: finish the rotation in flight (make the pending
-    measurement `current`, prune the outgoing entry), then pre-accept the
-    next one; or
-  - **swap the pending entry**: if the pending build has NOT been cut over
-    to, replace it in the same PR so the list is `[incoming, current]` (as
-    #541 did). Never swap out an entry the fleet is running.
+  - **publish first**: finish the rotation in flight (run the release or the
+    fleet refresh again so it publishes), then release the next one; or
+  - **swap the pending entry** (a hand edit): if the pending build has NOT
+    been cut over to, replace it in the same PR so the list is
+    `[incoming, current]` (as #541 did). Never swap out an entry the fleet is
+    running.
 
-  Check before opening the PR: `python3 scripts/check-drift.py --record-only`
+  Hand edits of the record are for emergencies only: the `release-note`
+  check refuses a pull request that edits `attestation/published-pcr.json`
+  unless it carries the `manual-record-edit` label. Check before opening it:
+  `python3 scripts/check-drift.py --record-only`
   (reads the file only, no AWS). The `Published record check` workflow runs
   the same on every pull request that touches the record and fails a stacked
   one. For a deliberate exception pass `--allow-stacked` locally and put the
@@ -284,10 +333,13 @@ operational notes are:
   prunes the KMS allow-list to {running, previous}, and smoke-tests before
   dispatching the fleet refresh.
 - The fleet refresh refuses to bake an AMI if the EIF on disk differs from the
-  running enclave. It rolls the group with `MaxHealthyPercentage` 150.
-- Publish promptly after a cutover: the npm proxy pins `current.pcr0` only, so
-  between cutover and publish its Nitro path for non-private models fails
-  closed.
+  running enclave (after restoring it from the release's staged copy if a
+  build replaced it), or if the host does not run the release's measurement,
+  and discards the AMI if the EIF or the running enclave changed while it was
+  taken. It rolls the group with `MaxHealthyPercentage` 150.
+- The publish runs right after the fleet has rolled, because the npm proxy
+  pins `current.pcr0` only: between cutover and publish its Nitro path for
+  non-private models fails closed.
 - Rotating `PCR0` invalidates every open browser tab's pin until it reloads;
   the web app accepts the previous measurement during a rollover, so keep the
   outgoing entry in `accepted_pcr0` until the fleet has rolled, then prune it.

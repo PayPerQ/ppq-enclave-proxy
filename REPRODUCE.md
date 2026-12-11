@@ -88,9 +88,9 @@ matches too.
 
 When you *intend* to move to newer packages, bump `DEBIAN_SNAPSHOT` in the
 Dockerfile and/or the base-image digests, rebuild, and re-publish the new `PCR0`
-(the pre-accept and publish PRs to `attestation/published-pcr.json`, the KMS
-key policy via the cutover workflow, and the history in
-`attestation/PUBLISHED_PCR.md`). Any input change is a deliberate, visible `PCR0` change — never a
+(the Enclave release workflow pre-accepts and publishes it in
+`attestation/published-pcr.json`, grants it in the KMS key policy, and writes
+the history in `attestation/PUBLISHED_PCR.md` from the release notes). Any input change is a deliberate, visible `PCR0` change — never a
 silent one.
 
 ## Caveat / remaining verification

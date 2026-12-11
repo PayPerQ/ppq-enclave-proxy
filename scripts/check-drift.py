@@ -93,8 +93,9 @@ def note(msg: str) -> None:
     print(f"note:  {msg}")
 
 
-# A rotation is two PRs apart from the cutover (pre-accept, then publish +
-# prune), and the fleet refresh in between takes ~15 min. Inside that window
+# A rotation pre-accepts before the cutover and publishes + prunes after the
+# fleet refresh (both done by the Enclave release workflow), and the fleet
+# refresh in between takes ~15 min. Inside that window
 # the accept-list is legitimately two wide and main legitimately carries
 # measured changes the running enclave does not — both are the rotation
 # happening, not drift. Until 2026-09-10 the check reported them as drift
