@@ -25,7 +25,7 @@ import { ANTHROPIC_WIRE_PROVIDERS, hasMessageOutputConfig, hasToolAdditionBlock,
 import { applyAnthropicWireParameters, dropRejectedSamplingParams, hasRejectedSamplingParams } from './anthropic.mjs';
 import { messagesToResponsesRequest, ResponsesToMessagesSse, ResponsesJsonToMessages } from './responsesMessages.mjs';
 import { messagesToChatRequest, ChatToMessagesSse, ChatJsonToMessages } from './chatMessages.mjs';
-import { buildMessagesChatBody, MESSAGES_CHAT_TRANSLATED_PROVIDERS } from './upstreams.mjs';
+import { buildMessagesChatBody, MESSAGES_CHAT_TRANSLATED_PROVIDERS, VENICE_CLAUDE_PROVIDER } from './upstreams.mjs';
 import { directResponseRewriter, ModelKeyRewriter } from './rebrand.mjs';
 import { computeSafetyIdentifier, fitThinkingBudget, mayReachOpenAi } from './routing.mjs';
 import { serverToolCallsOf, webSearchRequestsOf } from './cost.mjs';
@@ -757,7 +757,9 @@ export const MESSAGES_DIALECT = Object.freeze({
   // listed here a Messages request for an `abliteration/*` model never tried
   // it and went to Venice.
   // Respan (horse-power #1462) speaks this dialect natively, as Anthropic does.
-  directProviders: new Set(['fireworks', 'openai', 'azure', 'anthropic', 'respan', 'venice', 'abliteration']),
+  // Claude on Venice's chat wire (horse-power #1571) rides the same
+  // translation in its Claude mode.
+  directProviders: new Set(['fireworks', 'openai', 'azure', 'anthropic', 'respan', 'venice', 'abliteration', VENICE_CLAUDE_PROVIDER]),
   // The gate and projection this dialect's direct attempt uses (the relay is
   // dialect-generic since horse-power #1156): the shared chat/messages gate
   // under its /messages rules, then the Messages allowlist projection — sent
@@ -766,7 +768,10 @@ export const MESSAGES_DIALECT = Object.freeze({
   directProject: (body, row, { creditId, safetySecret, candidate, headers } = {}) => {
     const projected = projectAllowedFields(body, row, '/messages');
     if (MESSAGES_CHAT_TRANSLATED_PROVIDERS.has(row.provider)) {
-      const chat = messagesToChatRequest(projected);
+      const claude = row.provider === VENICE_CLAUDE_PROVIDER;
+      // `safeguards` is dropped by the projection; this wire cannot carry it.
+      if (claude && body.safeguards !== undefined) return { skip: 'unmappable_field', offendingField: 'safeguards' };
+      const chat = messagesToChatRequest(projected, { claude });
       if (chat.skip) return chat;
       // The translation drops `thinking` (no portable chat knob). Abliteration
       // AI has one: the chat path reduces the caller's object to the shapes it
@@ -848,9 +853,10 @@ export const MESSAGES_DIALECT = Object.freeze({
         : new ResponsesJsonToMessages({ upstreamModel: candidate.upstream_model });
     }
     if (MESSAGES_CHAT_TRANSLATED_PROVIDERS.has(candidate.provider)) {
+      const relayThinking = candidate.provider === VENICE_CLAUDE_PROVIDER;
       return stream
-        ? new ChatToMessagesSse({ upstreamModel: candidate.upstream_model })
-        : new ChatJsonToMessages({ upstreamModel: candidate.upstream_model });
+        ? new ChatToMessagesSse({ upstreamModel: candidate.upstream_model, relayThinking })
+        : new ChatJsonToMessages({ upstreamModel: candidate.upstream_model, relayThinking });
     }
     return null;
   },

@@ -285,5 +285,5 @@ test('Vertex thoughts: the flag is read in any JSON spacing, and the mirror set 
   assert.equal(d.reasoning, 'why');
   assert.equal(d.content, '');
   assert.equal(THOUGHT_FLAG.test('"thought": false'), false);
-  assert.deepEqual([...REASONING_MIRROR_PROVIDERS].sort(), ['fireworks', 'foundry', 'vertex']);
+  assert.deepEqual([...REASONING_MIRROR_PROVIDERS].sort(), ['fireworks', 'foundry', 'venice-claude', 'vertex']);
 });

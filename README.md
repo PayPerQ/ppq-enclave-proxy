@@ -595,9 +595,10 @@ property is demonstrated rather than claimed. Other flags: `--host`, `--model`,
 
 Prevention, as opposed to evidence, is the family binding in
 `enclave/src/upstreamBinding.mjs`: a coarse map measured into PCR0 under which
-`anthropic/*` may only reach `api.anthropic.com` or `gateway.respan.ai` (and
-the latter only under a wire id that names Anthropic as the upstream, so the
-gateway cannot choose another), `openai/*` only the three
+`anthropic/*` may only reach `api.anthropic.com`, `gateway.respan.ai` (only
+under a wire id that names Anthropic as the upstream, so the gateway cannot
+choose another) or `api.venice.ai` (only as provider `venice-claude`, under a
+`claude-*` wire id), `openai/*` only the three
 Bedrock endpoints, `api.openai.com` and `ppq-foundry.services.ai.azure.com`
 (Azure OpenAI), `google/*` only `aiplatform.googleapis.com`, `venice/*`
 only `api.venice.ai`, `abliteration/*` only `api.abliteration.ai` and
