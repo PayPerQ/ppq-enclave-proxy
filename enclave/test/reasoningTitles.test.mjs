@@ -154,6 +154,40 @@ test('a long paragraph is titled from its opening; the rest streams behind the t
   assert.equal(reasoningOf(out), `**Long step**\n\n${opening}and the rest of it.\n\n**Next step**\n\nNext step.\n\n`);
 });
 
+test('a long paragraph whose blank line is split across deltas still ends there: the next one gets its own title', async () => {
+  const opening = 'a'.repeat(TITLE_EARLY_CHARS) + '\n';
+  const out = await run(claudeStream([opening, '\nNext step.\n\n']), {
+    requestTitle: async (p) => (p.startsWith('Next') ? 'Next step' : 'Long step'),
+  });
+  assert.equal(reasoningOf(out), `**Long step**\n\n${'a'.repeat(TITLE_EARLY_CHARS)}\n\n**Next step**\n\nNext step.\n\n`);
+});
+
+test('two thinking blocks: each paragraph keeps its own block’s `reasoning_details` index', async () => {
+  const thinking = (index, text) => [
+    sse({ type: 'content_block_start', index, content_block: { type: 'thinking', thinking: '' } }),
+    sse({ type: 'content_block_delta', index, delta: { type: 'thinking_delta', thinking: text } }),
+    sse({ type: 'content_block_stop', index }),
+  ];
+  const events = [
+    sse({ type: 'message_start', message: { id: 'm', model: 'claude-sonnet-5-5', usage: { input_tokens: 3 } } }),
+    ...thinking(0, 'First block, short.'),
+    ...thinking(1, 'Second block, short.'),
+    sse({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 40 } }),
+    sse({ type: 'message_stop' }),
+  ];
+  const out = await run(events, { requestTitle: async (p) => (p.startsWith('First') ? 'One' : 'Two') });
+  assert.equal(reasoningOf(out), '**One**\n\nFirst block, short.\n\n**Two**\n\nSecond block, short.');
+  const details = frames(out)
+    .map((f) => f.choices?.[0]?.delta?.reasoning_details?.[0])
+    .filter(Boolean)
+    .map((d) => [d.index, d.text]);
+  assert.deepEqual(details, [
+    [0, '**One**\n\nFirst block, short.'],
+    [1, '\n\n'],
+    [1, '**Two**\n\nSecond block, short.'],
+  ]);
+});
+
 test('a paragraph that already opens with a bold title keeps it', async () => {
   let calls = 0;
   const out = await run(claudeStream(['**Own title**\nBody.\n\n']), {
@@ -208,10 +242,16 @@ test('an open breaker skips the call; it opens after repeated failures and close
 test('abort: held paragraphs go out at once with the fallback, and later frames pass straight through', async () => {
   const translator = new MessagesToChatSse({ upstreamModel: 'x', relayThinking: true });
   let out = '';
+  let answer;
+  const outcomes = [];
   const stage = new ReasoningTitleStage({
-    requestTitle: () => new Promise(() => {}),
+    requestTitle: () =>
+      new Promise((resolve) => {
+        answer = resolve;
+      }),
     breaker: createTitleBreaker(),
     timeoutMs: 60_000,
+    onTitle: (o) => outcomes.push(o),
     emit: (b) => {
       out += b.toString('utf8');
     },
@@ -225,6 +265,48 @@ test('abort: held paragraphs go out at once with the fallback, and later frames 
   assert.match(out, /"usage"/, 'the usage frame still reaches the stages behind');
   assert.ok(out.endsWith('data: [DONE]\n\n'));
   await stage.finish();
+  // The model's answer comes after all: the paragraph already went out with
+  // the fallback, and that is what is counted
+  answer('Too late');
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(outcomes, ['fallback']);
+  assert.ok(!out.includes('Too late'));
+});
+
+test('abort with the translator’s error: reasoning in the same chunk gets the fallback, the error is not held, no title is asked', async () => {
+  const translator = new MessagesToChatSse({ upstreamModel: 'x', relayThinking: true });
+  let out = '';
+  let calls = 0;
+  let answer;
+  const outcomes = [];
+  const stage = new ReasoningTitleStage({
+    requestTitle: () => {
+      calls += 1;
+      return new Promise((resolve) => {
+        answer = resolve;
+      });
+    },
+    breaker: createTitleBreaker(),
+    timeoutMs: 60_000,
+    onTitle: (o) => outcomes.push(o),
+    emit: (b) => {
+      out += b.toString('utf8');
+    },
+  });
+  const events = claudeStream(['Held paragraph.\n\n', 'Half a thought']).slice(0, 4);
+  for (const e of events.slice(0, 3)) stage.push(translator.feed(Buffer.from(e)));
+  // The second paragraph and an in-band error arrive in one chunk
+  const last = translator.feed(Buffer.from(events[3] + sse({ type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } })));
+  assert.ok(translator.failed);
+  stage.abort(last);
+  assert.equal(reasoningOf(out), '**Held paragraph**\n\nHeld paragraph.\n\n**Half a thought**\n\nHalf a thought');
+  assert.ok(out.endsWith('"code":502}}\n\n'), 'the error frame goes out last');
+  await stage.finish();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls, 1, 'only the paragraph held before the error asked');
+  answer('Too late');
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(outcomes, ['fallback', 'fallback']);
 });
 
 test('fallbackTitle: first clause, cut at a word, markup removed', () => {

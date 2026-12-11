@@ -3015,7 +3015,10 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
     // billed to the caller.
     outputCounter.feed(translated);
     if (titleStage) {
-      titleStage.push(translated);
+      // An in-band error ended the answer: the error goes out now, not behind
+      // a title request, and what is held goes out with its fallback title
+      if (translator.failed) titleStage.abort(translated);
+      else titleStage.push(translated);
       return;
     }
     forwardTranslated(translated);
@@ -3340,7 +3343,10 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
       // the stage's deadline), the translator's tail behind them, then the
       // stream ends as below.
       const translatorTail = translator.finish();
-      if (translatorTail.length > 0) titleStage.push(translatorTail);
+      // The stream ended before message_stop: the tail is an error frame,
+      // which waits on no title either
+      if (translator.failed) titleStage.abort(translatorTail);
+      else if (translatorTail.length > 0) titleStage.push(translatorTail);
       titleStage.finish().then(() => endStream(Buffer.alloc(0)));
       return;
     }

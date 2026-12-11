@@ -348,14 +348,25 @@ export class ReasoningTitleStage {
   /**
    * Everything out now: a paragraph still waiting for its title gets the
    * fallback, and later frames pass straight through (the client left, or the
-   * upstream failed: nobody should wait on a title).
+   * upstream failed: nobody should wait on a title). `last`, the translator's
+   * final bytes when it failed (its error frame, and any reasoning that came
+   * with it), goes through first, its paragraphs behind fallback titles.
    */
-  abort() {
-    if (this.bypass) return;
+  abort(last) {
+    if (this.bypass) {
+      if (last?.length) this.push(last);
+      return;
+    }
+    // Nothing more is asked of the title model
+    this.failedThisResponse = true;
+    if (last?.length) this.push(last);
     this.bypass = true;
     this._closeParagraph();
     for (const item of this.queue) {
-      if (item.title === undefined && item.para !== undefined) item.title = null;
+      if (item.title === undefined && item.para !== undefined) {
+        item.title = null;
+        this.onTitle('fallback');
+      }
     }
     this._drain();
     const rest = this.lineBuf;
@@ -393,6 +404,9 @@ export class ReasoningTitleStage {
       this._enqueue({ text: frame });
       return;
     }
+    // A later thinking block has its own `reasoning_details` index: what the
+    // last block left unfinished goes out under that block's index first
+    if (this.template && this.template.detailIndex !== reasoning.template.detailIndex) this._closeParagraph();
     this.template = reasoning.template;
     this.para += reasoning.text;
     this._scan();
@@ -410,9 +424,12 @@ export class ReasoningTitleStage {
           continue;
         }
         if (this.para.trim().length >= TITLE_EARLY_CHARS) {
-          // A long paragraph: titled from its opening, the rest streams live
-          this._enqueueParagraph(this.para);
-          this.para = '';
+          // A long paragraph: titled from its opening, the rest streams live.
+          // A trailing newline stays back, as below: it may be half of the
+          // blank line that ends the paragraph
+          const keep = this.para.endsWith('\n') ? 1 : 0;
+          this._enqueueParagraph(this.para.slice(0, this.para.length - keep));
+          this.para = this.para.slice(this.para.length - keep);
           this.titled = true;
         }
         return;
@@ -465,13 +482,19 @@ export class ReasoningTitleStage {
     } else {
       this.modelCalls += 1;
       item.ready = this._askTitle(body).then((title) => {
-        if (item.title === undefined) item.title = title;
+        // abort() may already have sent the fallback; a late answer changes nothing
+        if (item.title !== undefined) return;
+        item.title = title;
+        this.onTitle(title === null ? 'fallback' : 'model');
       });
     }
     this._enqueue(item);
   }
 
-  /** The model's title, or null (and the failure noted) on anything else */
+  /**
+   * The model's title, or null (and the failure noted) on anything else. Feeds
+   * the breaker only: the caller counts the title the paragraph goes out with
+   */
   _askTitle(paragraph) {
     let timer;
     const deadline = new Promise((_, reject) => {
@@ -482,13 +505,11 @@ export class ReasoningTitleStage {
         const clean = cleanTitle(title);
         if (clean === null) throw new Error('no usable title');
         this.breaker.success();
-        this.onTitle('model');
         return clean;
       })
       .catch(() => {
         this.failedThisResponse = true;
         this.breaker.failure();
-        this.onTitle('fallback');
         return null;
       })
       .finally(() => clearTimeout(timer));
