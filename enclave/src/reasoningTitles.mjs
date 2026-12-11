@@ -508,8 +508,11 @@ export class ReasoningTitleStage {
         return clean;
       })
       .catch(() => {
+        // One failure per response toward the worker-wide breaker: the
+        // paragraphs already in flight when the first one failed are the same
+        // outage, not more evidence of it
+        if (!this.failedThisResponse) this.breaker.failure();
         this.failedThisResponse = true;
-        this.breaker.failure();
         return null;
       })
       .finally(() => clearTimeout(timer));
