@@ -98,12 +98,17 @@ node scripts/check-live-attestation.mjs --host enclave.ppq.ai
 node scripts/check-live-attestation.mjs --host api.ppq.ai
 ```
 
-This fetches a fresh attestation from every box behind the load balancer,
+This fetches a fresh attestation from the box your connection lands on,
 verifies the COSE_Sign1 signature, walks the certificate chain to the AWS Nitro
 root, checks validity windows and the nonce, and compares PCR0 to
 `attestation/published-pcr.json`. It exits non-zero on any failure. A clean run
 prints the live PCR0, a line for each check, and ends with
 `LIVE ATTESTATION: clean`.
+
+Each hostname has several boxes behind its load balancer, and one run reaches
+one of them. Run it a few times to sample more than one; `--targets ip1,ip2`
+checks named boxes directly if you know their addresses. Report how many runs
+you made rather than claiming the whole fleet.
 
 **Do not trust the root certificate in this repository.** Fetch Amazon's copy
 and compare. Amazon publishes the Nitro Enclaves root at
