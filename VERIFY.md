@@ -14,6 +14,9 @@ negative controls, and report each claim as **confirmed**, **not confirmed**,
 or **could not check with my tools**. Do not report a claim as confirmed
 because the document says it is true.
 
+The mobile app makes its own checks, including of the model enclave behind the
+`private/*` models. Those are covered in [VERIFY-MOBILE.md](VERIFY-MOBILE.md).
+
 ---
 
 ## The claims
