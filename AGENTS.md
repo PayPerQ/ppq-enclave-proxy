@@ -21,8 +21,10 @@ If your change alters something an existing note in `release-notes/pending/`
 already describes (merged, not released yet), edit that note instead of adding
 a second one. Pull requests that change no enclave code need no note.
 
-The required `release-note` check fails a pull request without a valid note
-and says what to fix; run the same command locally before pushing.
+This is enforced: in Claude Code, a hook (`.claude/settings.json`) blocks
+`git push` and `gh pr create` until a valid note is committed, and the
+`release-note` check fails a pull request without one. Both print what to fix.
+Write the note; do not work around either.
 
 ## Never do these
 

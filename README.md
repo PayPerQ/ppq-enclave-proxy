@@ -375,7 +375,7 @@ on its own:
 
 | Step | What it does |
 |---|---|
-| `enclave-build.yml` | Reproducible build; emits `PCR.json` and a Sigstore attestation over it. Runs on every push to `main` that touches a measured path. Each such pull request carries a release note in `release-notes/pending/`, enforced by the required `release-note` check ([format](release-notes/README.md)) |
+| `enclave-build.yml` | Reproducible build; emits `PCR.json` and a Sigstore attestation over it. Runs on every push to `main` that touches a measured path. Each such pull request carries a release note in `release-notes/pending/`, enforced by the Claude Code hook in `.claude/settings.json` and the `release-note` check ([format](release-notes/README.md)) |
 | Enclave release: *plan* | No approval, no AWS. Picks the build of the newest measured commit on `main` (and refuses while it is still building or failed), validates the pending notes and shows the history entry the release will write. A dry run stops here |
 | Enclave release: *pre-accept* | After approval on the `production-enclave` environment, adds the incoming `PCR0` to `accepted_pcr0` **alongside** the current one and waits until clients are served that list, so a client that honours it keeps accepting the enclave through the swap. Withdrawn again if the run stops before the swap |
 | Enclave release: *cutover* | Adds the new `PCR0` to the KMS allow-list, swaps the running enclave on the build host, delivers Bedrock credentials, verifies the measurement, prunes KMS to {running, previous}, smoke-tests, re-pins the web app's fallback, then dispatches the fleet refresh |

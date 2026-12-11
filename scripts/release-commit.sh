@@ -4,14 +4,13 @@
 # workflow for the pre-accept, the withdraw and the publish; nothing else.
 #
 # Why straight to main and not a pull request: these edits are mechanical, a
-# maintainer approved the release that makes them, and a pull request opened
-# with the workflow token never runs checks, so it could never be merged.
+# maintainer approved the release that makes them, a pull request opened
+# with the workflow token never runs checks, and waiting for someone to merge
+# one is the step this replaces.
 #
-# The commit still passes the checks every pull request passes. main requires
-# the `release-note` check, so the commit goes to a scratch branch first, the
-# check and the record check run on it here, the result is recorded on that
-# exact commit, and only then is the same commit pushed to main. A commit that
-# fails is never pushed.
+# The commit still passes the checks every pull request passes: the
+# release-note check and the record check run on it here, and a commit that
+# fails them is never pushed.
 #
 # If main moved meanwhile, the change is made again on the new main rather
 # than rebased: RELEASE_REGENERATE is the command that made it (the
@@ -31,7 +30,6 @@ MESSAGE_FILE="${RELEASE_MESSAGE_FILE:-}"
 : "${GH_TOKEN:?GH_TOKEN must be set}" "${GITHUB_REPOSITORY:?GITHUB_REPOSITORY must be set}"
 # RELEASE_REMOTE only exists so the script can be tested against a local repo.
 REMOTE="${RELEASE_REMOTE:-https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git}"
-LOG="$(mktemp)"
 
 git config user.name 'github-actions[bot]'
 git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
@@ -44,28 +42,17 @@ git commit -q -m "$MSG"
 
 for attempt in 1 2 3 4 5; do
   SHA=$(git rev-parse HEAD)
-  SCRATCH="release-bot/${SHA:0:12}"
-  CONCLUSION=success
-  {
+  if ! {
     python3 scripts/check-drift.py --record-only &&
       node scripts/release-note.mjs check --base HEAD~1 --head HEAD --allow-record-edit
-  } >"$LOG" 2>&1 || CONCLUSION=failure
-  cat "$LOG"
-  git push -q "$REMOTE" "HEAD:refs/heads/$SCRATCH"
-  gh api "repos/$GITHUB_REPOSITORY/check-runs" -X POST \
-    -f name=release-note -f head_sha="$SHA" -f status=completed -f conclusion="$CONCLUSION" \
-    -f "output[title]=Release commit" -f "output[summary]=$(head -c 60000 "$LOG")" >/dev/null
-  if [ "$CONCLUSION" != success ]; then
-    git push -q "$REMOTE" --delete "$SCRATCH" || true
+  }; then
     echo "::error::the release commit failed its checks (log above); it was not pushed"
     exit 1
   fi
   if git push -q "$REMOTE" "HEAD:refs/heads/main"; then
-    git push -q "$REMOTE" --delete "$SCRATCH" || true
     echo "pushed ${SHA:0:12} to main: $MSG"
     exit 0
   fi
-  git push -q "$REMOTE" --delete "$SCRATCH" || true
   echo "main moved; rebasing and retrying (attempt $attempt of 5)"
   git fetch -q "$REMOTE" main
   if [ -n "$REGENERATE" ]; then

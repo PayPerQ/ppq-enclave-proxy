@@ -242,8 +242,10 @@ Every change under the measured paths (the `paths:` filter of
 new measurement. Releasing one is a single run:
 
 1. Merge the code. Its pull request carries a note in `release-notes/pending/`
-   ([format](release-notes/README.md)); the required `release-note` check
-   refuses it otherwise. The build runs on the merge.
+   ([format](release-notes/README.md)), written by the agent that made the
+   change: the Claude Code hook in `.claude/settings.json` blocks the push
+   until it does, and the `release-note` check fails a pull request without
+   one. The build runs on the merge.
 2. Actions → **Enclave release** → Run workflow, on `main`. Tick `dry_run` to
    see the entry it would write and change nothing.
 3. Read the preview in the run's summary (notes marked `privacy: changes` are

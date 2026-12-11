@@ -12,6 +12,8 @@
 //   new [name]                 create release-notes/pending/<name>.md
 //   check                      validate this branch (what CI runs on every PR)
 //     [--base <sha> --head <sha>] [--allow-record-edit]
+//   hook                       Claude Code PreToolUse hook: blocks `git push` and
+//                              `gh pr create` while the check fails (stdin: hook JSON)
 //   latest-source [rev]        newest first-parent commit of rev (HEAD) that changes enclave code
 //   preview  --source <sha> --pcr-json <file> --build-run <id>
 //   pre-accept --pcr0 <hex>    list a measurement ahead of `current`
@@ -243,7 +245,10 @@ export function checkChanges({ changes, notes, patterns, allowRecordEdit = false
   return { errors, enclave, touchedNotes: touchedNotes.map((c) => c.file) };
 }
 
-function cmdCheck(args, cwd) {
+/** What `check` decides, without printing: the pull-request rule applied to
+ * --base...--head (as CI and the agent hook do), or to this branch's committed
+ * and uncommitted work since it left main. */
+function gatherCheck(args, cwd) {
   const patterns = readPatterns(cwd);
   let changes;
   let notes = {};
@@ -272,7 +277,11 @@ function cmdCheck(args, cwd) {
     }
   }
   const addsHistoryEntry = historyDiff.split('\n').some((l) => l.startsWith('+## v'));
-  const result = checkChanges({ changes, notes, patterns, allowRecordEdit: !!args['allow-record-edit'], addsHistoryEntry });
+  return checkChanges({ changes, notes, patterns, allowRecordEdit: !!args['allow-record-edit'], addsHistoryEntry });
+}
+
+function cmdCheck(args, cwd) {
+  const result = gatherCheck(args, cwd);
   const summary = [];
   if (result.errors.length) {
     for (const e of result.errors) {
@@ -292,6 +301,58 @@ function cmdCheck(args, cwd) {
   }
   if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary.join('\n') + '\n');
   return result.errors.length ? 1 : 0;
+}
+
+// ---------------------------------------------------------------- agent hook
+
+// Commands that publish this branch: a push, or opening a pull request.
+const PUBLISHING = [/\bgit\s+(?:-[cC]\s+\S+\s+)*push\b/, /\bgh\s+pr\s+create\b/];
+
+/** The Claude Code PreToolUse hook (.claude/settings.json). Before an agent
+ * runs `git push` or `gh pr create`, apply the pull-request rule to what it
+ * has committed since the branch left main, exactly as CI will. A missing or
+ * invalid note blocks the command (exit 2); the reason goes to the agent, which
+ * writes the note and retries. Everything else passes (exit 0), including any
+ * failure of the hook itself: CI's release-note check is the backstop, and a
+ * broken hook must not stop an agent's work.
+ *
+ * The record rule (no hand edits of the published record) is left to CI,
+ * where the manual-record-edit label can lift it for an emergency edit. */
+export function hookDecision(input, run = (args, cwd) => gatherCheck(args, cwd)) {
+  const command = input?.tool_input?.command;
+  if (input?.tool_name !== 'Bash' || typeof command !== 'string') return { code: 0 };
+  if (!PUBLISHING.some((re) => re.test(command))) return { code: 0 };
+  const cwd = gitOk(['rev-parse', '--show-toplevel'], input.cwd || process.cwd())?.trim();
+  // Another repository, or this one before release notes existed.
+  if (!cwd || !fs.existsSync(path.join(cwd, NOTES_DIR))) return { code: 0 };
+  const upstream = gitOk(['rev-parse', '--verify', '-q', 'origin/main'], cwd) ? 'origin/main' : 'main';
+  const base = gitOk(['merge-base', upstream, 'HEAD'], cwd)?.trim();
+  if (!base) return { code: 0 };
+  const result = run({ base, head: 'HEAD', 'allow-record-edit': true }, cwd);
+  if (!result.errors.length) return { code: 0 };
+  return {
+    code: 2,
+    message: [
+      'Blocked by the release-note hook (.claude/settings.json): this branch changes enclave code,',
+      'so it needs a valid release note, committed, before it is pushed or opened as a pull request.',
+      '',
+      ...result.errors.flatMap((e) => [e, '']),
+      'Write the note from what this branch changes (style and real examples: release-notes/README.md),',
+      'commit it, then run the command again. Do not work around this hook: CI runs the same check.',
+    ].join('\n'),
+  };
+}
+
+function cmdHook() {
+  let decision;
+  try {
+    decision = hookDecision(JSON.parse(fs.readFileSync(0, 'utf8')));
+  } catch (err) {
+    console.error(`release-note hook skipped: ${err.message}`);
+    return 0;
+  }
+  if (decision.message) console.error(decision.message);
+  return decision.code;
 }
 
 // ---------------------------------------------------------------- release contents
@@ -621,6 +682,7 @@ export function main(argv, cwd = process.cwd()) {
   const commands = {
     new: () => cmdNew(args, cwd),
     check: () => cmdCheck(args, cwd),
+    hook: () => cmdHook(),
     'latest-source': () => cmdLatestSource(args, cwd),
     preview: () => cmdPreview(args, cwd),
     publish: () => cmdPublish(args, cwd),
@@ -629,7 +691,7 @@ export function main(argv, cwd = process.cwd()) {
     status: () => (console.log(recordStatus(readJson(path.join(cwd, RECORD)), needPcr0(args))), 0),
   };
   if (!commands[command]) {
-    console.error('usage: node scripts/release-note.mjs <new|check|latest-source|preview|publish|pre-accept|withdraw|status> …');
+    console.error('usage: node scripts/release-note.mjs <new|check|hook|latest-source|preview|publish|pre-accept|withdraw|status> …');
     console.error(`See the top of this file and ${GUIDE}.`);
     return 2;
   }

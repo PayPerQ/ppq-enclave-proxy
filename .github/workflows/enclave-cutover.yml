@@ -198,8 +198,6 @@ jobs:
     permissions:
       # To commit the pre-accept (or its withdrawal) to main.
       contents: write
-      # To record the release-note check on that commit; see release-commit.sh.
-      checks: write
     steps:
       # Needed for scripts/ci-ssm-wait.sh. The cutover otherwise operates
       # entirely on the box; this checkout is the runner's copy, not what gets

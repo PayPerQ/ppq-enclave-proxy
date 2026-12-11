@@ -26,6 +26,7 @@ import {
   bumpVersion,
   checkChanges,
   collectRelease,
+  hookDecision,
   insertEntry,
   joinRefs,
   latestSource,
@@ -420,17 +421,90 @@ test('a pull request that edits an existing pending note is credited on it', () 
   assert.match(text, /^- Built on v0\.100\.0 \(`3547d45`\) with #10, #20 and #31\. No backend prerequisite\.$/m);
 });
 
-// release-commit.sh against a local "GitHub": a bare repository as main and a
-// stub gh that accepts the check run.
+// ---------------------------------------------------------------- the agent hook
+
+test('the hook only looks at pushes and new pull requests', () => {
+  const never = () => {
+    throw new Error('the check must not run');
+  };
+  for (const input of [
+    { tool_name: 'Bash', tool_input: { command: 'git status && git log -1' } },
+    { tool_name: 'Bash', tool_input: { command: 'gh pr view 568' } },
+    { tool_name: 'Edit', tool_input: { file_path: 'x' } },
+    { tool_name: 'Bash', tool_input: {} },
+    null,
+  ]) {
+    assert.deepEqual(hookDecision(input, never), { code: 0 }, JSON.stringify(input));
+  }
+});
+
+function hookRepo() {
+  const r = repo();
+  fs.mkdirSync(path.join(r.dir, '.github/workflows'), { recursive: true });
+  fs.copyFileSync(path.join(ROOT, '.github/workflows/enclave-build.yml'), path.join(r.dir, '.github/workflows/enclave-build.yml'));
+  r.commit('base', { 'enclave/src/a.mjs': '1', 'README.md': 'r', 'release-notes/pending/.gitkeep': '' });
+  r.g('checkout', '-q', '-b', 'change');
+  const push = (command = 'git add -A && git commit -m x && git push -u origin HEAD') => hookDecision({ tool_name: 'Bash', tool_input: { command }, cwd: r.dir });
+  return { ...r, push };
+}
+
+test('the hook blocks a push or a new pull request of enclave code until a note is committed', () => {
+  const r = hookRepo();
+  assert.equal(r.push().code, 0, 'nothing changed yet');
+  r.commit('docs', { 'README.md': 'r2' });
+  assert.equal(r.push().code, 0, 'no enclave code changed');
+
+  r.commit('change a', { 'enclave/src/a.mjs': '2' });
+  for (const command of ['git push', 'git -C . push origin change', 'gh pr create --fill', 'cd x && git push --force-with-lease']) {
+    const d = r.push(command);
+    assert.equal(d.code, 2, command);
+    assert.match(d.message, /Blocked by the release-note hook/);
+    assert.match(d.message, /enclave\/src\/a\.mjs/);
+    assert.match(d.message, /release-notes\/README\.md/);
+  }
+
+  r.write('release-notes/pending/a.md', note('a changes'));
+  assert.equal(r.push('git push').code, 2, 'a note that is not committed is not pushed either');
+  r.g('add', '-A');
+  r.g('commit', '-q', '-m', 'note');
+  assert.equal(r.push('git push').code, 0);
+
+  r.commit('break the note', { 'release-notes/pending/a.md': '---\nheading: TODO\n---\n' });
+  assert.equal(r.push('git push').code, 2, 'an invalid note blocks too');
+});
+
+test('the hook leaves the record rule to CI, where the label can lift it', () => {
+  const r = hookRepo();
+  r.commit('emergency', { 'attestation/published-pcr.json': '{}\n' });
+  assert.equal(r.push('git push').code, 0);
+});
+
+test('the hook command exits 2 with the reason on stderr, and 0 when it cannot decide', () => {
+  const r = hookRepo();
+  r.commit('change a', { 'enclave/src/a.mjs': '2' });
+  const script = path.join(ROOT, 'scripts/release-note.mjs');
+  const run = (stdin) => {
+    try {
+      execFileSync('node', [script, 'hook'], { cwd: ROOT, input: stdin, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
+      return { status: 0 };
+    } catch (err) {
+      return { status: err.status, stderr: err.stderr };
+    }
+  };
+  const blocked = run(JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'git push' }, cwd: r.dir }));
+  assert.equal(blocked.status, 2);
+  assert.match(blocked.stderr, /Release note missing/);
+  assert.equal(run('not json').status, 0);
+  assert.equal(run(JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'git push' }, cwd: os.tmpdir() })).status, 0, 'not a git repository');
+});
+
+// release-commit.sh against a local "GitHub": a bare repository as main.
 function releaseRepo() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rn-commit-'));
   const remote = path.join(root, 'remote.git');
   const work = path.join(root, 'work');
   const other = path.join(root, 'other');
-  const bin = path.join(root, 'bin');
-  fs.mkdirSync(bin);
-  fs.writeFileSync(path.join(bin, 'gh'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, GH_TOKEN: 't', GITHUB_REPOSITORY: 'o/r', RELEASE_REMOTE: remote, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@e', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@e' };
+  const env = { ...process.env, GH_TOKEN: 't', GITHUB_REPOSITORY: 'o/r', RELEASE_REMOTE: remote, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@e', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@e' };
   const run = (cwd, cmd, args, extra = {}) => execFileSync(cmd, args, { cwd, env: { ...env, ...extra }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   const g = (cwd, ...args) => run(cwd, 'git', args).trim();
   execFileSync('git', ['init', '-q', '--bare', '-b', 'main', remote]);

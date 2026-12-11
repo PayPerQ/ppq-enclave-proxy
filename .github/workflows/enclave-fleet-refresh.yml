@@ -267,8 +267,6 @@ jobs:
     permissions:
       # To commit the publish to main.
       contents: write
-      # To record the release-note check on that commit; see release-commit.sh.
-      checks: write
       # To read the release run's identity, its jobs and its build's PCR.json.
       actions: read
     steps:
