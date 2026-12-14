@@ -365,9 +365,13 @@ test('the request header: 1 or true, case-insensitive', () => {
   assert.equal(wantsReasoningTitles(undefined), false);
 });
 
-test('the title request: gpt-4o-mini, zero data retention, bounded input and output', () => {
+test('the title request: Claude Haiku 5.5 without thinking, zero data retention, bounded input and output', () => {
   const body = buildTitleRequest('x'.repeat(5000));
   assert.equal(body.model, REASONING_TITLE_MODEL);
+  assert.equal(REASONING_TITLE_MODEL, 'anthropic/claude-haiku-5.5');
+  // Haiku 5.5 thinks unless told not to, and rejects a non-default temperature
+  assert.deepEqual(body.reasoning, { enabled: false });
+  assert.equal('temperature' in body, false);
   assert.deepEqual(body.provider, { zdr: true });
   assert.equal(body.stream, false);
   assert.ok(body.max_tokens <= 32);
@@ -408,7 +412,7 @@ test('the OpenRouter titler: path, auth, body, and the answer read back', { skip
     assert.equal(await titler('Some reasoning.'), 'Checking the math');
     assert.equal(seen[0].path, '/api/v1/chat/completions');
     assert.equal(seen[0].auth, 'Bearer or-key');
-    assert.equal(seen[0].body.model, 'openai/gpt-4o-mini');
+    assert.equal(seen[0].body.model, 'anthropic/claude-haiku-5.5');
     assert.equal(seen[0].body.messages[1].content, 'Some reasoning.');
     status = 503;
     await assert.rejects(titler('Again.'), /status 503/);

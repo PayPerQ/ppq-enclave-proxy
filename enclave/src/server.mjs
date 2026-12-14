@@ -250,8 +250,9 @@ const execFileAsync = promisify(execFile);
 // and integers only.
 const counters = createCounters();
 // Claude reasoning titles (reasoningTitles.mjs): one breaker per worker, so
-// an OpenAI outage stops the title calls for every reply this worker serves,
-// and one titler over the OpenRouter tunnel, on PayPerQ's own key.
+// an outage of the title model stops the title calls for every reply this
+// worker serves, and one titler over the OpenRouter tunnel, on PayPerQ's own
+// key.
 const reasoningTitleBreaker = createTitleBreaker();
 let reasoningTitler = null;
 const requestReasoningTitle = (paragraph) => {
