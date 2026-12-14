@@ -263,3 +263,157 @@ test('Claude reasoning reaches the client, titled for a caller that asks', { ski
   assert.ok(failed.text.indexOf(HALF_A_THOUGHT) < failed.text.indexOf('"error"'), 'behind the reasoning');
   assert.equal(or.seen.length, titleCalls, 'no title call once the answer failed');
 });
+
+// OpenRouter's stream for Claude, shaped as it came on 2026-12-14 for Claude
+// Sonnet 5.5 with a web search (see reasoningTitles.test.mjs)
+const OR_PARA_1 = "I need this year's protocol changes, so I'll search first.\n\n";
+const OR_PARA_2 = "I'm now weighing each coin's monetary policy.\n\n";
+const OR_SIGNATURE = 'U0lHTkFUVVJFLU9QRU5ST1VURVI=';
+
+/**
+ * Fake OpenRouter for a Claude chat served there: two thinking blocks with the
+ * search's citations between them, then the answer. A gpt-4o-mini request is
+ * a title call; `failing` makes those a 503
+ */
+function fakeOpenRouterServingClaude({ key, cert }) {
+  const chats = [];
+  const titles = [];
+  const state = { failing: false };
+  const server = https.createServer({ key, cert }, async (req, res) => {
+    const body = await readJson(req);
+    if (body.model === 'openai/gpt-4o-mini') {
+      titles.push(body);
+      if (state.failing) { res.writeHead(503, { 'content-type': 'application/json' }); return res.end('{"error":{"message":"down"}}'); }
+      const text = String(body.messages?.[1]?.content ?? '');
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ choices: [{ index: 0, message: { role: 'assistant', content: text.includes('search') ? 'Searching for this year’s changes' : 'Weighing monetary policy' } }] }));
+    }
+    chats.push(body);
+    const envelope = { id: 'gen-or-1', object: 'chat.completion.chunk', created: 1, model: body.model, provider: 'Google' };
+    const frame = (delta, finish = null, extra = {}) =>
+      `data: ${JSON.stringify({ ...envelope, choices: [{ index: 0, delta: { role: 'assistant', content: '', ...delta }, finish_reason: finish }], ...extra })}\n\n`;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(': OPENROUTER PROCESSING\n\n');
+    res.write(frame({ reasoning: OR_PARA_1, reasoning_details: [{ type: 'reasoning.text', text: OR_PARA_1, signature: OR_SIGNATURE, format: 'anthropic-claude-v1', index: 0 }] }));
+    res.write(frame({ annotations: [{ type: 'url_citation', url_citation: { url: 'https://example.com/halving', title: 'Halving', start_index: 0, end_index: 0 } }] }));
+    res.write(frame({ reasoning: OR_PARA_2 }));
+    res.write(frame({ content: 'Bitcoin is capped at 21M.' }));
+    res.write(frame({ reasoning: null }, 'stop'));
+    res.write(frame({}, 'stop', { usage: { prompt_tokens: 90, completion_tokens: 777, total_tokens: 867, cost: 0.0123 } }));
+    res.end('data: [DONE]\n\n');
+  });
+  return { server, chats, titles, state };
+}
+
+test('Claude with a web search, served by OpenRouter: titled for a caller that asks', { skip: !haveOpenssl() && 'openssl not available', timeout: 90_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'reasoning-titles-or-route-'));
+  let child = null;
+  const servers = [];
+  t.after(async () => {
+    child?.kill('SIGKILL');
+    for (const s of servers) s.closeAllConnections?.();
+    await Promise.all(servers.map((s) => new Promise((r) => s.close(r))));
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const keyPath = join(dir, 'key.pem');
+  const certPath = join(dir, 'cert.pem');
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes',
+    '-days', '1', '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost,DNS:api.anthropic.com',
+    '-keyout', keyPath, '-out', certPath], { stdio: 'pipe' });
+  const tlsPair = { key: readFileSync(keyPath), cert: readFileSync(certPath) };
+
+  const [inboundPort, hpPort, orPort, anthropicPort] = await Promise.all([freePort(), freePort(), freePort(), freePort()]);
+  // The direct candidate is offered, and skipped for the search
+  const hp = fakeHp(tlsPair, [{
+    provider: 'anthropic', api_style: 'anthropic', key_ref: 'anthropic', host: 'api.anthropic.com',
+    path: '/v1/messages', upstream_model: 'claude-sonnet-5-5', or_slug: 'anthropic/claude-sonnet-5.5',
+  }]);
+  const or = fakeOpenRouterServingClaude(tlsPair);
+  servers.push(hp.server, or.server);
+  await Promise.all([listen(hp.server, hpPort), listen(or.server, orPort)]);
+
+  child = spawn(process.execPath, [fileURLToPath(new URL('../src/server.mjs', import.meta.url))], {
+    env: {
+      ...process.env,
+      ENCLAVE_WORKERS: '1', INBOUND_PORT: String(inboundPort),
+      TLS_KEY_PATH: keyPath, TLS_CERT_PATH: certPath,
+      SETTLE_HOST: 'localhost', HP_HOST_ALLOW: 'localhost', SETTLE_PORT: String(hpPort),
+      OPENROUTER_HOST: 'localhost', OR_PORT: String(orPort),
+      OPENROUTER_API_KEY: 'or-test-key', ENCLAVE_SETTLE_SECRET: 'test-secret',
+      ANTHROPIC_PORT: String(anthropicPort), ANTHROPIC_API_KEY: 'test-anthropic-key',
+      NODE_EXTRA_CA_CERTS: certPath,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let logs = '';
+  child.stdout.on('data', (d) => { logs += d; });
+  child.stderr.on('data', (d) => { logs += d; });
+
+  const body = JSON.stringify({
+    model: 'anthropic/claude-sonnet-5.5', stream: true, reasoning_effort: 'high', plugins: [{ id: 'web' }],
+    messages: [{ role: 'user', content: 'Compare the coins, checking the web first.' }],
+  });
+
+  await waitFor(() => /listening \(TLS\)/.test(logs) || /worker \d listening/.test(logs), `the server to listen\n${logs}`);
+
+  // 1. No header: OpenRouter's reasoning as it came, and no title call
+  const plain = await chat(inboundPort, body, 'req-or-plain', {}, t.signal);
+  assert.equal(plain.status, 200, logs);
+  assert.match(plain.text, /web_search_requires_openrouter/, 'the direct candidate was skipped for the search');
+  assert.equal(or.chats.length, 1, 'served by OpenRouter');
+  assert.equal(reasoningOf(plain.text), OR_PARA_1 + OR_PARA_2);
+  assert.equal(or.titles.length, 0, 'no title call without the header');
+
+  // 2. With the header: each paragraph behind its title, the citations and the
+  // answer as they came, the bill from OpenRouter's usage frame
+  const titled = await chat(inboundPort, body, 'req-or-titled', { 'x-ppq-reasoning-titles': '1' }, t.signal);
+  assert.equal(titled.status, 200, logs);
+  assert.equal(
+    reasoningOf(titled.text),
+    `**Searching for this year’s changes**\n\n${OR_PARA_1}**Weighing monetary policy**\n\n${OR_PARA_2}`,
+  );
+  assert.equal(contentOf(titled.text), 'Bitcoin is capped at 21M.');
+  assert.ok(titled.text.includes('https://example.com/halving'), 'the citations reach the client');
+  assert.ok(titled.text.indexOf('https://example.com/halving') < titled.text.indexOf('Weighing monetary policy'), 'between the two blocks');
+  assert.equal(or.titles.length, 2, 'one title call per paragraph');
+  for (const call of or.titles) assert.deepEqual(call.provider, { zdr: true });
+  for (const f of frames(titled.text).filter((x) => x.choices?.length > 0)) {
+    assert.equal(f.model, 'anthropic/claude-sonnet-5.5');
+  }
+  const settle = await waitFor(() => hp.settles.find((s) => s.request_id === 'req-or-titled'), `the settle\n${logs}`);
+  assert.equal(settle.output_tokens, 777, 'billed from OpenRouter’s usage frame, never a title');
+
+  // 3. Title calls failing: the opening words of each paragraph instead
+  or.state.failing = true;
+  const fallback = await chat(inboundPort, body, 'req-or-fallback', { 'x-ppq-reasoning-titles': '1' }, t.signal);
+  assert.equal(fallback.status, 200, logs);
+  assert.equal(
+    reasoningOf(fallback.text),
+    `**I need this year's protocol changes, so I'll search first**\n\n${OR_PARA_1}**I'm now weighing each coin's monetary policy**\n\n${OR_PARA_2}`,
+  );
+  or.state.failing = false;
+
+  // 4. Not a Claude model: left alone, even with the header
+  const titleCalls = or.titles.length;
+  const gpt = await chat(
+    inboundPort,
+    JSON.stringify({ ...JSON.parse(body), model: 'openai/gpt-5.5' }),
+    'req-or-gpt',
+    { 'x-ppq-reasoning-titles': '1' },
+    t.signal,
+  );
+  assert.equal(gpt.status, 200, logs);
+  assert.equal(reasoningOf(gpt.text), OR_PARA_1 + OR_PARA_2);
+  assert.equal(or.titles.length, titleCalls, 'no title call for another model');
+
+  // 5. The caller opted out of reasoning: no stage, nothing titled
+  const optedOut = await chat(
+    inboundPort,
+    JSON.stringify({ ...JSON.parse(body), include_reasoning: false }),
+    'req-or-optout',
+    { 'x-ppq-reasoning-titles': '1' },
+    t.signal,
+  );
+  assert.equal(optedOut.status, 200, logs);
+  assert.equal(or.titles.length, titleCalls, 'no title call for a caller that opted out');
+});

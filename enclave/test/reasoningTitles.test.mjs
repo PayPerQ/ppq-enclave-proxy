@@ -18,6 +18,7 @@ import {
   createOpenRouterTitler,
   createTitleBreaker,
   fallbackTitle,
+  isOpenRouterClaudeModel,
   ReasoningTitleStage,
   wantsReasoningTitles,
 } from '../src/reasoningTitles.mjs';
@@ -409,4 +410,123 @@ test('the OpenRouter titler: path, auth, body, and the answer read back', { skip
     await new Promise((r) => server.close(r));
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// OpenRouter's own stream for a Claude model, as it came on 2026-12-14 for
+// Claude Sonnet 5.5 with a web search: every frame carries `role` and an empty
+// `content`, a whole thinking block arrives in one frame, the first one with
+// its signature in `reasoning_details`, and the search's citations come
+// between the blocks
+const OR_ENVELOPE = { id: 'gen-1', object: 'chat.completion.chunk', created: 1, model: 'anthropic/claude-sonnet-5.5', provider: 'Google' };
+const orFrame = (delta, extra = {}) =>
+  `data: ${JSON.stringify({ ...OR_ENVELOPE, choices: [{ index: 0, delta: { role: 'assistant', content: '', ...delta }, finish_reason: null, native_finish_reason: null }], ...extra })}\n\n`;
+const OR_PARA_1 = 'I need recent protocol changes, so I’ll search first.\n\n';
+const OR_PARA_2 = 'I’m working out the current date and what shipped this year.\n\n';
+const OR_PARA_3 = 'I’m now weighing the monetary policy of each coin.\n\n';
+const OR_SIGNATURE = 'U0lHTkFUVVJFLU9QRU5ST1VURVI=';
+const OR_CITATIONS = orFrame({ annotations: [{ type: 'url_citation', url_citation: { url: 'https://example.com/halving', title: 'Halving', start_index: 0, end_index: 0 } }] });
+
+/** Pushes raw chat-completions frames into a stage, as server.mjs does for OpenRouter (no translator) */
+async function runRaw(rawFrames, { requestTitle, timeoutMs = 200 } = {}) {
+  let out = '';
+  const stage = new ReasoningTitleStage({
+    requestTitle,
+    breaker: createTitleBreaker(),
+    timeoutMs,
+    emit: (buf) => {
+      out += buf.toString('utf8');
+    },
+  });
+  for (const f of rawFrames) stage.push(Buffer.from(f));
+  await stage.finish();
+  return out;
+}
+
+test('OpenRouter’s Claude stream: each paragraph titled, citations and answer untouched and in order', async () => {
+  const asked = [];
+  const out = await runRaw(
+    [
+      orFrame({
+        reasoning: OR_PARA_1,
+        reasoning_details: [{ type: 'reasoning.text', text: OR_PARA_1, signature: OR_SIGNATURE, format: 'anthropic-claude-v1', index: 0 }],
+      }),
+      ': OPENROUTER PROCESSING\n\n',
+      OR_CITATIONS,
+      orFrame({ reasoning: OR_PARA_2 + OR_PARA_3 }),
+      orFrame({ content: 'Bitcoin is fixed at 21M.' }),
+      `data: ${JSON.stringify({ ...OR_ENVELOPE, choices: [{ index: 0, delta: { role: 'assistant', content: '', reasoning: null }, finish_reason: 'stop' }] })}\n\n`,
+      orFrame({}, { usage: { prompt_tokens: 90, completion_tokens: 777, cost: 0.01 } }),
+      'data: [DONE]\n\n',
+    ],
+    {
+      requestTitle: async (p) => {
+        asked.push(p);
+        if (p.startsWith('I need')) return 'Searching for recent changes';
+        if (p.startsWith('I’m working')) return 'Working out the date';
+        return 'Weighing monetary policy';
+      },
+    },
+  );
+  assert.deepEqual(asked, [OR_PARA_1, OR_PARA_2, OR_PARA_3]);
+  assert.equal(
+    reasoningOf(out),
+    `**Searching for recent changes**\n\n${OR_PARA_1}**Working out the date**\n\n${OR_PARA_2}**Weighing monetary policy**\n\n${OR_PARA_3}`,
+  );
+  assert.equal(contentOf(out), 'Bitcoin is fixed at 21M.');
+  // The citations and the keepalive go out as they came, between the blocks
+  assert.ok(out.includes(OR_CITATIONS), 'the citations frame is unchanged');
+  assert.ok(out.includes(': OPENROUTER PROCESSING\n\n'));
+  assert.ok(out.indexOf('Searching for recent changes') < out.indexOf(OR_CITATIONS));
+  assert.ok(out.indexOf(OR_CITATIONS) < out.indexOf('Working out the date'));
+  assert.ok(out.indexOf('Weighing monetary policy') < out.indexOf('Bitcoin is fixed'), 'the answer waits behind the reasoning');
+  // The titled frames keep OpenRouter's envelope; the signature is not kept,
+  // as on the direct routes
+  const titled = frames(out).filter((f) => f.choices?.[0]?.delta?.reasoning?.startsWith('**'));
+  assert.equal(titled.length, 3);
+  for (const f of titled) {
+    assert.equal(f.model, 'anthropic/claude-sonnet-5.5');
+    assert.equal(f.provider, 'Google');
+    assert.equal(f.choices[0].delta.reasoning_details[0].text, f.choices[0].delta.reasoning);
+  }
+  assert.ok(!out.includes(OR_SIGNATURE));
+  // The usage frame, which the settle reads, passes through
+  assert.equal(frames(out).find((f) => f.usage)?.usage.completion_tokens, 777);
+  assert.ok(out.endsWith('data: [DONE]\n\n'));
+});
+
+test('a keepalive inside a paragraph does not split it', async () => {
+  const asked = [];
+  const out = await runRaw(
+    [orFrame({ reasoning: 'I’m checking' }), ': OPENROUTER PROCESSING\n\n', orFrame({ reasoning: ' the totals.\n\n' }), orFrame({ content: 'Done.' })],
+    {
+      requestTitle: async (p) => {
+        asked.push(p);
+        return 'Checking the totals';
+      },
+    },
+  );
+  assert.deepEqual(asked, ['I’m checking the totals.\n\n']);
+  assert.equal(reasoningOf(out), '**Checking the totals**\n\nI’m checking the totals.\n\n');
+});
+
+test('a frame with text beside its reasoning, or an empty reasoning with a signature, passes through as it came', async () => {
+  const withText = orFrame({ content: 'Hello', reasoning: 'Thinking.' });
+  const signatureOnly = orFrame({ reasoning: '', reasoning_details: [{ type: 'reasoning.text', signature: OR_SIGNATURE, format: 'anthropic-claude-v1', index: 0 }] });
+  let calls = 0;
+  const out = await runRaw([withText, signatureOnly], {
+    requestTitle: async () => {
+      calls += 1;
+      return 'Never asked';
+    },
+  });
+  assert.equal(out, withText + signatureOnly);
+  assert.equal(calls, 0);
+});
+
+test('isOpenRouterClaudeModel: Claude ids on OpenRouter, variant suffixes included', () => {
+  assert.equal(isOpenRouterClaudeModel('anthropic/claude-sonnet-5.5'), true);
+  assert.equal(isOpenRouterClaudeModel('anthropic/claude-opus-5.5:online'), true);
+  assert.equal(isOpenRouterClaudeModel('openai/gpt-5.5'), false);
+  assert.equal(isOpenRouterClaudeModel('claude-sonnet-5-5'), false, 'a direct wire id is not an OpenRouter one');
+  assert.equal(isOpenRouterClaudeModel(undefined), false);
 });

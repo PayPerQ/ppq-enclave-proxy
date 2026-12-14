@@ -14,8 +14,13 @@
  *
  * WHERE
  * -----
- * Right after MessagesToChatSse, before the output counter, the PII restorer
- * and the rewriter. So:
+ * On the chat-completions stream that carries Claude's summary, before the PII
+ * restorer and the rewriter. That stream is MessagesToChatSse's output on the
+ * direct routes (Anthropic, Respan), or OpenRouter's own stream for a Claude
+ * model, which already carries the summary as `delta.reasoning`. Every Claude
+ * request with a web search is served by OpenRouter
+ * (`web_search_requires_openrouter` in server.mjs), so without the second the
+ * web app's step list loses its titles whenever search is on. So:
  *  - the title model sees the paragraph exactly as Claude wrote it, PII
  *    placeholders and all, never the restored surfaces;
  *  - the restorer then restores a placeholder the title repeated;
@@ -97,6 +102,15 @@ export function wantsReasoningTitles(headers) {
   if (typeof value !== 'string') return false;
   const v = value.trim().toLowerCase();
   return v === '1' || v === 'true';
+}
+
+/**
+ * Whether a model id OpenRouter serves is a Claude model, whose stream carries
+ * Claude's summary as `delta.reasoning`. A variant suffix (`:online`) is the
+ * same model
+ */
+export function isOpenRouterClaudeModel(model) {
+  return typeof model === 'string' && /^anthropic\/claude-/i.test(model);
 }
 
 /** Cut `text` to at most `max` characters, at a word boundary when there is one */
@@ -268,7 +282,26 @@ const OWN_TITLE = /^\*\*[^*\n]{1,120}\*\*[ \t]*\n/;
 const REASONING_KEYS = new Set(['reasoning', 'reasoning_details']);
 
 /**
- * The stage. `push(bytes)` takes MessagesToChatSse output; `emit(bytes)` is
+ * Whether a delta member says nothing beside the reasoning. OpenRouter puts
+ * `role` and an empty `content` on every frame of a Claude stream, the
+ * reasoning-only ones included (probed 2026-12-14 on Claude Sonnet 5.5 with a
+ * web search). MessagesToChatSse sends neither
+ */
+function saysNothingElse(key, value) {
+  if (REASONING_KEYS.has(key) || key === 'role') return true;
+  return key === 'content' && (value === '' || value === null);
+}
+
+/** A frame of SSE comment lines only, such as OpenRouter's `: OPENROUTER PROCESSING` keepalive */
+function isCommentFrame(frame) {
+  const lines = frame.split('\n').filter((l) => l !== '');
+  return lines.length > 0 && lines.every((l) => l.startsWith(':'));
+}
+
+/**
+ * The stage. `push(bytes)` takes a chat-completions stream carrying Claude's
+ * reasoning (MessagesToChatSse output, or OpenRouter's stream for a Claude
+ * model); `emit(bytes)` is
  * called with the same frames, in the same order, with titled reasoning in
  * place of the plain one. `finish()` resolves once everything is out;
  * `abort()` puts everything out now, with fallback titles.
@@ -374,7 +407,15 @@ export class ReasoningTitleStage {
     if (rest !== '') this.emit(Buffer.from(rest, 'utf8'));
   }
 
-  /** The reasoning text of a frame that carries only reasoning, with its envelope; else null */
+  /**
+   * The reasoning text of a frame that carries only reasoning, with its
+   * envelope; else null. The frame goes out rebuilt (`_frame`) with the text
+   * only: a `signature` OpenRouter put in its `reasoning_details` is not kept,
+   * as the direct routes never relay one. Only a caller that asked for titles
+   * gets rebuilt frames: the web app, which never sends reasoning back. A frame
+   * whose reasoning is empty is left as it is: it may be the one that carries
+   * a block's signature
+   */
   _reasoningOf(frame) {
     if (!frame.includes('"reasoning"')) return null;
     const line = frame.trim();
@@ -387,8 +428,8 @@ export class ReasoningTitleStage {
     }
     const choice = Array.isArray(parsed?.choices) && parsed.choices.length === 1 ? parsed.choices[0] : null;
     const delta = choice?.delta;
-    if (!delta || typeof delta.reasoning !== 'string' || choice.finish_reason) return null;
-    if (!Object.keys(delta).every((k) => REASONING_KEYS.has(k))) return null;
+    if (!delta || typeof delta.reasoning !== 'string' || delta.reasoning === '' || choice.finish_reason) return null;
+    if (!Object.entries(delta).every(([k, v]) => saysNothingElse(k, v))) return null;
     if (parsed.usage !== undefined) return null;
     const detailIndex = Number.isInteger(delta.reasoning_details?.[0]?.index) ? delta.reasoning_details[0].index : 0;
     const { choices: _choices, ...envelope } = parsed;
@@ -396,6 +437,12 @@ export class ReasoningTitleStage {
   }
 
   _onFrame(frame) {
+    if (isCommentFrame(frame)) {
+      // A keepalive says nothing about the thinking: it goes out in its place
+      // in the queue and the paragraph in hand stays open
+      this._enqueue({ text: frame });
+      return;
+    }
     const reasoning = this._reasoningOf(frame);
     if (!reasoning) {
       // Anything else (the answer, a tool call, the usage frame, an error,

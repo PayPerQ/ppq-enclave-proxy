@@ -920,12 +920,14 @@ thinks. OpenAI's and Gemini's summaries carry a bold title on every part;
 Claude's are plain paragraphs. A title from gpt-4o-mini in front of each one
 makes Claude's steps read like the others' (`enclave/src/reasoningTitles.mjs`).
 
-**Which requests.** Only a chat completion served by a direct Anthropic-wire
-candidate (Anthropic or Respan) whose caller sent `x-ppq-reasoning-titles: 1`
-and did not opt out of reasoning (`include_reasoning: false`,
-`reasoning.exclude`). The web app sends the header for Claude models only. An
-API caller who does not send it gets Claude's text unchanged, and nothing is
-sent anywhere else.
+**Which requests.** Only a streamed chat completion for a Claude model whose
+caller sent `x-ppq-reasoning-titles: 1` and did not opt out of reasoning
+(`include_reasoning: false`, `reasoning.exclude`), served either by a direct
+Anthropic-wire candidate (Anthropic or Respan) or by OpenRouter
+(`anthropic/claude-*`). OpenRouter serves every Claude request with a web
+search, because a direct candidate would drop the search tool. The web app
+sends the header for Claude models only. An API caller who does not send it
+gets Claude's text unchanged, and nothing is sent anywhere else.
 
 **What is read.** Each paragraph of Claude's reasoning summary, up to 1,200
 characters of it, as Claude wrote it: with PII redaction on, that text carries
