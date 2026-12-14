@@ -14,8 +14,13 @@
  *
  * WHERE
  * -----
- * Right after MessagesToChatSse, before the output counter, the PII restorer
- * and the rewriter. So:
+ * On the chat-completions stream that carries Claude's summary, before the PII
+ * restorer and the rewriter. That stream is MessagesToChatSse's output on the
+ * direct routes (Anthropic, Respan), or OpenRouter's own stream for a Claude
+ * model, which already carries the summary as `delta.reasoning`. Every Claude
+ * request with a web search is served by OpenRouter
+ * (`web_search_requires_openrouter` in server.mjs), so without the second the
+ * web app's step list loses its titles whenever search is on. So:
  *  - the title model sees the paragraph exactly as Claude wrote it, PII
  *    placeholders and all, never the restored surfaces;
  *  - the restorer then restores a placeholder the title repeated;
@@ -23,7 +28,11 @@
  *    the deltas Claude generated (server.mjs feeds it those, ahead of here),
  *    and a title is ours, not Claude's.
  * Only requests that ask for it (REASONING_TITLES_HEADER, sent by the web app)
- * get titles; an API caller gets Claude's text unchanged.
+ * get titles; an API caller gets Claude's text unchanged. Titles go into
+ * `delta.reasoning` only, the text the web app shows: `reasoning_details`
+ * keep Claude's own text and signature, so a replay of them still verifies.
+ * On OpenRouter, only frames whose `model` is a Claude model are titled: a
+ * fallback model's reasoning never reaches the title model.
  *
  * HOW
  * ---
@@ -45,8 +54,6 @@
  */
 import https from 'node:https';
 import { StringDecoder } from 'node:string_decoder';
-
-import { claudeReasoningDelta } from './anthropic.mjs';
 
 /** The request header that asks for titles. Value `1` (or `true`). */
 export const REASONING_TITLES_HEADER = 'x-ppq-reasoning-titles';
@@ -79,6 +86,15 @@ export const FALLBACK_TITLE_CHARS = 60;
 export const BREAKER_THRESHOLD = 3;
 export const BREAKER_COOL_OFF_MS = 60_000;
 
+/**
+ * The most the stage holds of one unfinished SSE frame. A Claude frame is a
+ * thinking block at most (OpenRouter sends a whole one in one frame), far
+ * below this; past it the stream is not one the stage understands, and it
+ * passes through untitled instead of growing in memory. The same bound as the
+ * output counter's line (cost.mjs and chatJson.mjs MAX_LINE_CHARS)
+ */
+export const MAX_FRAME_CHARS = 1_000_000;
+
 /** The title model's answer is a few dozen bytes; anything past this is not a title */
 const MAX_TITLE_RESPONSE_BYTES = 64 * 1024;
 
@@ -97,6 +113,18 @@ export function wantsReasoningTitles(headers) {
   if (typeof value !== 'string') return false;
   const v = value.trim().toLowerCase();
   return v === '1' || v === 'true';
+}
+
+/**
+ * Whether a model id OpenRouter serves is a Claude model, whose stream carries
+ * Claude's summary as `delta.reasoning`. A variant suffix (`:online`) is the
+ * same model, and so is OpenRouter's `~anthropic/claude-…-latest` alias when
+ * it reaches here unresolved. Checked twice: on the model asked for, and on
+ * the `model` every frame says served it (OpenRouter may fall back to another
+ * model, whose reasoning must never reach the title model)
+ */
+export function isOpenRouterClaudeModel(model) {
+  return typeof model === 'string' && /^~?anthropic\/claude-/i.test(model);
 }
 
 /** Cut `text` to at most `max` characters, at a word boundary when there is one */
@@ -268,7 +296,81 @@ const OWN_TITLE = /^\*\*[^*\n]{1,120}\*\*[ \t]*\n/;
 const REASONING_KEYS = new Set(['reasoning', 'reasoning_details']);
 
 /**
- * The stage. `push(bytes)` takes MessagesToChatSse output; `emit(bytes)` is
+ * Whether a delta member says nothing beside the reasoning. OpenRouter puts
+ * `role` and an empty `content` on every frame of a Claude stream, the
+ * reasoning-only ones included (probed 2026-12-14 on Claude Sonnet 5.5 with a
+ * web search). MessagesToChatSse sends neither
+ */
+function saysNothingElse(key, value) {
+  if (REASONING_KEYS.has(key) || key === 'role') return true;
+  return key === 'content' && (value === '' || value === null);
+}
+
+/**
+ * The blank line that ends an SSE frame: two line endings in a row, each one
+ * CRLF, LF or CR (a CR followed by LF is one CRLF, not two)
+ */
+const FRAME_END = /(?:\r\n|\n|\r(?!\n))(?:\r\n|\n|\r(?!\n))/g;
+
+/** A frame of SSE comment lines only, such as OpenRouter's `: OPENROUTER PROCESSING` keepalive */
+function isCommentFrame(frame) {
+  const lines = frame.split(/\r\n|\n|\r/).filter((l) => l !== '');
+  return lines.length > 0 && lines.every((l) => l.startsWith(':'));
+}
+
+/**
+ * The end of the first whole frame in `buf` (the index after its blank line),
+ * or -1. The search starts at `from`: what is before it was searched already.
+ * A CR at the very end may be the first half of a CRLF still on its way: that
+ * frame waits for the next bytes, unless the stream is over (`atEnd`), when
+ * that CR is a line ending of its own
+ */
+function frameEnd(buf, from, atEnd) {
+  FRAME_END.lastIndex = from;
+  const m = FRAME_END.exec(buf);
+  if (!m) return -1;
+  const end = m.index + m[0].length;
+  return !atEnd && end === buf.length && buf.endsWith('\r') ? -1 : end;
+}
+
+/** A frame's one `data:` line as JSON, or null (no `data:` line, a second line, or not JSON) */
+function parseDataFrame(frame) {
+  const line = frame.trim();
+  const field = /^data: ?/.exec(line);
+  if (!field) return null;
+  try {
+    return JSON.parse(line.slice(field[0].length));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The reasoning text the web app reads from a frame, whatever the stage made
+ * of it: the first choice's `reasoning` when not empty, else the text of its
+ * `reasoning_details`, else its `reasoning_content` (the web app's
+ * reasoningStream.ts extractReasoningFromDelta)
+ */
+function clientReasoningOf(frame) {
+  if (!frame.includes('"reasoning')) return '';
+  const delta = parseDataFrame(frame)?.choices?.[0]?.delta;
+  if (typeof delta?.reasoning === 'string' && delta.reasoning.length > 0) return delta.reasoning;
+  if (Array.isArray(delta?.reasoning_details)) {
+    return delta.reasoning_details.map((d) => (typeof d?.text === 'string' ? d.text : '')).join('');
+  }
+  return typeof delta?.reasoning_content === 'string' ? delta.reasoning_content : '';
+}
+
+/** What must go before a title so it starts a line of its own after a blank one */
+function titleSeparator(tail) {
+  if (tail === null || tail.endsWith('\n\n')) return '';
+  return tail.endsWith('\n') ? '\n' : '\n\n';
+}
+
+/**
+ * The stage. `push(bytes)` takes a chat-completions stream carrying Claude's
+ * reasoning (MessagesToChatSse output, or OpenRouter's stream for a Claude
+ * model); `emit(bytes)` is
  * called with the same frames, in the same order, with titled reasoning in
  * place of the plain one. `finish()` resolves once everything is out;
  * `abort()` puts everything out now, with fallback titles.
@@ -281,6 +383,7 @@ export class ReasoningTitleStage {
     onTitle = () => {},
     timeoutMs = TITLE_TIMEOUT_MS,
     maxTitled = MAX_TITLED_PARAGRAPHS,
+    acceptsModel = null,
   }) {
     this.requestTitle = requestTitle;
     this.emit = emit;
@@ -288,6 +391,9 @@ export class ReasoningTitleStage {
     this.onTitle = onTitle;
     this.timeoutMs = timeoutMs;
     this.maxTitled = maxTitled;
+    // When set, a frame is titled only if its `model` passes: OpenRouter names
+    // the model that served each frame, which a fallback can make another one
+    this.acceptsModel = acceptsModel;
     this.decoder = new StringDecoder('utf8');
     this.lineBuf = '';
     // The paragraph being collected: its text so far, whether its title has
@@ -296,6 +402,14 @@ export class ReasoningTitleStage {
     this.para = '';
     this.titled = false;
     this.template = null;
+    // The `reasoning_details` entries of the frames taken in, not yet put
+    // out. They go out unchanged, on the next reasoning frame the stage puts
+    // out: a signature stays with the text it signs (Claude's own, untitled)
+    this.pendingDetails = [];
+    // The last two characters of reasoning put out (null before the first):
+    // a title has to start a line of its own, after a blank one, for the web
+    // app to read it as a title
+    this.tail = null;
     // What is waiting to go out, in order: raw frames and held paragraphs.
     this.queue = [];
     this.waitingOn = null;
@@ -316,11 +430,23 @@ export class ReasoningTitleStage {
       if (text !== '') this.emit(Buffer.from(text, 'utf8'));
       return;
     }
+    // A frame's blank line may straddle two pushes: up to 3 characters of it
+    // were already here
+    const from = Math.max(0, this.lineBuf.length - 3);
     this.lineBuf += this.decoder.write(buf);
-    let idx;
-    while ((idx = this.lineBuf.indexOf('\n\n')) !== -1) {
-      const frame = this.lineBuf.slice(0, idx + 2);
-      this.lineBuf = this.lineBuf.slice(idx + 2);
+    this._takeFrames(from, false);
+    // No frame end in sight: not a stream the stage understands. Everything
+    // goes through untitled from here, rather than piling up
+    if (this.lineBuf.length > MAX_FRAME_CHARS) this.abort();
+  }
+
+  /** Hands every whole frame in the buffer to `_onFrame`, in order */
+  _takeFrames(from, atEnd) {
+    let end;
+    while ((end = frameEnd(this.lineBuf, from, atEnd)) !== -1) {
+      const frame = this.lineBuf.slice(0, end);
+      this.lineBuf = this.lineBuf.slice(end);
+      from = 0;
       this._onFrame(frame);
     }
   }
@@ -329,7 +455,12 @@ export class ReasoningTitleStage {
   finish() {
     if (!this.finished) {
       this.finished = true;
-      const rest = this.lineBuf + this.decoder.end();
+      this.lineBuf += this.decoder.end();
+      // A frame held back for a CR that might have been half of a CRLF is
+      // whole now: the stream is over. What is left after it never ended,
+      // and goes out as it came
+      if (!this.bypass) this._takeFrames(0, true);
+      const rest = this.lineBuf;
       this.lineBuf = '';
       this._closeParagraph();
       if (rest !== '') this._enqueue({ text: rest });
@@ -374,40 +505,63 @@ export class ReasoningTitleStage {
     if (rest !== '') this.emit(Buffer.from(rest, 'utf8'));
   }
 
-  /** The reasoning text of a frame that carries only reasoning, with its envelope; else null */
+  /**
+   * The reasoning text of a frame that carries only reasoning (one `data:`
+   * line, one choice, the first), its `reasoning_details` and its envelope;
+   * else null, and the frame goes out as it came. The stage rewrites only
+   * `delta.reasoning`, the text the web app shows: `reasoning_details` go out
+   * exactly as they came, so a client that replays them sends Claude's own
+   * text with its own signature. A frame whose reasoning is empty is left as
+   * it is: it may be the one that carries a block's signature. A frame whose
+   * `model` fails `acceptsModel` is left as it is too: a model OpenRouter fell
+   * back to is not Claude, and its reasoning never reaches the title model
+   */
   _reasoningOf(frame) {
     if (!frame.includes('"reasoning"')) return null;
-    const line = frame.trim();
-    if (!line.startsWith('data: ')) return null;
-    let parsed;
-    try {
-      parsed = JSON.parse(line.slice(6));
-    } catch {
-      return null;
-    }
+    // A second line (another field, or more data) fails the parse: such a
+    // frame goes out as it came
+    const parsed = parseDataFrame(frame);
+    if (parsed === null) return null;
+    if (this.acceptsModel && !this.acceptsModel(parsed?.model)) return null;
     const choice = Array.isArray(parsed?.choices) && parsed.choices.length === 1 ? parsed.choices[0] : null;
+    if (choice?.index !== undefined && choice?.index !== 0) return null;
     const delta = choice?.delta;
-    if (!delta || typeof delta.reasoning !== 'string' || choice.finish_reason) return null;
-    if (!Object.keys(delta).every((k) => REASONING_KEYS.has(k))) return null;
+    if (!delta || typeof delta.reasoning !== 'string' || delta.reasoning === '' || choice.finish_reason) return null;
+    if (!Object.entries(delta).every(([k, v]) => saysNothingElse(k, v))) return null;
     if (parsed.usage !== undefined) return null;
-    const detailIndex = Number.isInteger(delta.reasoning_details?.[0]?.index) ? delta.reasoning_details[0].index : 0;
+    const details = Array.isArray(delta.reasoning_details) ? delta.reasoning_details : [];
+    const detailIndex = Number.isInteger(details[0]?.index) ? details[0].index : 0;
     const { choices: _choices, ...envelope } = parsed;
-    return { text: delta.reasoning, template: { envelope, detailIndex } };
+    const { delta: _delta, ...choiceRest } = choice;
+    const { reasoning: _text, reasoning_details: _details, ...deltaRest } = delta;
+    return { text: delta.reasoning, details, template: { envelope, choiceRest, deltaRest, detailIndex } };
   }
 
   _onFrame(frame) {
+    if (isCommentFrame(frame)) {
+      // A keepalive says nothing about the thinking: it goes out in its place
+      // in the queue and the paragraph in hand stays open
+      this._enqueue({ text: frame });
+      return;
+    }
     const reasoning = this._reasoningOf(frame);
     if (!reasoning) {
       // Anything else (the answer, a tool call, the usage frame, an error,
       // [DONE]) ends the thinking: the paragraph in hand closes first.
       this._closeParagraph();
       this._enqueue({ text: frame });
+      // Reasoning that goes out in such a frame (one with text beside it) is
+      // never sent for a title, but the web app reads it: the next title has
+      // to start after it, on a line of its own
+      const passed = clientReasoningOf(frame);
+      if (passed !== '') this._putOut(passed);
       return;
     }
     // A later thinking block has its own `reasoning_details` index: what the
     // last block left unfinished goes out under that block's index first
     if (this.template && this.template.detailIndex !== reasoning.template.detailIndex) this._closeParagraph();
     this.template = reasoning.template;
+    this.pendingDetails.push(...reasoning.details);
     this.para += reasoning.text;
     this._scan();
   }
@@ -463,19 +617,41 @@ export class ReasoningTitleStage {
 
   _enqueueReasoning(text) {
     if (text === '' || !this.template) return;
-    this._enqueue({ text: this._frame(text) });
+    this._enqueue({ text: this._frame(text, this.template, this._takeDetails()) });
+    this._putOut(text);
   }
 
-  /** A paragraph that goes out behind its title */
+  /** The `reasoning_details` that go out on the next reasoning frame */
+  _takeDetails() {
+    const details = this.pendingDetails;
+    this.pendingDetails = [];
+    return details;
+  }
+
+  /** Notes reasoning text as put out (in queue order), for the next title's separator */
+  _putOut(text) {
+    this.tail = ((this.tail ?? '') + text).slice(-2);
+  }
+
+  /**
+   * A paragraph that goes out behind its title. The title starts a line of
+   * its own after a blank one (or opens the reasoning), as the web app reads
+   * titles only there: the paragraph's leading whitespace is dropped, and
+   * the separator the text before it lacks is added
+   */
   _enqueueParagraph(text) {
-    // Leading blank lines belong to the separator before it, not the title
-    const lead = /^\s*/.exec(text)[0];
-    const body = text.slice(lead.length);
-    if (body.trim() === '' || OWN_TITLE.test(body)) {
+    const body = text.replace(/^\s+/, '');
+    if (body === '') {
       this._enqueueReasoning(text);
       return;
     }
-    const item = { para: body, lead, template: this.template, title: undefined };
+    const sep = titleSeparator(this.tail);
+    if (OWN_TITLE.test(body)) {
+      this._enqueueReasoning(sep + body);
+      return;
+    }
+    const item = { para: body, sep, details: this._takeDetails(), template: this.template, title: undefined };
+    this._putOut(body);
     if (this.bypass || this.failedThisResponse || this.modelCalls >= this.maxTitled || !this.breaker.allows()) {
       item.title = null;
       this.onTitle('fallback');
@@ -518,15 +694,16 @@ export class ReasoningTitleStage {
       .finally(() => clearTimeout(timer));
   }
 
-  _frame(text, template = this.template) {
-    return (
-      'data: ' +
-      JSON.stringify({
-        ...template.envelope,
-        choices: [{ index: 0, delta: claudeReasoningDelta(text, template.detailIndex), finish_reason: null }],
-      }) +
-      '\n\n'
-    );
+  /**
+   * A reasoning frame in the envelope of the frame its text came in: `text`
+   * as its `reasoning`, and the `reasoning_details` it carries on, unchanged
+   * (none when they already went out with an earlier paragraph of the same
+   * frame)
+   */
+  _frame(text, template, details) {
+    const delta = { ...template.deltaRest, reasoning: text };
+    if (details.length > 0) delta.reasoning_details = details;
+    return 'data: ' + JSON.stringify({ ...template.envelope, choices: [{ ...template.choiceRest, delta }] }) + '\n\n';
   }
 
   _enqueue(item) {
@@ -548,7 +725,7 @@ export class ReasoningTitleStage {
         }
         this.queue.shift();
         const title = head.title ?? fallbackTitle(head.para);
-        this.emit(Buffer.from(this._frame(`${head.lead}**${title}**\n\n${head.para}`, head.template), 'utf8'));
+        this.emit(Buffer.from(this._frame(`${head.sep}**${title}**\n\n${head.para}`, head.template, head.details), 'utf8'));
         continue;
       }
       this.queue.shift();

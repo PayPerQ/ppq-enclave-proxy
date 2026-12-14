@@ -174,7 +174,7 @@ import * as piiChatDialect from './pii/dialects/chat.mjs';
 import * as piiMessagesDialect from './pii/dialects/messages.mjs';
 import * as piiResponsesDialect from './pii/dialects/responses.mjs';
 import { buildBedrockRequest, buildOpenAIResponsesRequest, ResponsesToChatSse, ResponsesJsonToChat } from './bedrock.mjs';
-import { ANTHROPIC_VERSION, buildAnthropicRequest, MessagesToChatSse } from './anthropic.mjs';
+import { ANTHROPIC_VERSION, buildAnthropicRequest, claudeThinkingDisplayFor, MessagesToChatSse } from './anthropic.mjs';
 import { BedrockCredsHolder } from './bedrockCreds.mjs';
 import { VertexTokenMinter } from './vertexAuth.mjs';
 import { resolveHpkeIdentity } from './hpkeIdentity.mjs';
@@ -196,6 +196,7 @@ import { hasTitleIntent, rebuildTitlePayload } from './titleRequest.mjs';
 import {
   createOpenRouterTitler,
   createTitleBreaker,
+  isOpenRouterClaudeModel,
   ReasoningTitleStage,
   wantsReasoningTitles,
 } from './reasoningTitles.mjs';
@@ -2718,13 +2719,28 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
         ? new MessagesToChatSse({ upstreamModel: chosen.spec.upstreamModel, relayThinking: chosen.spec.relayThinking === true })
         : null;
   // Step titles for Claude's reasoning (reasoningTitles.mjs), only for a
-  // caller that asked for them (the web app) and only on a served Messages
-  // stream whose thinking is relayed. Sits between the translator and every
-  // stage below it; its output re-enters the pipeline through
-  // `forwardTranslated`, in order.
+  // caller that asked for them (the web app), on a served stream that carries
+  // Claude's summary:
+  //  - a direct Anthropic-wire candidate's Messages stream whose thinking is
+  //    relayed (MessagesToChatSse);
+  //  - OpenRouter's own event stream for a Claude model, which carries the
+  //    summary as `delta.reasoning` already, unless the caller opted out
+  //    (claudeThinkingDisplayFor). Every Claude request with a web search is
+  //    served there (`web_search_requires_openrouter`), so without it the web
+  //    app's step list lost its titles whenever search was on.
+  // Sits between the translator (when there is one) and every stage below
+  // it; its output re-enters the pipeline through `forwardTranslated`, in
+  // order.
+  const carriesClaudeSummary =
+    translator instanceof MessagesToChatSse
+      ? chosen.spec.relayThinking === true
+      : !translator &&
+        !chosenDirect &&
+        isOpenRouterClaudeModel(chosen.spec.upstreamModel) &&
+        claudeThinkingDisplayFor(payload) !== undefined &&
+        String(upRes.headers['content-type'] || '').includes('text/event-stream');
   const titleStage =
-    translator instanceof MessagesToChatSse &&
-    chosen.spec.relayThinking === true &&
+    carriesClaudeSummary &&
     chosen.statusCode >= 200 &&
     chosen.statusCode < 300 &&
     wantsReasoningTitles(req.headers)
@@ -2733,6 +2749,10 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
           breaker: reasoningTitleBreaker,
           onTitle: (outcome) => counters.reasoningTitle(outcome),
           emit: (buf) => forwardTranslated(buf),
+          // OpenRouter may serve another model than the one asked for (the
+          // caller's `models` / fallbacks): only frames it says Claude served
+          // are titled, so no other model's reasoning reaches the title model
+          acceptsModel: translator ? null : isOpenRouterClaudeModel,
         })
       : null;
   // What the upstream's bytes are once translated. The stages below (mirror,
@@ -3019,8 +3039,10 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
     outputCounter.feed(translated);
     if (titleStage) {
       // An in-band error ended the answer: the error goes out now, not behind
-      // a title request, and what is held goes out with its fallback title
-      if (translator.failed) titleStage.abort(translated);
+      // a title request, and what is held goes out with its fallback title.
+      // OpenRouter's stream has no translator to say so: its error frame
+      // waits behind the paragraph in hand, at most the title deadline
+      if (translator?.failed) titleStage.abort(translated);
       else titleStage.push(translated);
       return;
     }
@@ -3345,10 +3367,10 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
       // Paragraphs still waiting for their titles go out first (each within
       // the stage's deadline), the translator's tail behind them, then the
       // stream ends as below.
-      const translatorTail = translator.finish();
+      const translatorTail = translator ? translator.finish() : Buffer.alloc(0);
       // The stream ended before message_stop: the tail is an error frame,
       // which waits on no title either
-      if (translator.failed) titleStage.abort(translatorTail);
+      if (translator?.failed) titleStage.abort(translatorTail);
       else if (translatorTail.length > 0) titleStage.push(translatorTail);
       titleStage.finish().then(() => endStream(Buffer.alloc(0)));
       return;
