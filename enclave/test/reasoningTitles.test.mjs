@@ -19,6 +19,7 @@ import {
   createTitleBreaker,
   fallbackTitle,
   isOpenRouterClaudeModel,
+  MAX_FRAME_CHARS,
   ReasoningTitleStage,
   wantsReasoningTitles,
 } from '../src/reasoningTitles.mjs';
@@ -72,6 +73,13 @@ const contentOf = (out) =>
   frames(out)
     .map((f) => f.choices?.[0]?.delta?.content ?? '')
     .join('');
+/** Every `reasoning_details` entry, in order, as a client that keeps them for a replay collects them */
+const detailsOf = (out) => frames(out).flatMap((f) => f.choices?.[0]?.delta?.reasoning_details ?? []);
+const detailsTextOf = (out) => detailsOf(out).map((d) => d.text ?? '').join('');
+
+/** The titles the web app reads in reasoning text: its reasoningSteps.ts TITLE_LINE, verbatim */
+const WEB_APP_TITLE_LINE = /(?:^|\n|(?<=[.!?]))\*\*([^*\n]{1,120})\*\*[ \t]*(?=\n)/g;
+const webAppTitles = (text) => [...text.matchAll(WEB_APP_TITLE_LINE)].map((m) => m[1]);
 
 test('each paragraph goes out behind its title, in Claude’s order, the answer after', async () => {
   const asked = [];
@@ -98,8 +106,9 @@ test('each paragraph goes out behind its title, in Claude’s order, the answer 
   const titled = frames(out).find((f) => f.choices?.[0]?.delta?.reasoning?.startsWith('**'));
   assert.equal(titled.object, 'chat.completion.chunk');
   assert.equal(titled.model, 'claude-sonnet-5-5');
-  assert.equal(titled.choices[0].delta.reasoning_details[0].text, titled.choices[0].delta.reasoning);
   assert.equal(titled.choices[0].delta.reasoning_details[0].format, 'anthropic-claude-v1');
+  // Titles are in `reasoning` only: `reasoning_details` carry Claude's own text
+  assert.equal(detailsTextOf(out), 'I’m working through the split. It holds.\n\nI’m weighing the rotation order now.\n\n');
 });
 
 test('the last paragraph, with no blank line after it, is titled when the thinking ends', async () => {
@@ -178,15 +187,14 @@ test('two thinking blocks: each paragraph keeps its own block’s `reasoning_det
   ];
   const out = await run(events, { requestTitle: async (p) => (p.startsWith('First') ? 'One' : 'Two') });
   assert.equal(reasoningOf(out), '**One**\n\nFirst block, short.\n\n**Two**\n\nSecond block, short.');
-  const details = frames(out)
-    .map((f) => f.choices?.[0]?.delta?.reasoning_details?.[0])
-    .filter(Boolean)
-    .map((d) => [d.index, d.text]);
-  assert.deepEqual(details, [
-    [0, '**One**\n\nFirst block, short.'],
-    [1, '\n\n'],
-    [1, '**Two**\n\nSecond block, short.'],
-  ]);
+  // The translator's own entries, untitled, each under its own block's index
+  assert.deepEqual(
+    detailsOf(out).map((d) => [d.index, d.text]),
+    [
+      [0, 'First block, short.'],
+      [1, '\n\nSecond block, short.'],
+    ],
+  );
 });
 
 test('a paragraph that already opens with a bold title keeps it', async () => {
@@ -426,13 +434,17 @@ const OR_PARA_3 = 'I’m now weighing the monetary policy of each coin.\n\n';
 const OR_SIGNATURE = 'U0lHTkFUVVJFLU9QRU5ST1VURVI=';
 const OR_CITATIONS = orFrame({ annotations: [{ type: 'url_citation', url_citation: { url: 'https://example.com/halving', title: 'Halving', start_index: 0, end_index: 0 } }] });
 
-/** Pushes raw chat-completions frames into a stage, as server.mjs does for OpenRouter (no translator) */
+/**
+ * Pushes raw chat-completions frames into a stage, as server.mjs does for
+ * OpenRouter: no translator, and only frames a Claude model served
+ */
 async function runRaw(rawFrames, { requestTitle, timeoutMs = 200 } = {}) {
   let out = '';
   const stage = new ReasoningTitleStage({
     requestTitle,
     breaker: createTitleBreaker(),
     timeoutMs,
+    acceptsModel: isOpenRouterClaudeModel,
     emit: (buf) => {
       out += buf.toString('utf8');
     },
@@ -479,16 +491,22 @@ test('OpenRouter’s Claude stream: each paragraph titled, citations and answer 
   assert.ok(out.indexOf('Searching for recent changes') < out.indexOf(OR_CITATIONS));
   assert.ok(out.indexOf(OR_CITATIONS) < out.indexOf('Working out the date'));
   assert.ok(out.indexOf('Weighing monetary policy') < out.indexOf('Bitcoin is fixed'), 'the answer waits behind the reasoning');
-  // The titled frames keep OpenRouter's envelope; the signature is not kept,
-  // as on the direct routes
+  // The titled frames keep OpenRouter's envelope and delta shape
   const titled = frames(out).filter((f) => f.choices?.[0]?.delta?.reasoning?.startsWith('**'));
   assert.equal(titled.length, 3);
   for (const f of titled) {
     assert.equal(f.model, 'anthropic/claude-sonnet-5.5');
     assert.equal(f.provider, 'Google');
-    assert.equal(f.choices[0].delta.reasoning_details[0].text, f.choices[0].delta.reasoning);
+    assert.equal(f.choices[0].delta.role, 'assistant');
+    assert.equal(f.choices[0].delta.content, '');
+    assert.equal(f.choices[0].native_finish_reason, null);
   }
-  assert.ok(!out.includes(OR_SIGNATURE));
+  // `reasoning_details` go out exactly as OpenRouter sent them: Claude's own
+  // text, with its signature, so a replay still verifies
+  assert.deepEqual(detailsOf(out), [
+    { type: 'reasoning.text', text: OR_PARA_1, signature: OR_SIGNATURE, format: 'anthropic-claude-v1', index: 0 },
+  ]);
+  assert.deepEqual(webAppTitles(reasoningOf(out)), ['Searching for recent changes', 'Working out the date', 'Weighing monetary policy']);
   // The usage frame, which the settle reads, passes through
   assert.equal(frames(out).find((f) => f.usage)?.usage.completion_tokens, 777);
   assert.ok(out.endsWith('data: [DONE]\n\n'));
@@ -523,10 +541,157 @@ test('a frame with text beside its reasoning, or an empty reasoning with a signa
   assert.equal(calls, 0);
 });
 
-test('isOpenRouterClaudeModel: Claude ids on OpenRouter, variant suffixes included', () => {
+test('isOpenRouterClaudeModel: Claude ids on OpenRouter, variant suffixes and `~` aliases included', () => {
   assert.equal(isOpenRouterClaudeModel('anthropic/claude-sonnet-5.5'), true);
   assert.equal(isOpenRouterClaudeModel('anthropic/claude-opus-5.5:online'), true);
+  assert.equal(isOpenRouterClaudeModel('~anthropic/claude-sonnet-latest'), true);
+  assert.equal(isOpenRouterClaudeModel('~openai/gpt-latest'), false);
   assert.equal(isOpenRouterClaudeModel('openai/gpt-5.5'), false);
   assert.equal(isOpenRouterClaudeModel('claude-sonnet-5-5'), false, 'a direct wire id is not an OpenRouter one');
   assert.equal(isOpenRouterClaudeModel(undefined), false);
+});
+
+test('a model OpenRouter fell back to is not Claude: its reasoning is never sent for a title, and passes through as it came', async () => {
+  const deepseek = (delta, extra = {}) =>
+    orFrame(delta, { model: 'deepseek/deepseek-r1', provider: 'DeepSeek', ...extra });
+  const input = [
+    deepseek({ reasoning: 'Private reasoning from another model.\n\n' }),
+    deepseek({ reasoning: 'More of it.\n\n' }),
+    deepseek({ content: 'An answer.' }),
+    'data: [DONE]\n\n',
+  ];
+  let calls = 0;
+  const out = await runRaw(input, {
+    requestTitle: async () => {
+      calls += 1;
+      return 'Never asked';
+    },
+  });
+  assert.equal(calls, 0);
+  assert.equal(out, input.join(''));
+});
+
+test('a signature in a frame of its own: the reasoning is titled, `reasoning_details` still add up to the text it signs', async () => {
+  // The order a client sees when a block's signature comes after its text
+  const text1 = 'I’m checking the halving schedule.\n\n';
+  const text2 = 'I’m comparing supply caps.';
+  const out = await runRaw(
+    [
+      orFrame({ reasoning: text1, reasoning_details: [{ type: 'reasoning.text', text: text1, format: 'anthropic-claude-v1', index: 0 }] }),
+      orFrame({ reasoning: text2, reasoning_details: [{ type: 'reasoning.text', text: text2, format: 'anthropic-claude-v1', index: 0 }] }),
+      orFrame({ reasoning: '', reasoning_details: [{ type: 'reasoning.text', text: '', signature: OR_SIGNATURE, format: 'anthropic-claude-v1', index: 0 }] }),
+      orFrame({ content: 'Answer.' }),
+    ],
+    { requestTitle: async (p) => (p.startsWith('I’m checking') ? 'Checking the halving' : 'Comparing supply caps') },
+  );
+  assert.equal(reasoningOf(out), `**Checking the halving**\n\n${text1}**Comparing supply caps**\n\n${text2}`);
+  // What a client would replay for block 0: Claude's own text and signature
+  const block = detailsOf(out).filter((d) => d.index === 0);
+  assert.equal(block.map((d) => d.text).join(''), text1 + text2);
+  assert.equal(block.filter((d) => d.signature).map((d) => d.signature).join(), OR_SIGNATURE);
+});
+
+test('CRLF frames, split anywhere: each paragraph goes out titled as soon as its title is in, not at the end', async () => {
+  let out = '';
+  const stage = new ReasoningTitleStage({
+    requestTitle: async () => 'Checking the totals',
+    breaker: createTitleBreaker(),
+    timeoutMs: 200,
+    acceptsModel: isOpenRouterClaudeModel,
+    emit: (buf) => {
+      out += buf.toString('utf8');
+    },
+  });
+  const crlf = (frame) => frame.replace(/\n\n$/, '\r\n\r\n');
+  const stream = crlf(orFrame({ reasoning: 'I’m checking the totals.\n\n' })) + ': OPENROUTER PROCESSING\r\n\r\n' + crlf(orFrame({ content: 'Done.' }));
+  // Split inside the CRLF pairs, one character at a time around them
+  const cuts = [];
+  for (let i = 0; i < stream.length; i += 1) if (stream[i] === '\r' || stream[i] === '\n') cuts.push(i + 1);
+  let last = 0;
+  for (const cut of cuts) {
+    stage.push(Buffer.from(stream.slice(last, cut)));
+    last = cut;
+  }
+  stage.push(Buffer.from(stream.slice(last)));
+  await new Promise((r) => setImmediate(r));
+  assert.match(out, /\*\*Checking the totals\*\*/, 'titled before the stream ends');
+  assert.ok(out.includes('Done.'), 'the answer is not held to the end');
+  await stage.finish();
+  assert.equal(reasoningOf(out), '**Checking the totals**\n\nI’m checking the totals.\n\n');
+  assert.equal(contentOf(out), 'Done.');
+  assert.ok(out.includes(': OPENROUTER PROCESSING\r\n\r\n'), 'the keepalive goes out as it came');
+});
+
+test('a `data:` line without the space is read as one, and so is text with a raw U+2028 in it', async () => {
+  const frame = orFrame({ reasoning: 'Weighing the options.\n\n' }).replace(/^data: /, 'data:');
+  const out = await runRaw([frame], { requestTitle: async () => 'Weighing options' });
+  assert.equal(reasoningOf(out), '**Weighing options**\n\nWeighing the options.\n\n');
+  // JSON.stringify leaves U+2028 raw, and it is a line terminator to a regex
+  const separated = 'One line\u2028the next.\n\n';
+  const out2 = await runRaw([orFrame({ reasoning: separated })], { requestTitle: async () => 'Reading lines' });
+  assert.equal(reasoningOf(out2), `**Reading lines**\n\n${separated}`);
+});
+
+test('a frame that never ends is not held past MAX_FRAME_CHARS: it passes through untitled', async () => {
+  let out = '';
+  let calls = 0;
+  const stage = new ReasoningTitleStage({
+    requestTitle: async () => {
+      calls += 1;
+      return 'Never asked';
+    },
+    breaker: createTitleBreaker(),
+    acceptsModel: isOpenRouterClaudeModel,
+    emit: (buf) => {
+      out += buf.toString('utf8');
+    },
+  });
+  stage.push(Buffer.from(orFrame({ reasoning: 'Held paragraph' })));
+  const endless = 'data: ' + 'x'.repeat(MAX_FRAME_CHARS);
+  stage.push(Buffer.from(endless.slice(0, MAX_FRAME_CHARS / 2)));
+  assert.ok(!out.includes('x'.repeat(10)), 'held while under the bound');
+  stage.push(Buffer.from(endless.slice(MAX_FRAME_CHARS / 2)));
+  assert.ok(out.endsWith(endless), 'out at once past the bound');
+  assert.match(reasoningOf(out.slice(0, out.indexOf(endless))), /^\*\*Held paragraph\*\*\n\nHeld paragraph$/, 'what was held goes out first, with the fallback');
+  stage.push(Buffer.from('more\n\n'));
+  assert.ok(out.endsWith('more\n\n'), 'and later bytes pass straight through');
+  await stage.finish();
+  assert.equal(calls, 0);
+});
+
+test('every title starts a line of its own after a blank one, where the web app reads it', async () => {
+  // Two blocks with no blank line between them, and a paragraph that opens with spaces
+  const block = (text, index) =>
+    orFrame({ reasoning: text, reasoning_details: [{ type: 'reasoning.text', text, format: 'anthropic-claude-v1', index }] });
+  const out = await runRaw([block('First block', 0), block('Second block', 1), block('\n\n   Indented start.\n\n  Spaced.', 2)], {
+    requestTitle: async (p) => ({ Fi: 'One', Se: 'Two', In: 'Three', Sp: 'Four' })[p.slice(0, 2)],
+  });
+  const reasoning = reasoningOf(out);
+  assert.equal(
+    reasoning,
+    '**One**\n\nFirst block\n\n**Two**\n\nSecond block\n\n**Three**\n\nIndented start.\n\n**Four**\n\nSpaced.',
+  );
+  assert.deepEqual(webAppTitles(reasoning), ['One', 'Two', 'Three', 'Four']);
+  // `reasoning_details` are untouched: each block's own text, under its own index
+  assert.deepEqual(
+    detailsOf(out).map((d) => [d.index, d.text]),
+    [
+      [0, 'First block'],
+      [1, 'Second block'],
+      [2, '\n\n   Indented start.\n\n  Spaced.'],
+    ],
+  );
+});
+
+test('a frame for another choice than the first passes through as it came', async () => {
+  const second = `data: ${JSON.stringify({ ...OR_ENVELOPE, choices: [{ index: 1, delta: { reasoning: 'Other choice.\n\n' }, finish_reason: null }] })}\n\n`;
+  let calls = 0;
+  const out = await runRaw([second], {
+    requestTitle: async () => {
+      calls += 1;
+      return 'Never asked';
+    },
+  });
+  assert.equal(out, second);
+  assert.equal(calls, 0);
 });

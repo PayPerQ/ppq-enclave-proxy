@@ -2749,6 +2749,10 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
           breaker: reasoningTitleBreaker,
           onTitle: (outcome) => counters.reasoningTitle(outcome),
           emit: (buf) => forwardTranslated(buf),
+          // OpenRouter may serve another model than the one asked for (the
+          // caller's `models` / fallbacks): only frames it says Claude served
+          // are titled, so no other model's reasoning reaches the title model
+          acceptsModel: translator ? null : isOpenRouterClaudeModel,
         })
       : null;
   // What the upstream's bytes are once translated. The stages below (mirror,

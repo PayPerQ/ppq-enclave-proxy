@@ -273,12 +273,13 @@ const OR_SIGNATURE = 'U0lHTkFUVVJFLU9QRU5ST1VURVI=';
 /**
  * Fake OpenRouter for a Claude chat served there: two thinking blocks with the
  * search's citations between them, then the answer. A gpt-4o-mini request is
- * a title call; `failing` makes those a 503
+ * a title call; `failing` makes those a 503. `servedModel` names another model
+ * on every frame, as when OpenRouter falls back to one
  */
 function fakeOpenRouterServingClaude({ key, cert }) {
   const chats = [];
   const titles = [];
-  const state = { failing: false };
+  const state = { failing: false, servedModel: null };
   const server = https.createServer({ key, cert }, async (req, res) => {
     const body = await readJson(req);
     if (body.model === 'openai/gpt-4o-mini') {
@@ -289,7 +290,7 @@ function fakeOpenRouterServingClaude({ key, cert }) {
       return res.end(JSON.stringify({ choices: [{ index: 0, message: { role: 'assistant', content: text.includes('search') ? 'Searching for this year’s changes' : 'Weighing monetary policy' } }] }));
     }
     chats.push(body);
-    const envelope = { id: 'gen-or-1', object: 'chat.completion.chunk', created: 1, model: body.model, provider: 'Google' };
+    const envelope = { id: 'gen-or-1', object: 'chat.completion.chunk', created: 1, model: state.servedModel ?? body.model, provider: 'Google' };
     const frame = (delta, finish = null, extra = {}) =>
       `data: ${JSON.stringify({ ...envelope, choices: [{ index: 0, delta: { role: 'assistant', content: '', ...delta }, finish_reason: finish }], ...extra })}\n\n`;
     res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -380,6 +381,10 @@ test('Claude with a web search, served by OpenRouter: titled for a caller that a
   for (const f of frames(titled.text).filter((x) => x.choices?.length > 0)) {
     assert.equal(f.model, 'anthropic/claude-sonnet-5.5');
   }
+  // `reasoning_details` reach the client as OpenRouter sent them: Claude's
+  // own text and its signature, so a replay still verifies
+  const details = frames(titled.text).flatMap((f) => f.choices?.[0]?.delta?.reasoning_details ?? []);
+  assert.deepEqual(details, [{ type: 'reasoning.text', text: OR_PARA_1, signature: OR_SIGNATURE, format: 'anthropic-claude-v1', index: 0 }]);
   const settle = await waitFor(() => hp.settles.find((s) => s.request_id === 'req-or-titled'), `the settle\n${logs}`);
   assert.equal(settle.output_tokens, 777, 'billed from OpenRouter’s usage frame, never a title');
 
@@ -416,4 +421,13 @@ test('Claude with a web search, served by OpenRouter: titled for a caller that a
   );
   assert.equal(optedOut.status, 200, logs);
   assert.equal(or.titles.length, titleCalls, 'no title call for a caller that opted out');
+
+  // 6. Claude asked for, another model served (an OpenRouter fallback): its
+  // reasoning never reaches the title model, and goes out as it came
+  or.state.servedModel = 'deepseek/deepseek-r1';
+  const fellBack = await chat(inboundPort, body, 'req-or-fallback-model', { 'x-ppq-reasoning-titles': '1' }, t.signal);
+  or.state.servedModel = null;
+  assert.equal(fellBack.status, 200, logs);
+  assert.equal(reasoningOf(fellBack.text), OR_PARA_1 + OR_PARA_2);
+  assert.equal(or.titles.length, titleCalls, 'no title call for a model that is not Claude');
 });

@@ -925,8 +925,11 @@ caller sent `x-ppq-reasoning-titles: 1` and did not opt out of reasoning
 (`include_reasoning: false`, `reasoning.exclude`), served either by a direct
 Anthropic-wire candidate (Anthropic or Respan) or by OpenRouter
 (`anthropic/claude-*`). OpenRouter serves every Claude request with a web
-search, because a direct candidate would drop the search tool. The web app
-sends the header for Claude models only. An API caller who does not send it
+search, because a direct candidate would drop the search tool. On OpenRouter
+the model that served each frame is checked too: OpenRouter may fall back to
+another model than the one asked for, and a frame it says another model
+served is never read, so no other model's reasoning reaches the title model.
+The web app sends the header for Claude models only. An API caller who does not send it
 gets Claude's text unchanged, and nothing is sent anywhere else.
 
 **What is read.** Each paragraph of Claude's reasoning summary, up to 1,200
@@ -941,7 +944,10 @@ PayPerQ's own OpenRouter key: the caller is never billed for a title, and the
 output counter that bills an aborted stream never sees one.
 
 **What comes back.** A title of a few words, inserted as a `**Title**` line in
-front of its paragraph in the relayed reasoning. When the title model fails or
+front of its paragraph in the relayed reasoning (`delta.reasoning`, the text
+the web app shows). `reasoning_details` are relayed as they came: Claude's own
+text, and on OpenRouter its signature, so a client that replays them still
+sends what Claude signed. When the title model fails or
 does not answer within 2 s, the title is the paragraph's own opening words
 instead. After one failure the rest of that answer uses its opening words,
 and a per-worker breaker stops asking for a minute after three failures in a
