@@ -35,7 +35,7 @@ either.
   **Enclave release** workflow does all of that now (see `OPERATIONS.md`,
   "Releasing an image").
 - Do not run or dispatch the Enclave release, cutover or fleet refresh
-  workflows. A maintainer starts and approves releases.
+  workflows. A maintainer starts releases.
 
 ## Before opening a pull request
 

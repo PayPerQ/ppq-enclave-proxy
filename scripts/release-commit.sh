@@ -4,7 +4,7 @@
 # workflow for the pre-accept, the withdraw and the publish; nothing else.
 #
 # Why straight to main and not a pull request: these edits are mechanical, a
-# maintainer approved the release that makes them, a pull request opened
+# maintainer started the release that makes them, a pull request opened
 # with the workflow token never runs checks, and waiting for someone to merge
 # one is the step this replaces.
 #

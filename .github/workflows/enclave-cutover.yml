@@ -1,20 +1,21 @@
 name: Enclave release
 
 # Releases the latest enclave build: pre-accept, swap, re-pin, then (in
-# enclave-fleet-refresh.yml) roll the fleet and publish. One manual run, one
-# approval, no pull requests:
+# enclave-fleet-refresh.yml) roll the fleet and publish. One manual run, no
+# approval step, no pull requests:
 #
-#   plan     no approval, no AWS. Finds the newest commit on main that changes
-#            enclave code and its successful build, and shows the history
-#            entry the release will write, flagging a missing or invalid note
-#            (that PR gets its title instead). With dry_run it stops here.
-#   cutover  gated on `production-enclave`. Copies the build's image to a
-#            path no build writes and measures the copy (scripts/host-eif.sh),
-#            lists its PCR0 in accepted_pcr0 (committed to main by
-#            scripts/release-commit.sh), waits for live proof that clients
-#            are served that list, then swaps to the copy, verifies,
-#            smoke-tests and re-pins as before, records the release identity
-#            and dispatches the fleet refresh. If it fails or is cancelled
+#   plan     no environment, no AWS. Finds the newest commit on main that
+#            changes enclave code and its successful build, and shows the
+#            history entry the release will write, flagging a missing or
+#            invalid note (that PR gets its title instead). With dry_run it
+#            stops here.
+#   cutover  runs in `production-enclave` (main only) right after the plan.
+#            Copies the build's image to a path no build writes and measures
+#            the copy (scripts/host-eif.sh), lists its PCR0 in accepted_pcr0
+#            (committed to main by scripts/release-commit.sh), waits for
+#            live proof that clients are served that list, then swaps to the
+#            copy, verifies, smoke-tests and re-pins as before, records the
+#            release identity and dispatches the fleet refresh. If it fails or is cancelled
 #            before the swap, it withdraws a pre-accept it made itself.
 #   publish  the fleet refresh's last job: makes the measurement `current`,
 #            prunes the outgoing one, turns release-notes/pending/ into the
@@ -34,7 +35,9 @@ name: Enclave release
 # every merge would mean routine merges silently degrading privacy for hours,
 # potentially overnight with nobody watching.
 #
-# So the cutover is manual and gated on the `production-enclave` environment.
+# So the cutover is manual: starting this workflow is the decision, and only
+# someone with write access to the repository can make it (GitHub lets no one
+# else start or re-run a workflow).
 # The frontend now accepts a PREVIOUS PCR0 alongside the current one during a
 # rollover (accepted_pcr0 in attestation/published-pcr.json, which this
 # workflow lists the incoming measurement in before the swap); the reference
@@ -96,9 +99,9 @@ env:
   VERCEL_PROJECT: prj_okP7wMOuvNYiJvbyYBH7bdVgceWx
 
 jobs:
-  # What would be released, before anyone approves anything. No environment,
-  # so no approval and no environment secrets; no AWS. Its summary is the
-  # preview the approver reads before clicking Approve on the cutover job.
+  # What would be released. No environment, so no environment secrets; no
+  # AWS. Its summary is the release preview; a dry run stops after it, so a
+  # maintainer can read it before anything changes.
   plan:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -185,12 +188,15 @@ jobs:
     # The wait for clients is bounded at 20 minutes; the swap's retries and
     # the rest fit in the remainder.
     timeout-minutes: 60
-    # Configured 2026-09-02: required reviewer + a deployment branch policy
-    # restricting this environment to `main`. The branch policy is the load
-    # bearing half — workflow_dispatch runs from ANY branch, so without it
+    # A deployment branch policy restricts this environment to `main`. It is
+    # load bearing: workflow_dispatch runs from ANY branch, so without it
     # anyone with push access could run an edited copy of this file and read
     # the environment's secrets. ENCLAVE_SMOKE_CREDIT_ID and VERCEL_TOKEN are
     # environment-scoped for that reason; repo-scoped secrets get no such gate.
+    #
+    # The environment has no required reviewer: starting the run is the
+    # decision, and GitHub already limits that to people with write access,
+    # so a second click added nothing.
     environment: production-enclave
     permissions:
       # To commit the pre-accept (or its withdrawal) to main.
@@ -200,8 +206,8 @@ jobs:
       # entirely on the box; this checkout is the runner's copy, not what gets
       # measured or swapped.
       # Every input below is interpolated into a remote shell command over SSM.
-      # Only maintainers can dispatch this workflow, but a typo should fail
-      # here, not as a half-formed command on the production host.
+      # Only people with write access can dispatch this workflow, but a typo
+      # should fail here, not as a half-formed command on the production host.
       - name: Validate inputs
         env:
           PCR0: ${{ needs.plan.outputs.pcr0 }}
@@ -216,9 +222,9 @@ jobs:
           [[ "$WORKERS" =~ ^[0-9]{1,2}$ ]] && [ "$WORKERS" -ge 1 ] && [ "$WORKERS" -le 64 ] || { echo "::error::workers must be an integer 1..64"; exit 1; }
           echo "inputs ok: pcr0=${PCR0:0:8} cpus=$CPUS memory_mib=$MEM workers=$WORKERS"
 
-      # main as it is now, not the commit the run was started at: an approval
-      # can wait hours, and a re-run reuses the original commit, so a record
-      # read from that copy can be stale (a pre-accept an earlier attempt
+      # main as it is now, not the commit the run was started at: a re-run
+      # reuses the original commit, possibly hours later, so a record read
+      # from that copy can be stale (a pre-accept an earlier attempt
       # already made looks missing). The environment's branch policy still
       # pins the run itself to main.
       - name: Check out main
@@ -236,13 +242,13 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
 
       # Copy the built image to /var/lib/ppq-enclave/eif/<pcr0>.eif, measure
-      # the copy, and keep it only if it is the approved measurement. The
-      # build path is rewritten in place by every build and the build
+      # the copy, and keep it only if it is the measurement the plan chose.
+      # The build path is rewritten in place by every build and the build
       # workflow has its own concurrency group, so a merge during this run
       # could replace it; the swap below runs the copy instead (and
       # re-measures it first). Done before the pre-accept, so a mismatch
       # changes nothing at all. scripts/host-eif.sh says more.
-      - name: Stage the approved image on the host
+      - name: Stage the planned image on the host
         env:
           PCR0: ${{ needs.plan.outputs.pcr0 }}
         run: |
@@ -257,13 +263,13 @@ jobs:
             --query '{s:Status,o:StandardOutputContent,e:StandardErrorContent}' --output json > stage.json
           jq -r '.o, .e' stage.json
           if [ "$(jq -r .s stage.json)" != Success ]; then
-            echo "::error::the image on the host is not the approved build ${PCR0:0:8} (a later build replaced it?). Nothing was changed. Rebuild and run the release again."
+            echo "::error::the image on the host is not the planned build ${PCR0:0:8} (a later build replaced it?). Nothing was changed. Rebuild and run the release again."
             exit 1
           fi
 
       # The pre-accept, which used to be its own pull request. It is a
-      # mechanical one-line change to the record, made only after a maintainer
-      # approved this job, and committed straight to main (see
+      # mechanical one-line change to the record, made only in a release a
+      # maintainer started, and committed straight to main (see
       # scripts/release-commit.sh for why and how it still passes the
       # release-note and record checks). A re-run finds it already listed.
       #
