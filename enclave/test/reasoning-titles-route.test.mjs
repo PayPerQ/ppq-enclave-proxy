@@ -1,7 +1,7 @@
 // End to end through the real server: a Claude chat answered by a direct
 // Anthropic candidate reaches the client with its reasoning, and a caller that
 // sends `x-ppq-reasoning-titles: 1` gets each paragraph behind a title from
-// gpt-4o-mini over the OpenRouter tunnel, or the paragraph's opening words
+// Claude Haiku 5.5 over the OpenRouter tunnel, or the paragraph's opening words
 // when OpenRouter fails or Claude's answer fails mid-thought. The settle bills
 // Claude's usage frame, never a title.
 import { test } from 'node:test';
@@ -204,7 +204,7 @@ test('Claude reasoning reaches the client, titled for a caller that asks', { ski
   assert.equal(or.seen.length, 0, 'no title call without the header');
   assert.ok(!plain.text.includes('U0lHTkFUVVJFLVZBTFVF'), 'the signature never reaches the client');
 
-  // 2. With the header: each paragraph behind its gpt-4o-mini title
+  // 2. With the header: each paragraph behind its Claude Haiku 5.5 title
   const titled = await chat(inboundPort, body, 'req-titled', { 'x-ppq-reasoning-titles': '1' }, t.signal);
   assert.equal(titled.status, 200, logs);
   assert.equal(
@@ -216,7 +216,8 @@ test('Claude reasoning reaches the client, titled for a caller that asks', { ski
   for (const call of or.seen) {
     assert.equal(call.path, '/api/v1/chat/completions');
     assert.equal(call.auth, 'Bearer or-test-key', 'PayPerQ’s own OpenRouter key');
-    assert.equal(call.body.model, 'openai/gpt-4o-mini');
+    assert.equal(call.body.model, 'anthropic/claude-haiku-5.5');
+    assert.deepEqual(call.body.reasoning, { enabled: false }, 'Haiku answers without thinking');
     assert.deepEqual(call.body.provider, { zdr: true });
   }
   // Every client frame still carries the public slug
@@ -272,7 +273,7 @@ const OR_SIGNATURE = 'U0lHTkFUVVJFLU9QRU5ST1VURVI=';
 
 /**
  * Fake OpenRouter for a Claude chat served there: two thinking blocks with the
- * search's citations between them, then the answer. A gpt-4o-mini request is
+ * search's citations between them, then the answer. A Claude Haiku 5.5 request is
  * a title call; `failing` makes those a 503. `servedModel` names another model
  * on every frame, as when OpenRouter falls back to one
  */
@@ -282,7 +283,7 @@ function fakeOpenRouterServingClaude({ key, cert }) {
   const state = { failing: false, servedModel: null };
   const server = https.createServer({ key, cert }, async (req, res) => {
     const body = await readJson(req);
-    if (body.model === 'openai/gpt-4o-mini') {
+    if (body.model === 'anthropic/claude-haiku-5.5') {
       titles.push(body);
       if (state.failing) { res.writeHead(503, { 'content-type': 'application/json' }); return res.end('{"error":{"message":"down"}}'); }
       const text = String(body.messages?.[1]?.content ?? '');

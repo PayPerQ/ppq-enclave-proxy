@@ -9,8 +9,8 @@
  * the titles in the text. Claude's summary has none: it is plain first-person
  * paragraphs, one per step (probed 2026-12-10 on Sonnet 5.5 and Opus 5.5
  * through Respan). This stage gives each paragraph the same `**Title**` line,
- * written by gpt-4o-mini, so Claude's steps read like the others' and the app
- * needs no Claude-specific parsing.
+ * written by Claude Haiku 5.5, so Claude's steps read like the others' and the
+ * app needs no Claude-specific parsing.
  *
  * WHERE
  * -----
@@ -44,8 +44,8 @@
  * words of the paragraph (fallbackTitle): the step list always shows
  * something. After one failure the rest of the response uses the fallback
  * without asking, and a worker-wide breaker stops asking for a minute after
- * BREAKER_THRESHOLD failures in a row, so an OpenAI outage costs each reply at
- * most one timeout.
+ * BREAKER_THRESHOLD failures in a row, so an outage of the title model costs
+ * each reply at most one timeout.
  *
  * PayPerQ pays for the title calls (the enclave's own OpenRouter key, never
  * the caller's credit). They are bounded per response (MAX_TITLED_PARAGRAPHS,
@@ -58,8 +58,14 @@ import { StringDecoder } from 'node:string_decoder';
 /** The request header that asks for titles. Value `1` (or `true`). */
 export const REASONING_TITLES_HEADER = 'x-ppq-reasoning-titles';
 
-/** The model that writes the titles. The same one that writes conversation titles. */
-export const REASONING_TITLE_MODEL = 'openai/gpt-4o-mini';
+/**
+ * The model that writes the titles. Anthropic's own small model, so Claude's
+ * reasoning is read by no other lab's model (it was `openai/gpt-4o-mini`
+ * until 2026-12-14). It also costs less: $0.10 per million input tokens and
+ * $0.50 per million output tokens on OpenRouter, against gpt-4o-mini's $0.15
+ * and $0.60.
+ */
+export const REASONING_TITLE_MODEL = 'anthropic/claude-haiku-5.5';
 
 /** Output ceiling for one title. Six words fit in well under this. */
 export const TITLE_MAX_TOKENS = 20;
@@ -185,10 +191,15 @@ export function buildTitleRequest(paragraph) {
       { role: 'user', content: String(paragraph).slice(0, TITLE_INPUT_CHARS) },
     ],
     max_tokens: TITLE_MAX_TOKENS,
-    temperature: 0.2,
+    // Haiku 5.5 thinks by default when a request does not say otherwise, and
+    // its thinking would spend the whole TITLE_MAX_TOKENS and the deadline.
+    // OpenRouter turns this into Anthropic's `thinking: {type: "disabled"}`.
+    // No `temperature`: Haiku 5.5 rejects any value but its default.
+    reasoning: { enabled: false },
     stream: false,
     // Never less private than the Claude request it titles: only endpoints
-    // that retain nothing (gpt-4o-mini has them on OpenAI and Azure).
+    // that retain nothing (Haiku 5.5 has them on Google Vertex and Amazon
+    // Bedrock).
     provider: { zdr: true },
   };
 }
