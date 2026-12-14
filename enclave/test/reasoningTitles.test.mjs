@@ -695,3 +695,31 @@ test('a frame for another choice than the first passes through as it came', asyn
   assert.equal(out, second);
   assert.equal(calls, 0);
 });
+
+test('a frame ended by CRs only, last in the stream, is still read and titled at the end', async () => {
+  // Its last CR is the stream's last byte: held during push, as it might have
+  // been half of a CRLF
+  const crOnly = orFrame({ reasoning: 'Checking the totals.\n\n' }).replace(/\n\n$/, '\r\r');
+  const out = await runRaw([crOnly], { requestTitle: async () => 'Checking the totals' });
+  assert.equal(reasoningOf(out), '**Checking the totals**\n\nChecking the totals.\n\n');
+  // A frame that never ended still goes out as it came
+  const partial = 'data: {"partial';
+  const out2 = await runRaw([orFrame({ content: 'Done.' }), partial], { requestTitle: async () => 'Never asked' });
+  assert.ok(out2.endsWith(partial));
+});
+
+test('reasoning that passes through beside text still counts: the next title starts on a line of its own', async () => {
+  const asked = [];
+  const mixed = orFrame({ content: 'Hello', reasoning: 'Thinking.' });
+  const out = await runRaw([mixed, orFrame({ reasoning: 'Next step.\n\n' })], {
+    requestTitle: async (p) => {
+      asked.push(p);
+      return 'Taking the next step';
+    },
+  });
+  assert.deepEqual(asked, ['Next step.\n\n'], 'the passed-through reasoning is never sent for a title');
+  assert.ok(out.startsWith(mixed), 'the mixed frame goes out as it came');
+  const reasoning = reasoningOf(out);
+  assert.equal(reasoning, 'Thinking.\n\n**Taking the next step**\n\nNext step.\n\n');
+  assert.deepEqual(webAppTitles(reasoning), ['Taking the next step']);
+});

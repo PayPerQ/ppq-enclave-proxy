@@ -322,14 +322,43 @@ function isCommentFrame(frame) {
  * The end of the first whole frame in `buf` (the index after its blank line),
  * or -1. The search starts at `from`: what is before it was searched already.
  * A CR at the very end may be the first half of a CRLF still on its way: that
- * frame waits for the next bytes
+ * frame waits for the next bytes, unless the stream is over (`atEnd`), when
+ * that CR is a line ending of its own
  */
-function frameEnd(buf, from) {
+function frameEnd(buf, from, atEnd) {
   FRAME_END.lastIndex = from;
   const m = FRAME_END.exec(buf);
   if (!m) return -1;
   const end = m.index + m[0].length;
-  return end === buf.length && buf.endsWith('\r') ? -1 : end;
+  return !atEnd && end === buf.length && buf.endsWith('\r') ? -1 : end;
+}
+
+/** A frame's one `data:` line as JSON, or null (no `data:` line, a second line, or not JSON) */
+function parseDataFrame(frame) {
+  const line = frame.trim();
+  const field = /^data: ?/.exec(line);
+  if (!field) return null;
+  try {
+    return JSON.parse(line.slice(field[0].length));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The reasoning text the web app reads from a frame, whatever the stage made
+ * of it: the first choice's `reasoning` when not empty, else the text of its
+ * `reasoning_details`, else its `reasoning_content` (the web app's
+ * reasoningStream.ts extractReasoningFromDelta)
+ */
+function clientReasoningOf(frame) {
+  if (!frame.includes('"reasoning')) return '';
+  const delta = parseDataFrame(frame)?.choices?.[0]?.delta;
+  if (typeof delta?.reasoning === 'string' && delta.reasoning.length > 0) return delta.reasoning;
+  if (Array.isArray(delta?.reasoning_details)) {
+    return delta.reasoning_details.map((d) => (typeof d?.text === 'string' ? d.text : '')).join('');
+  }
+  return typeof delta?.reasoning_content === 'string' ? delta.reasoning_content : '';
 }
 
 /** What must go before a title so it starts a line of its own after a blank one */
@@ -403,25 +432,35 @@ export class ReasoningTitleStage {
     }
     // A frame's blank line may straddle two pushes: up to 3 characters of it
     // were already here
-    let from = Math.max(0, this.lineBuf.length - 3);
+    const from = Math.max(0, this.lineBuf.length - 3);
     this.lineBuf += this.decoder.write(buf);
+    this._takeFrames(from, false);
+    // No frame end in sight: not a stream the stage understands. Everything
+    // goes through untitled from here, rather than piling up
+    if (this.lineBuf.length > MAX_FRAME_CHARS) this.abort();
+  }
+
+  /** Hands every whole frame in the buffer to `_onFrame`, in order */
+  _takeFrames(from, atEnd) {
     let end;
-    while ((end = frameEnd(this.lineBuf, from)) !== -1) {
+    while ((end = frameEnd(this.lineBuf, from, atEnd)) !== -1) {
       const frame = this.lineBuf.slice(0, end);
       this.lineBuf = this.lineBuf.slice(end);
       from = 0;
       this._onFrame(frame);
     }
-    // No frame end in sight: not a stream the stage understands. Everything
-    // goes through untitled from here, rather than piling up
-    if (this.lineBuf.length > MAX_FRAME_CHARS) this.abort();
   }
 
   /** Resolves once every held paragraph and frame is out */
   finish() {
     if (!this.finished) {
       this.finished = true;
-      const rest = this.lineBuf + this.decoder.end();
+      this.lineBuf += this.decoder.end();
+      // A frame held back for a CR that might have been half of a CRLF is
+      // whole now: the stream is over. What is left after it never ended,
+      // and goes out as it came
+      if (!this.bypass) this._takeFrames(0, true);
+      const rest = this.lineBuf;
       this.lineBuf = '';
       this._closeParagraph();
       if (rest !== '') this._enqueue({ text: rest });
@@ -481,15 +520,8 @@ export class ReasoningTitleStage {
     if (!frame.includes('"reasoning"')) return null;
     // A second line (another field, or more data) fails the parse: such a
     // frame goes out as it came
-    const line = frame.trim();
-    const field = /^data: ?/.exec(line);
-    if (!field) return null;
-    let parsed;
-    try {
-      parsed = JSON.parse(line.slice(field[0].length));
-    } catch {
-      return null;
-    }
+    const parsed = parseDataFrame(frame);
+    if (parsed === null) return null;
     if (this.acceptsModel && !this.acceptsModel(parsed?.model)) return null;
     const choice = Array.isArray(parsed?.choices) && parsed.choices.length === 1 ? parsed.choices[0] : null;
     if (choice?.index !== undefined && choice?.index !== 0) return null;
@@ -518,6 +550,11 @@ export class ReasoningTitleStage {
       // [DONE]) ends the thinking: the paragraph in hand closes first.
       this._closeParagraph();
       this._enqueue({ text: frame });
+      // Reasoning that goes out in such a frame (one with text beside it) is
+      // never sent for a title, but the web app reads it: the next title has
+      // to start after it, on a line of its own
+      const passed = clientReasoningOf(frame);
+      if (passed !== '') this._putOut(passed);
       return;
     }
     // A later thinking block has its own `reasoning_details` index: what the
