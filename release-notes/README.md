@@ -61,7 +61,7 @@ privacy: changes
 |---|---|
 | `heading` | One line saying what changed, as it should read in the entry's title. Start lowercase unless it begins with a name or code (`GPT turns on…`, `ElevenLabs speech: …`). No PR number (added for you) and no final period |
 | `backend` | `none`, or one sentence about the horse-power side: `Backend counterpart: PayPerQ/horse-power#1513.` when there is a matching change, `Backend prerequisite: …` when it must ship first. Not printed on its own; it goes in the entry's "Built on" line |
-| `privacy` | `changes` if the change affects what leaves the enclave or who receives it (a new field in a settle, trace or authorize call, a new provider or moderator), otherwise `no change`. Not printed; it makes the release preview flag your note for the approver |
+| `privacy` | `changes` if the change affects what leaves the enclave or who receives it (a new field in a settle, trace or authorize call, a new provider or moderator), otherwise `no change`. Not printed; it makes the release preview flag your note for the maintainer who releases |
 | bullets | Everything after the second `---`: the lines exactly as they should appear in the entry. Each starts with `- `; sub-bullets with `  - ` |
 
 ## Style

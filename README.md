@@ -369,15 +369,15 @@ described in [OPERATIONS.md](OPERATIONS.md).
 ## Rotation: how a new image reaches production
 
 Every change to the enclave is a new measurement, so shipping is a trust event
-and is done by CI, in the open, in this order. A maintainer starts one run of
-**Enclave release** (`enclave-cutover.yml`) and approves it; the rest follows
-on its own:
+and is done by CI, in the open, in this order. Someone with write access to
+this repository starts one run of **Enclave release** (`enclave-cutover.yml`);
+the rest follows on its own, with no approval step:
 
 | Step | What it does |
 |---|---|
 | `enclave-build.yml` | Reproducible build; emits `PCR.json` and a Sigstore attestation over it. Runs on every push to `main` that touches a measured path. Each such pull request carries a release note in `release-notes/pending/`, enforced by the Claude Code hook in `.claude/settings.json` and the `release-note` check ([format](release-notes/README.md)) |
-| Enclave release: *plan* | No approval, no AWS. Picks the build of the newest measured commit on `main` (and refuses while it is still building or failed), validates the pending notes and shows the history entry the release will write. A dry run stops here |
-| Enclave release: *pre-accept* | After approval on the `production-enclave` environment, adds the incoming `PCR0` to `accepted_pcr0` **alongside** the current one and waits until clients are served that list, so a client that honours it keeps accepting the enclave through the swap. Withdrawn again if the run stops before the swap |
+| Enclave release: *plan* | No AWS. Picks the build of the newest measured commit on `main` (and refuses while it is still building or failed), validates the pending notes and shows the history entry the release will write. A dry run stops here |
+| Enclave release: *pre-accept* | In the `production-enclave` environment (runs from `main` only), adds the incoming `PCR0` to `accepted_pcr0` **alongside** the current one and waits until clients are served that list, so a client that honours it keeps accepting the enclave through the swap. Withdrawn again if the run stops before the swap |
 | Enclave release: *cutover* | Adds the new `PCR0` to the KMS allow-list, swaps the running enclave on the build host, delivers Bedrock credentials, verifies the measurement, prunes KMS to {running, previous}, smoke-tests, re-pins the web app's fallback, then dispatches the fleet refresh |
 | `enclave-fleet-refresh.yml` | Refuses if the EIF on disk differs from the running enclave; otherwise bakes an AMI from the build host, points the launch template at it, rolls the autoscaling group |
 | Fleet refresh: *publish* | Makes the new measurement `current`, prunes the outgoing one from `accepted_pcr0`, and turns the release notes into the `attestation/PUBLISHED_PCR.md` entry, deleting the notes it used |
@@ -388,7 +388,7 @@ prune is part of the release, not housekeeping.
 
 The record changes (pre-accept, withdraw, publish) are commits to `main` by
 `github-actions[bot]` through `scripts/release-commit.sh`, made only inside a
-release a maintainer approved. Each passes the same `release-note` and record
+release a maintainer started. Each passes the same `release-note` and record
 checks a pull request gets, recorded on that commit, before it is pushed.
 
 ## Verifying the enclave

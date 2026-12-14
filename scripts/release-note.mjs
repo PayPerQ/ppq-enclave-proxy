@@ -384,8 +384,8 @@ function prOf(subject, body) {
  *
  * Every note is read as it was AT THE RELEASED COMMIT, never at `head`: an
  * edit merged after it describes code this release does not contain, and the
- * preview the approver read was made from the same commit, so what gets
- * published is what was approved.
+ * release preview was made from the same commit, so what gets published is
+ * what was previewed.
  *
  * A note belongs to the first measured pull request in the range that added
  * or edited it (else to the pull request that added it, as a mention); every
@@ -400,7 +400,7 @@ function prOf(subject, body) {
  * its released version and kept pending, so the later edit is not lost. */
 export function collectRelease({ cwd = process.cwd(), prevSource, source, head = 'HEAD', patterns }) {
   // What the release prints is the notes as they were at the released commit:
-  // that is what the preview showed and the approver approved, so a later
+  // that is what the preview showed and the maintainer released, so a later
   // change on main (an edit, a rename, a deletion) never drops or rewrites
   // it. The tree at `head` only decides what to delete: a note whose text is
   // still unchanged there, under any name, is consumed; one edited since stays
@@ -625,7 +625,7 @@ function cmdPreview(args, cwd) {
     '',
     `Source \`${r.source.slice(0, 7)}\`, PCR0 \`${r.pcr.PCR0.slice(0, 8)}\`, replacing ${r.record.current.version} (\`${r.record.current.pcr0.slice(0, 8)}\`).`,
     '',
-    ...(privacy.length ? [`**Privacy change** in ${privacy.join(', ')}: read those bullets before approving.`, ''] : []),
+    ...(privacy.length ? [`**Privacy change** in ${privacy.join(', ')}: read those bullets before releasing (a dry run shows this preview and changes nothing).`, ''] : []),
     ...(r.invalid.length
       ? [`**Invalid release note**: ${r.invalid.map((i) => `\`${i.file}\` (${i.problems.join('; ')})`).join(', ')}. It is not printed.`, '']
       : []),

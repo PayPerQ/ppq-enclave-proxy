@@ -246,16 +246,22 @@ new measurement. Releasing one is a single run:
    change: the Claude Code hook in `.claude/settings.json` blocks its
    `git push` until it does, and the `release-note` check fails a pull
    request without one. The build runs on the merge.
-2. Actions → **Enclave release** → Run workflow, on `main`. Tick `dry_run` to
-   see the entry it would write and change nothing.
-3. Read the preview in the run's summary (notes marked `privacy: changes`,
-   and pull requests whose note is missing or invalid, are flagged) and
-   approve the `production-enclave` deployment.
+2. Optionally, Actions → **Enclave release** → Run workflow, on `main`, with
+   `dry_run` ticked. It changes nothing; its summary is the preview of the
+   entry the release will write (notes marked `privacy: changes`, and pull
+   requests whose note is missing or invalid, are flagged).
+3. Actions → **Enclave release** → Run workflow, on `main`, without
+   `dry_run`. That is the release: there is no approval step. Anyone with
+   write access to the repository can start one; GitHub lets no one else
+   start or re-run a workflow.
 
-Everything after the approval is automatic: pre-accept, the wait for clients,
-cutover, fleet refresh and publish, about forty minutes. The sequence is in
-the README's [Rotation](README.md#rotation-how-a-new-image-reaches-production)
-table; the operational notes are:
+Everything after the start is automatic: plan, pre-accept, the wait for
+clients, cutover, fleet refresh and publish, about forty minutes. The
+`production-enclave` environment has no required reviewer, only its branch
+policy (`main`), which keeps a run from another branch away from its
+secrets. The sequence is in the README's
+[Rotation](README.md#rotation-how-a-new-image-reaches-production) table; the
+operational notes are:
 
 - The release **refuses to start** while the newest enclave change is still
   building or its build failed: the build host holds one image, the latest,

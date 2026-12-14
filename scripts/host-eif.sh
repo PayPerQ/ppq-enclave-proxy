@@ -5,7 +5,7 @@
 # file's contents with the command (gzip + base64, written to a temporary
 # file and run from there, so nothing it runs can read the script from
 # stdin), so the copy
-# that runs is the one on main the release was approved from, not whatever the
+# that runs is the one on main the release ran from, not whatever the
 # host's checkout last synced to.
 #
 # WHY THIS EXISTS
@@ -15,13 +15,13 @@
 # can replace that file at any moment: between the check of what was built and
 # the swap (which can be many minutes apart, across the wait for clients), or
 # while the fleet refresh takes its AMI. Swapping or baking from that path
-# could start an image nobody approved, or one clients do not accept.
+# could start an image nobody released, or one clients do not accept.
 #
 # So the swap never runs the build path. `stage` copies it once into a
 # directory no build writes, measures the COPY, and keeps it only if it is the
-# approved PCR0; the swap runs that copy, and re-measures it first. A mismatch
-# exits before run-host.sh, which is what terminates the running enclave, so
-# the service keeps running. Fleet boxes still boot the build path
+# PCR0 the release chose; the swap runs that copy, and re-measures it first. A
+# mismatch exits before run-host.sh, which is what terminates the running
+# enclave, so the service keeps running. Fleet boxes still boot the build path
 # (scripts/fleet/boot-enclave.sh), so `bake-check` makes sure that path holds
 # the running image (restoring it from the staged copy if a build replaced
 # it, after staging that newer build so its own release can still use it)
