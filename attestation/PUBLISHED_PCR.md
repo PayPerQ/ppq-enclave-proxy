@@ -8,6 +8,30 @@ Rebuild from the tagged commit with `./scripts/build-enclave.sh` and confirm you
 get the identical `PCR0`. If it matches, the running enclave is provably built
 from this source.
 
+## v0.103.0 (2026-12-14) — Claude models can be served by Venice on its chat wire, ahead of Respan, when horse-power offers the candidate (#573); Claude turns served by OpenRouter get reasoning titles too, so a web search no longer drops them (#579)
+
+- A new direct provider, `venice-claude`: `anthropic/*` models on `api.venice.ai/api/v1/chat/completions`, with the Venice tunnel and key the enclave already holds. **This adds a recipient for those requests**: Venice, which forwards them to Anthropic, would not otherwise see them. It is tried only when horse-power lists the candidate; Respan, Anthropic and OpenRouter stay behind it.
+- Bindings: the `anthropic/` family may reach `api.venice.ai` as provider `venice-claude` only, and only under a `claude-*` wire id. The uncensored `venice` provider cannot serve an `anthropic/*` request.
+- `/v1/chat/completions`: `cache_control` marks and signed `reasoning_details` entries (`anthropic-claude-v1`) are forwarded; any other reasoning echo is dropped. A request with no reasoning asked for is sent with `reasoning: { enabled: false }`. Venice's own system prompt is off and `user` is not forwarded.
+- `/v1/messages`: the body is translated to the chat wire with `cache_control` kept on system, user, tool-result and tool-definition blocks, signed `thinking` blocks sent as `reasoning_details`, and `thinking` / `output_config.effort` sent as `reasoning_effort`. The answer's thinking comes back as `thinking` blocks with their signatures, and cache reads and writes are reported in `usage`.
+- A request this wire cannot carry unchanged skips the candidate and is served by the next one: a forced `tool_choice`, `parallel_tool_calls: false`, `n` above 1, `response_format: json_object`, sampling penalties, `seed`, `logprobs`, a trailing assistant message, `safeguards`, `output_config.format`, a `context_management` edit other than keeping all thinking, `provider.zdr`, `data_collection: "deny"`, web search, and a `provider` pin on another provider.
+- The upstream's model id is rewritten to the public slug on the `model` key only, so the same string inside generated text is left alone.
+- A caller that sends `x-ppq-reasoning-titles: 1` now gets Claude's reasoning titled when OpenRouter serves the turn (`anthropic/claude-*`), not only on the anthropic and respan routes. OpenRouter serves every Claude turn with a web search, so the web app's step list lost its titles whenever search was on. **This extends an existing recipient to those turns**: each paragraph of the summary OpenRouter relays, up to 1,200 characters and with PII placeholders not restored, is sent to `openai/gpt-4o-mini` over OpenRouter on PayPerQ's key, with `provider: { zdr: true }`. Not the prompt, not the answer. Without the header, or with reasoning opted out, nothing is sent.
+- Only frames OpenRouter says a Claude model served are read: when OpenRouter falls back to another model, its reasoning is never sent to the title model and goes out as it came.
+- Titles go into `delta.reasoning` only. `reasoning_details` go out as they came, on these turns and on the direct routes alike: Claude's own text, and on OpenRouter its signature, so a replay still sends what Claude signed. Frames with anything else in them (the answer, citations, keepalives, the usage frame) pass through as they came, and titles are never billed to the caller.
+- The stage now reads every SSE line ending (CRLF and CR, not only LF) and a `data:` line without its space, puts every title on a line of its own after a blank one (where the web app reads titles), and lets a frame that never ends pass through untitled past 1,000,000 characters instead of holding it.
+- Built on v0.102.0 (`4d6da2f`) with #573 and #579. Backend counterpart of #573: PayPerQ/horse-power#1571.
+
+| | |
+|---|---|
+| PCR0 | `bdd3a4f66bc3251ce9f2044acc8dc5b1f04fc25a192078b19eaf8b1492e95f635566114a293035f2b2b73030041ff37d` |
+| PCR1 | `4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493` (unchanged) |
+| PCR2 | `6b43548fe40af2b518e4b3cbbde6ff14d86f551e2339d67ef2172e0b1294a74ca0d66072f3f7a6d5826687faf95deff4` |
+| Source | `a206745` |
+| Build | run 49299224473 |
+| Cutover | run 49300104708; fleet refresh 49304103885, Successful (14:13Z–14:30Z) |
+| Previous | `48fe7700c4ffef7896d051b9db88b9f456d8d8684a8abe09bc5d056b1fa0cc08e0b836b3f8c7aaaf639f99957fe16942` (v0.102.0) pruned |
+
 ## v0.102.0 (2026-12-11) — Claude thinking a client sends back without a signature is dropped before OpenRouter, and a failing answer counts once toward the reasoning-title breaker (#572)
 
 - On a Claude request bound for OpenRouter, Claude thinking in an assistant turn's `reasoning_details` that carries no signature (`reasoning.text`, `anthropic-claude-v1`, as the direct routes relay it since #567) is dropped before the request leaves. Anthropic cannot verify unsigned thinking blocks, so a client replaying them could fail the turn. Blocks that carry a signature, OpenRouter's own, are kept whole. Less leaves the enclave, nothing new.
