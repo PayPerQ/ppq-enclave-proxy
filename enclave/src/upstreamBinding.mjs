@@ -39,6 +39,8 @@
 // content-free error channel, because a silent refusal would be indistinguishable
 // from a provider being down.
 
+import { FIREWORKS_SPOT_ROUTER_RE } from './fireworksSpot.mjs';
+
 /** Always permitted: the terminal fallback for every model. */
 const UNIVERSAL = 'openrouter.ai';
 
@@ -260,6 +262,16 @@ export const BINDING_VIOLATION = 'upstream_not_bound_to_family';
 export const PROVIDER_BINDINGS = Object.freeze({
   openrouter: Object.freeze({ hosts: Object.freeze(['openrouter.ai']), key_ref: 'openrouter', api_style: 'openai' }),
   fireworks: Object.freeze({ hosts: Object.freeze(['api.fireworks.ai']), key_ref: 'fireworks', api_style: 'openai' }),
+  // Fireworks Spot (fireworksSpot.mjs): the Fireworks host and key, Spot
+  // router ids only. The id is what makes a request a Spot one, so a
+  // candidate under this name that addresses anything else is refused: it
+  // would be served at Standard and settled as Spot.
+  'fireworks-spot': Object.freeze({
+    hosts: Object.freeze(['api.fireworks.ai']),
+    key_ref: 'fireworks',
+    api_style: 'openai',
+    upstream_model: FIREWORKS_SPOT_ROUTER_RE,
+  }),
   // Fireworks' stack behind an Azure resource hostname (upstreams.mjs
   // FOUNDRY_HOST); a different secret, so a different binding.
   foundry: Object.freeze({

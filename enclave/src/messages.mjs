@@ -30,6 +30,7 @@ import { directResponseRewriter, ModelKeyRewriter } from './rebrand.mjs';
 import { computeSafetyIdentifier, fitThinkingBudget, mayReachOpenAi, stripFallbackRouting } from './routing.mjs';
 import { serverToolCallsOf, webSearchRequestsOf } from './cost.mjs';
 import { providerName } from './providerName.mjs';
+import { FIREWORKS_SPOT_PROVIDER, echoedModelIds } from './fireworksSpot.mjs';
 
 /** Where the client posts, and where OpenRouter serves it. */
 export const MESSAGES_PATH = '/v1/messages';
@@ -762,7 +763,9 @@ export const MESSAGES_DIALECT = Object.freeze({
   // Respan (horse-power #1462) speaks this dialect natively, as Anthropic does.
   // Claude on Venice's chat wire (horse-power #1571) rides the same
   // translation in its Claude mode.
-  directProviders: new Set(['fireworks', 'openai', 'azure', 'anthropic', 'respan', 'venice', 'abliteration', VENICE_CLAUDE_PROVIDER]),
+  // Fireworks Spot (fireworksSpot.mjs) speaks this dialect natively on the
+  // same path as Fireworks (probed 2026-12-15, router id and `service_tier`).
+  directProviders: new Set(['fireworks', FIREWORKS_SPOT_PROVIDER, 'openai', 'azure', 'anthropic', 'respan', 'venice', 'abliteration', VENICE_CLAUDE_PROVIDER]),
   // The gate and projection this dialect's direct attempt uses (the relay is
   // dialect-generic since horse-power #1156): the shared chat/messages gate
   // under its /messages rules, then the Messages allowlist projection — sent
@@ -875,5 +878,5 @@ export const MESSAGES_DIALECT = Object.freeze({
     ANTHROPIC_WIRE_PROVIDERS.has(chosen.provider) ||
     MESSAGES_CHAT_TRANSLATED_PROVIDERS.has(chosen.provider)
       ? new ModelKeyRewriter(chosen.upstreamModel, chosen.orSlug)
-      : directResponseRewriter(chosen.upstreamModel, chosen.orSlug),
+      : directResponseRewriter(chosen.upstreamModel, chosen.orSlug, echoedModelIds(chosen.provider, chosen.upstreamModel)),
 });

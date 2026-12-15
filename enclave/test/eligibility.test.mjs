@@ -839,7 +839,7 @@ test('`cot_id` on a message is admitted and dropped at projection for every prov
 test('ZDR_DIRECT_PROVIDERS matches horse-power (services/directProviders/types.ts)', () => {
   // Pinned as a literal because this set drifting from hp is silent: the
   // request still gets an answer — a 400 from the wrong upstream.
-  assert.deepEqual([...ZDR_DIRECT_PROVIDERS].sort(), ['azure', 'fireworks', 'foundry', 'venice']);
+  assert.deepEqual([...ZDR_DIRECT_PROVIDERS].sort(), ['azure', 'fireworks', 'fireworks-spot', 'foundry', 'venice']);
 });
 
 // ── Venice: native web search and image input (hp parity) ───────────────────
@@ -918,7 +918,7 @@ test('provider sets match horse-power (services/directProviders/types.ts)', () =
   assert.deepEqual([...DATA_COLLECTION_DENY_PROVIDERS].sort(), ['anthropic', 'azure', 'bedrock', 'fireworks', 'openai', 'vertex']);
   assert.deepEqual([...VERBOSITY_DIRECT_PROVIDERS].sort(), ['azure', 'bedrock', 'openai']);
   assert.deepEqual([...RESPONSES_DIRECT_PROVIDERS].sort(), ['azure', 'bedrock', 'openai']);
-  assert.deepEqual([...FIREWORKS_WIRE_PROVIDERS].sort(), ['fireworks', 'foundry']);
+  assert.deepEqual([...FIREWORKS_WIRE_PROVIDERS].sort(), ['fireworks', 'fireworks-spot', 'foundry']);
   assert.deepEqual([...ANTHROPIC_WIRE_PROVIDERS].sort(), ['anthropic', 'respan']);
   assert.deepEqual([...CLAUDE_CHAT_WIRE_PROVIDERS].sort(), ['venice-claude']);
 });

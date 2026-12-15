@@ -744,6 +744,10 @@ export const ZDR_DIRECT_PROVIDERS = new Set([
   // Azure OpenAI deployments on the same ppq-foundry resource: the same
   // exemption, which covers models sold by Azure.
   'azure',
+  // Fireworks Spot (fireworksSpot.mjs): the same account, host and models as
+  // `fireworks`, and the same zero data retention (Fireworks, in writing,
+  // 2026-12-14). Mirror of hp types.ts.
+  'fireworks-spot',
 ]);
 
 /**
@@ -769,8 +773,12 @@ export function isZdrRow(row) {
  *
  * `foundry` is also in ZDR_DIRECT_PROVIDERS above since 2026-10-26 (the
  * abuse-monitoring exemption is the written guarantee; see the note there).
+ *
+ * `fireworks-spot` is Fireworks itself at its Spot tier (fireworksSpot.mjs):
+ * the same host, key and wire. It shares the `x-session-affinity` key with the
+ * Standard candidate behind it, which is what lets a fallback keep the cache.
  */
-export const FIREWORKS_WIRE_PROVIDERS = new Set(['fireworks', 'foundry']);
+export const FIREWORKS_WIRE_PROVIDERS = new Set(['fireworks', 'foundry', 'fireworks-spot']);
 
 /**
  * Direct providers that speak Anthropic's Messages API (`api_style:
@@ -956,6 +964,8 @@ const OPENROUTER_PROVIDER_REFS = {
   // Claude on Venice (horse-power #1571): a caller ignoring `venice` or
   // `anthropic` is kept off it.
   'venice-claude': ['venice-claude', 'venice', 'anthropic'],
+  // Fireworks at its Spot tier: a caller ignoring `fireworks` is kept off it.
+  'fireworks-spot': ['fireworks-spot', 'fireworks'],
 };
 
 /**
@@ -994,6 +1004,8 @@ const OPENROUTER_PROVIDER_PIN_REFS = {
   respan: ['respan', 'anthropic'],
   // Not an alias for `anthropic`: a pin on Anthropic goes to the next row.
   'venice-claude': ['venice-claude'],
+  // Fireworks at its Spot tier is the inference a pin on `fireworks` asks for.
+  'fireworks-spot': ['fireworks', 'fireworks-spot'],
 };
 
 /** Lowercase, drop an endpoint variant (`fireworks/fast` → `fireworks`), spaces → dashes. */

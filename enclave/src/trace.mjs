@@ -82,6 +82,9 @@ export const ROUTE_PROVIDERS = Object.freeze([
   'respan',
   // Claude on Venice's chat wire (horse-power #1571).
   'venice-claude',
+  // Fireworks Spot (fireworksSpot.mjs): its own name, so a trace says which
+  // tier served and which one was passed over.
+  'fireworks-spot',
 ]);
 
 /** How a response ended, from the enclave's point of view. */
