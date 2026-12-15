@@ -8,6 +8,25 @@ Rebuild from the tagged commit with `./scripts/build-enclave.sh` and confirm you
 get the identical `PCR0`. If it matches, the running enclave is provably built
 from this source.
 
+## v0.104.0 (2026-12-15) — Claude's reasoning titles are written by Claude Haiku 5.5 instead of gpt-4o-mini (#580); free-model requests drop fallback routing and upstream-run tools (#583)
+
+- For a caller that sends `x-ppq-reasoning-titles: 1`, each paragraph of Claude's reasoning summary is now sent to `anthropic/claude-haiku-5.5` for its title, in place of `openai/gpt-4o-mini`, on every route that titles it (anthropic, respan and OpenRouter). **This changes the recipient**: OpenAI no longer receives those paragraphs. What is sent is unchanged (one paragraph, up to 1,200 characters, PII placeholders not restored, over OpenRouter on PayPerQ's key with `provider: { zdr: true }`), and OpenRouter serves Haiku 5.5 with zero data retention only on Google Vertex and Amazon Bedrock. Without the header, nothing is sent.
+- The title request asks for no thinking (`reasoning: { enabled: false }`) and no longer sends `temperature`, which Haiku 5.5 rejects.
+- On a free-model request (`ppq/free`, `openrouter/free`), `models`, `fallbacks` and `route` are dropped before the request leaves, on `/v1/chat/completions`, `/v1/messages` and `/v1/responses`. The request is served by the free alias only.
+- The same requests no longer forward any tool the upstream runs: `web_fetch*` and every `openrouter:*` tool are dropped alongside the `web_search*` tools already removed. Function tools are untouched.
+- The chat-completions settle for a free-model request now carries exactly the cost the upstream reported in `total_cost_usd`, where it always sent `0` before, as the `/v1/messages` and `/v1/responses` settles already do. No request content is involved. horse-power charges the caller for a free-model request only when that cost is above zero.
+- Built on v0.103.0 (`a206745`) with #580 and #583. Backend counterpart of #580: PayPerQ/horse-power#1587. Backend counterpart of #583: PayPerQ/horse-power#1608.
+
+| | |
+|---|---|
+| PCR0 | `63f9249299b902b821afc77f7908657c2f2763e64f0cdb322ae77b0f7d2df6437cc0c3f3c0c05fe7fff2524fb9c2080a` |
+| PCR1 | `4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493` (unchanged) |
+| PCR2 | `c81a3f1490fee77e40f709df254be700c555e3affd9b0029fa16ccd4f5d8f3188552a3913d92098672c5e0cbf805bd70` |
+| Source | `8c52d29` |
+| Build | run 49519609631 |
+| Cutover | run 49521603081; fleet refresh 49523227103, Successful (11:03Z–11:25Z) |
+| Previous | `bdd3a4f66bc3251ce9f2044acc8dc5b1f04fc25a192078b19eaf8b1492e95f635566114a293035f2b2b73030041ff37d` (v0.103.0) pruned |
+
 ## v0.103.0 (2026-12-14) — Claude models can be served by Venice on its chat wire, ahead of Respan, when horse-power offers the candidate (#573); Claude turns served by OpenRouter get reasoning titles too, so a web search no longer drops them (#579)
 
 - A new direct provider, `venice-claude`: `anthropic/*` models on `api.venice.ai/api/v1/chat/completions`, with the Venice tunnel and key the enclave already holds. **This adds a recipient for those requests**: Venice, which forwards them to Anthropic, would not otherwise see them. It is tried only when horse-power lists the candidate; Respan, Anthropic and OpenRouter stay behind it.
