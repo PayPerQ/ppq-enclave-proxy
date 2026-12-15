@@ -262,6 +262,17 @@ test('an upstream 4xx settles as upstream_error, a 2xx as clean', { skip: !haveO
     assert.equal(paramReport.upstream_param, 'tools.function.parameters.properties._other');
     assert.equal(JSON.stringify(paramReport).includes('patient_ssn'), false);
 
+    // A lab's policy code relayed by this upstream is not put on the report:
+    // hp counts that code on this report toward the account's lab refusals,
+    // and only a refusal read off a direct attempt has ever been counted.
+    or.setStatus(400, { error: { message: 'Provider returned error', code: 400, metadata: {
+      raw: JSON.stringify({ error: { message: 'flagged', type: 'invalid_request_error', code: 'cyber_policy' } }) } } });
+    await chat(inboundPort, 'req-400-lab');
+    await waitFor(() => hp.settles.find((s) => s.request_id === 'req-400-lab'), `the lab settle\n${logs}`);
+    const labReport = hp.errors.find((e) => e.trace?.client_request_id === 'req-400-lab');
+    assert.equal('upstream_code' in labReport, false);
+    assert.equal(labReport.upstream_type, 'invalid_request_error');
+
     // A body that is not an error envelope: reported as before, without a reason.
     or.setStatus(404);
     const plain = hp.errors.find((e) => e.trace?.client_request_id === 'req-4xx');

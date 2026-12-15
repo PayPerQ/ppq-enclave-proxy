@@ -87,7 +87,7 @@ import { VeniceCitationTranslator } from './veniceCitations.mjs';
 import { classifyDirectOnlyRefusal, directOnlyRefusalReason, directOnlyFor, directOnlyNamespaceFor, directOnlyProviders } from './directOnly.mjs';
 import { abliterationFailureDetail, readFailureBody, shouldClassifyFailureBody } from './directFailureBody.mjs';
 import { REASON_BODY_WAIT_MS, reasonFields, reasonReportFields, shouldReadErrorReason, upstreamErrorReason } from './upstreamErrorReason.mjs';
-import { LAB_REFUSAL_STATUS, labRefusalCode, labRefusalMessage, shouldReadLabRefusal } from './labRefusal.mjs';
+import { LAB_REFUSAL_STATUS, isLabRefusalCode, labRefusalCode, labRefusalMessage, shouldReadLabRefusal } from './labRefusal.mjs';
 import { parseModerationPolicies, policyForPayload } from './moderation/policy.mjs';
 import { createVerdictCache } from './moderation/cache.mjs';
 import { OPENAI_MODERATION_HOST, createOpenAiModerator } from './moderation/openaiModeration.mjs';
@@ -1196,6 +1196,21 @@ const settleQueue = createSettleQueue({
  * Never throws and never awaited: reporting a failure must not become a second
  * failure, and must not delay the response the caller is already owed.
  */
+/**
+ * The reason fields for the report of an error PASSED THROUGH to the caller.
+ * A lab's policy code (`cyber_policy`) is left out of this one: horse-power
+ * counts `upstream_code: cyber_policy` on an `upstream_error_status` report
+ * toward the account's lab refusals (ADR 0005), and the only report that has
+ * ever carried it is the candidate loop's, for a refusal read off a direct
+ * OpenAI or Azure attempt. Whether a refusal another upstream relays should
+ * count as well is a decision of its own, not a side effect of a diagnostic.
+ */
+function passedThroughReasonFields(reason) {
+  const fields = reasonReportFields(reason);
+  if (isLabRefusalCode(fields.upstream_code)) delete fields.upstream_code;
+  return fields;
+}
+
 function reportEnclaveError(code, fields = {}, moderation = null) {
   // One per report SENT, counted before the settle-host check so /health sees
   // it even when nothing can be delivered. NOT the request's outcome: a
@@ -2582,7 +2597,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
         // A 402 is the provider refusing OUR account, known from the status
         // alone (upstreamErrorBody.mjs). hp alerts on this reason.
         reason: isProviderAccountError(chosen.statusCode) ? PROVIDER_ACCOUNT_REASON : undefined,
-        ...reasonReportFields(reason),
+        ...passedThroughReasonFields(reason),
         query_source: querySource,
         trace: errorStatusTrace,
       });
@@ -5896,7 +5911,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
         // A 402 is the provider refusing OUR account, known from the status
         // alone (upstreamErrorBody.mjs). hp alerts on this reason.
         reason: isProviderAccountError(attempt.statusCode) ? PROVIDER_ACCOUNT_REASON : undefined,
-        ...reasonReportFields(reason),
+        ...passedThroughReasonFields(reason),
         query_source: querySource,
         ...piiUnbilled(),
         trace: errorStatusTrace,
