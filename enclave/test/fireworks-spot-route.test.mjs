@@ -97,6 +97,20 @@ function fakeFireworks({ key, cert }) {
       return res.end(JSON.stringify({ error: { message: 'spot capacity unavailable', type: 'error', code: spot } }));
     }
     if (isSpot && spot === 'hang') { hung.add(res); res.on('close', () => hung.delete(res)); return; }
+    if (messages && body.stream === true) {
+      // Fireworks' own Messages stream: counts on message_delta, then message_stop.
+      const model = isSpot ? SPOT_ID : STANDARD_ID;
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      for (const ev of [
+        { type: 'message_start', message: { ...messagesJson(model), content: [], stop_reason: null, usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } },
+        { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+        { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'pong' } },
+        { type: 'content_block_stop', index: 0 },
+        { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: messagesJson(model).usage },
+        { type: 'message_stop' },
+      ]) res.write(sse(ev));
+      return res.end();
+    }
     if (messages) {
       res.writeHead(200, { 'content-type': 'application/json' });
       return res.end(JSON.stringify(messagesJson(isSpot ? SPOT_ID : STANDARD_ID)));
@@ -332,8 +346,16 @@ test('Fireworks Spot: served when it has capacity, Standard behind it for a refu
       scenario({ spot: 'hang', deadline: { base_ms: 1000, max_ms: 1000 } });
       const res = await post(inboundPort, '/v1/messages', { model: SLUG, max_tokens: 20, stream: true, messages: [{ role: 'user', content: 'Say pong.' }] }, { 'x-request-id': 'req-spot-messages-deadline' });
       assert.equal(res.status, 200, res.raw);
+      // The fallback's stream reached the caller whole: no error frame, the
+      // closing event, and no wire id.
+      assert.match(res.body, /"type":"message_stop"/);
+      assert.doesNotMatch(res.body, /"type":"error"/);
+      assert.equal(res.body.includes('accounts/fireworks'), false);
       const settle = await settleOf('req-spot-messages-deadline');
       assert.equal(settle.provider, 'fireworks');
+      assert.equal(settle.output_tokens, 3, 'the Standard answer\'s own counts');
+      assert.equal(settle.trace.stream_end, 'clean');
+      assert.equal(settle.failure_code, undefined);
       assert.deepEqual(settle.trace.route.failed, [{ provider: 'fireworks-spot', class: 'deadline' }]);
     });
   } finally {
