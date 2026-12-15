@@ -27,7 +27,7 @@ import { messagesToResponsesRequest, ResponsesToMessagesSse, ResponsesJsonToMess
 import { messagesToChatRequest, ChatToMessagesSse, ChatJsonToMessages } from './chatMessages.mjs';
 import { buildMessagesChatBody, MESSAGES_CHAT_TRANSLATED_PROVIDERS, VENICE_CLAUDE_PROVIDER } from './upstreams.mjs';
 import { directResponseRewriter, ModelKeyRewriter } from './rebrand.mjs';
-import { computeSafetyIdentifier, fitThinkingBudget, mayReachOpenAi } from './routing.mjs';
+import { computeSafetyIdentifier, fitThinkingBudget, mayReachOpenAi, stripFallbackRouting } from './routing.mjs';
 import { serverToolCallsOf, webSearchRequestsOf } from './cost.mjs';
 import { providerName } from './providerName.mjs';
 
@@ -559,6 +559,7 @@ export function applyMessagesWebSearch(body) {
  */
 export function applyMessagesFreeModelStrip(body) {
   if (!isPlainRecord(body)) return;
+  stripFallbackRouting(body);
   if ('plugins' in body) delete body.plugins;
   if (!Array.isArray(body.tools)) return;
   const isWebSearch = (t) =>

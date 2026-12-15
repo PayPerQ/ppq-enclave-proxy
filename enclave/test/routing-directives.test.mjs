@@ -20,6 +20,23 @@ test('free strip drops paid plugins', () => {
   assert.equal('plugins' in p, false);
 });
 
+test('free strip drops caller fallback routing and keeps provider', () => {
+  const p = {
+    model: 'openrouter/free',
+    models: ['vendor/paid-a'],
+    fallbacks: [{ model: 'vendor/paid-b' }],
+    route: 'fallback',
+    provider: { order: ['host-a'], allow_fallbacks: false },
+    messages: [],
+  };
+  applyFreeModelStrip(p);
+  assert.deepEqual(p, {
+    model: 'openrouter/free',
+    provider: { order: ['host-a'], allow_fallbacks: false },
+    messages: [],
+  });
+});
+
 test('free strip removes the web_search tool but keeps other tools', () => {
   const p = {
     model: 'ppq/free',

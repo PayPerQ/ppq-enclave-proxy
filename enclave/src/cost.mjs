@@ -258,8 +258,7 @@ function headField(head, name, shape) {
 }
 
 export class CostExtractor {
-  constructor({ isFreeModel = false } = {}) {
-    this.isFreeModel = isFreeModel;
+  constructor() {
     this.buffer = '';
     // The head and tail windows of a line past MAX_LINE_CHARS, while it lasts.
     this.longLine = null;
@@ -376,7 +375,6 @@ export class CostExtractor {
     if (parsed.provider !== undefined) r.provider = parsed.provider;
     if (parsed.isByok !== undefined) r.isByok = parsed.isByok;
     if (parsed.serviceTier !== undefined) r.serviceTier = parsed.serviceTier;
-    if (this.isFreeModel) r.totalCost = 0;
   }
 
   finish() {

@@ -1104,11 +1104,22 @@ export function isPaidWebSearchTool(t) {
 }
 
 /**
+ * Drops the caller's OpenRouter fallback routing (`models`, `fallbacks`,
+ * `route`), so a free request is served only by the model hp resolved.
+ */
+export function stripFallbackRouting(body) {
+  delete body.models;
+  delete body.fallbacks;
+  delete body.route;
+}
+
+/**
  * Free-model strip. Called when hp's /authorize returns is_free=true: drop paid
  * plugins + every web_search tool (and a tool_choice targeting one) so PPQ
  * never pays for a plugin on a $0-billed request.
  */
 export function applyFreeModelStrip(payload) {
+  stripFallbackRouting(payload);
   if (payload.plugins) delete payload.plugins;
   if (Array.isArray(payload.tools)) {
     const hadWebSearch = payload.tools.some(isPaidWebSearchTool);

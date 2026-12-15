@@ -2545,7 +2545,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
     finalize(ERROR_CODES.UPSTREAM_ERROR_STATUS);
   }
 
-  const extractor = new CostExtractor({ isFreeModel });
+  const extractor = new CostExtractor();
   // What actually went out, for the settle when the usage frame never comes
   // (client abort → upstream cancelled; see outputCount.mjs).
   const outputCounter = new OutputCounter();

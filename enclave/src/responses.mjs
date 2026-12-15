@@ -19,7 +19,7 @@ import { ERROR_CODES } from './errorReport.mjs';
 import { applyWebSearchEngine, swapWebPluginForServerTool, webPluginBreaksModel, isActiveWebPlugin } from './webSearchTransforms.mjs';
 import { projectResponsesRequest } from './eligibility.mjs';
 import { ModelKeyRewriter } from './rebrand.mjs';
-import { computeSafetyIdentifier, mayReachOpenAi } from './routing.mjs';
+import { computeSafetyIdentifier, mayReachOpenAi, stripFallbackRouting } from './routing.mjs';
 import { serverToolCallsOf, webSearchRequestsOf } from './cost.mjs';
 
 /** Where the client posts (both spellings hp registers), and where OpenRouter serves it. */
@@ -271,6 +271,7 @@ export function applyResponsesWebSearch(body) {
  */
 export function applyResponsesFreeModelStrip(body) {
   if (!isPlainRecord(body)) return;
+  stripFallbackRouting(body);
   if ('plugins' in body) delete body.plugins;
   if (!Array.isArray(body.tools)) return;
   if (!body.tools.some(isWebSearchTool)) return;
