@@ -96,7 +96,7 @@ export function openRouterServerToolCalls(usage) {
   return usage.serverToolCalls ?? 0;
 }
 
-function parseCostingChunk(line) {
+function parseCostingChunk(line, exactCost = false) {
   try {
     if (!line.includes('"usage"')) return null;
     let json = line.startsWith('data: ') ? line.slice(6).trim() : line.trim();
@@ -120,7 +120,7 @@ function parseCostingChunk(line) {
         usage.completion_tokens || usage.output_tokens || 0,
       );
       let totalCost;
-      if (model?.endsWith(':free') && (usage.cost === 0 || usage.cost == null)) {
+      if (!exactCost && model?.endsWith(':free') && (usage.cost === 0 || usage.cost == null)) {
         totalCost = inputTokens * MIN_COST.input + outputTokens * MIN_COST.output;
       } else if (byokCost) {
         totalCost = Number(usage.cost_details.upstream_inference_cost);
@@ -258,8 +258,9 @@ function headField(head, name, shape) {
 }
 
 export class CostExtractor {
-  constructor({ isFreeModel = false } = {}) {
-    this.isFreeModel = isFreeModel;
+  /** `exactCost`: report the upstream's cost as sent, with no nominal line for a `:free` slug. */
+  constructor({ exactCost = false } = {}) {
+    this.exactCost = exactCost;
     this.buffer = '';
     // The head and tail windows of a line past MAX_LINE_CHARS, while it lasts.
     this.longLine = null;
@@ -331,7 +332,7 @@ export class CostExtractor {
 
   _line(line) {
     if (line.trim() === '') return;
-    const parsed = parseCostingChunk(line);
+    const parsed = parseCostingChunk(line, this.exactCost);
     if (!parsed) {
       // Capture a generation id even before the usage frame arrives.
       if (!this.result.generationId && line.includes('"gen-')) {
@@ -376,7 +377,6 @@ export class CostExtractor {
     if (parsed.provider !== undefined) r.provider = parsed.provider;
     if (parsed.isByok !== undefined) r.isByok = parsed.isByok;
     if (parsed.serviceTier !== undefined) r.serviceTier = parsed.serviceTier;
-    if (this.isFreeModel) r.totalCost = 0;
   }
 
   finish() {

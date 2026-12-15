@@ -390,3 +390,19 @@ test('openRouterSearchCount: 0 for a usage frame without a count, undefined with
   assert.equal(openRouterSearchCount(aborted.finish()), undefined, 'no usage frame: unknown, never a guessed 0');
   assert.equal(openRouterSearchCount(undefined), undefined);
 });
+
+test('a non-zero upstream cost is reported as-is', () => {
+  const x = new CostExtractor({ exactCost: true });
+  x.feed(chunk({ id: 'gen-1', model: 'vendor/paid-a', choices: [], usage: { prompt_tokens: 10, completion_tokens: 2, cost: 0.0004 } }));
+  assert.equal(x.finish().totalCost, 0.0004);
+});
+
+test('exactCost: a :free slug at cost 0 reports 0, not the nominal line', () => {
+  const frame = { id: 'gen-1', model: 'vendor/a:free', choices: [], usage: { prompt_tokens: 1000, completion_tokens: 500, cost: 0 } };
+  const exact = new CostExtractor({ exactCost: true });
+  exact.feed(chunk(frame));
+  assert.equal(exact.finish().totalCost, 0);
+  const nominal = new CostExtractor();
+  nominal.feed(chunk(frame));
+  assert.ok(nominal.finish().totalCost > 0);
+});

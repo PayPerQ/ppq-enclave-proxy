@@ -1100,7 +1100,20 @@ export function applySpendCap(payload, cap) {
  */
 export function isPaidWebSearchTool(t) {
   const type = t?.type;
-  return typeof type === 'string' && (type === 'openrouter:web_search' || type.startsWith('web_search'));
+  return (
+    typeof type === 'string' &&
+    (type.startsWith('openrouter:') || type.startsWith('web_search') || type.startsWith('web_fetch'))
+  );
+}
+
+/**
+ * Drops the caller's OpenRouter fallback routing (`models`, `fallbacks`,
+ * `route`), so a free request is served only by the model hp resolved.
+ */
+export function stripFallbackRouting(body) {
+  delete body.models;
+  delete body.fallbacks;
+  delete body.route;
 }
 
 /**
@@ -1109,6 +1122,7 @@ export function isPaidWebSearchTool(t) {
  * never pays for a plugin on a $0-billed request.
  */
 export function applyFreeModelStrip(payload) {
+  stripFallbackRouting(payload);
   if (payload.plugins) delete payload.plugins;
   if (Array.isArray(payload.tools)) {
     const hadWebSearch = payload.tools.some(isPaidWebSearchTool);

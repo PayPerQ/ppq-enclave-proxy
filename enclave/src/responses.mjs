@@ -19,7 +19,7 @@ import { ERROR_CODES } from './errorReport.mjs';
 import { applyWebSearchEngine, swapWebPluginForServerTool, webPluginBreaksModel, isActiveWebPlugin } from './webSearchTransforms.mjs';
 import { projectResponsesRequest } from './eligibility.mjs';
 import { ModelKeyRewriter } from './rebrand.mjs';
-import { computeSafetyIdentifier, mayReachOpenAi } from './routing.mjs';
+import { computeSafetyIdentifier, mayReachOpenAi, stripFallbackRouting } from './routing.mjs';
 import { serverToolCallsOf, webSearchRequestsOf } from './cost.mjs';
 
 /** Where the client posts (both spellings hp registers), and where OpenRouter serves it. */
@@ -225,6 +225,12 @@ const isWebSearchTool = (t) =>
   typeof t.type === 'string' &&
   (t.type.startsWith('web_search') || t.type === 'openrouter:web_search');
 
+/** A tool the upstream runs and bills: web search, web fetch, any OpenRouter server tool. */
+const isPaidServerTool = (t) =>
+  isPlainRecord(t) &&
+  typeof t.type === 'string' &&
+  (t.type.startsWith('web_search') || t.type.startsWith('web_fetch') || t.type.startsWith('openrouter:'));
+
 /**
  * Whether the body asks for web search (billed as online): OpenAI's tool,
  * OpenRouter's server tool, or OpenRouter's `web` plugin. OpenRouter runs all
@@ -271,23 +277,24 @@ export function applyResponsesWebSearch(body) {
  */
 export function applyResponsesFreeModelStrip(body) {
   if (!isPlainRecord(body)) return;
+  stripFallbackRouting(body);
   if ('plugins' in body) delete body.plugins;
   if (!Array.isArray(body.tools)) return;
-  if (!body.tools.some(isWebSearchTool)) return;
-  body.tools = body.tools.filter((t) => !isWebSearchTool(t));
+  if (!body.tools.some(isPaidServerTool)) return;
+  body.tools = body.tools.filter((t) => !isPaidServerTool(t));
   if (body.tools.length === 0) {
     delete body.tools;
     delete body.tool_choice;
     return;
   }
   const choice = body.tool_choice;
-  if (isWebSearchTool(choice)) {
+  if (isPaidServerTool(choice)) {
     delete body.tool_choice;
   } else if (isPlainRecord(choice) && choice.type === 'allowed_tools' && Array.isArray(choice.tools)) {
     // The Responses `allowed_tools` choice carries its own list of tool
     // references; one naming a removed search tool is the same 400 as a
     // direct choice for it. Keep the choice for whatever it still allows.
-    const allowed = choice.tools.filter((t) => !isWebSearchTool(t));
+    const allowed = choice.tools.filter((t) => !isPaidServerTool(t));
     if (allowed.length === 0) delete body.tool_choice;
     else choice.tools = allowed;
   }

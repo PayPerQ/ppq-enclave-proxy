@@ -27,7 +27,7 @@ import { messagesToResponsesRequest, ResponsesToMessagesSse, ResponsesJsonToMess
 import { messagesToChatRequest, ChatToMessagesSse, ChatJsonToMessages } from './chatMessages.mjs';
 import { buildMessagesChatBody, MESSAGES_CHAT_TRANSLATED_PROVIDERS, VENICE_CLAUDE_PROVIDER } from './upstreams.mjs';
 import { directResponseRewriter, ModelKeyRewriter } from './rebrand.mjs';
-import { computeSafetyIdentifier, fitThinkingBudget, mayReachOpenAi } from './routing.mjs';
+import { computeSafetyIdentifier, fitThinkingBudget, mayReachOpenAi, stripFallbackRouting } from './routing.mjs';
 import { serverToolCallsOf, webSearchRequestsOf } from './cost.mjs';
 import { providerName } from './providerName.mjs';
 
@@ -559,10 +559,13 @@ export function applyMessagesWebSearch(body) {
  */
 export function applyMessagesFreeModelStrip(body) {
   if (!isPlainRecord(body)) return;
+  stripFallbackRouting(body);
   if ('plugins' in body) delete body.plugins;
   if (!Array.isArray(body.tools)) return;
   const isWebSearch = (t) =>
-    isPlainRecord(t) && typeof t.type === 'string' && (t.type.startsWith('web_search') || t.type === 'openrouter:web_search');
+    isPlainRecord(t) &&
+    typeof t.type === 'string' &&
+    (t.type.startsWith('web_search') || t.type.startsWith('web_fetch') || t.type.startsWith('openrouter:'));
   const removed = body.tools.filter(isWebSearch);
   if (removed.length === 0) return;
   body.tools = body.tools.filter((t) => !isWebSearch(t));
