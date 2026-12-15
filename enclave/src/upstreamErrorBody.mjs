@@ -202,8 +202,12 @@ export function sanitizedErrorBodyBuffer(body, statusCode) {
  * A provider account error (above) becomes the replacement body, and
  * `onAccountError` is called once, before that body is pushed, so the caller
  * can choose the status line it has been holding for it.
+ *
+ * `onBody` is called once with the body as the upstream sent it, before
+ * anything is pushed, unless the body overflowed: for a caller that reads
+ * what the error was about (upstreamErrorReason.mjs).
  */
-export function sanitizedErrorStream(upRes, statusCode, { onAccountError } = {}) {
+export function sanitizedErrorStream(upRes, statusCode, { onAccountError, onBody } = {}) {
   const chunks = [];
   let size = 0;
   let overflow = false;
@@ -229,6 +233,11 @@ export function sanitizedErrorStream(upRes, statusCode, { onAccountError } = {})
       } else {
         try {
           const text = Buffer.concat(chunks).toString('utf8');
+          try {
+            onBody?.(text);
+          } catch {
+            // The caller's hook must never cost the client its body.
+          }
           accountError = isProviderAccountError(statusCode, text);
           out = accountError ? '' : sanitizeUpstreamErrorBody(text);
         } catch {

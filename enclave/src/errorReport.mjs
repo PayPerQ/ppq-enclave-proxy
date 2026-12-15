@@ -30,6 +30,7 @@
 
 import { sanitizeTrace } from './trace.mjs';
 import { moderationReport } from './moderation/run.mjs';
+import { reasonLabel, reasonParam } from './upstreamErrorReason.mjs';
 
 export const ERROR_CODES = Object.freeze({
   /** Sealed request could not be opened or parsed (EHBP header with no body). */
@@ -245,11 +246,15 @@ export function buildErrorReport(code, fields = {}) {
   // The request field a refusal was about (directOnly.mjs
   // refusalReasonForProvider): a NAME, shaped like one, never a value.
   if (typeof fields.field === 'string' && FIELD_RE.test(fields.field)) body.field = fields.field;
-  // The upstream's own error code and the parameter it named, when a
-  // provider's error envelope was read (directFailureBody.mjs): identifiers,
-  // shaped like them, never the message.
+  // What an upstream's error envelope said its 4xx was about, when it was
+  // read (upstreamErrorReason.mjs): the provider's own error code and type,
+  // identifier-shaped, and the request field it named, rebuilt from a closed
+  // vocabulary of field names. Never the message, which can quote the request.
   if (typeof fields.upstream_code === 'string' && FIELD_RE.test(fields.upstream_code)) body.upstream_code = fields.upstream_code;
-  if (typeof fields.upstream_param === 'string' && FIELD_RE.test(fields.upstream_param)) body.upstream_param = fields.upstream_param;
+  const upstreamType = reasonLabel(fields.upstream_type);
+  if (upstreamType) body.upstream_type = upstreamType;
+  const upstreamParam = reasonParam(fields.upstream_param);
+  if (upstreamParam) body.upstream_param = upstreamParam;
   if (typeof fields.reused_socket === 'boolean') body.reused_socket = fields.reused_socket;
   if (Number.isInteger(fields.attempts) && fields.attempts >= 1 && fields.attempts <= 9) body.attempts = fields.attempts;
   // Detector calls this request spent with no settle to bill them:

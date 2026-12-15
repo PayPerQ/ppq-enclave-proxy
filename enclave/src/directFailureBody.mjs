@@ -19,6 +19,11 @@
  *
  * Mirror of horse-power abliterationAdapter.ts `abliterationContentBail`,
  * which makes the same decision from the same fields.
+ *
+ * Since upstreamErrorReason.mjs, every direct provider's 4xx envelope is read
+ * (with `readFailureBody` below) for what the error was about, as identifiers
+ * for the trace and the report. The `kind` decided here is still Abliteration
+ * AI's alone, and still the only reading that changes what the caller gets.
  */
 
 /** An error envelope is a few hundred bytes; past this it is not one. */

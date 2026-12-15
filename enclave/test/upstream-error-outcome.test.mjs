@@ -229,6 +229,44 @@ test('an upstream 4xx settles as upstream_error, a 2xx as clean', { skip: !haveO
     await waitFor(() => hp.settles.find((s) => s.request_id === 'req-403-mod'), `the moderated settle\n${logs}`);
     assert.equal(hp.errors.some((e) => e.trace?.client_request_id === 'req-403-mod' && e.reason), false);
 
+    // A 400 about the request's shape. The caller reads the upstream's own
+    // words, as before; hp is told what the error was ABOUT, as identifiers
+    // (upstreamErrorReason.mjs): the provider's code and type and the field
+    // it named, read out of the envelope OpenRouter wraps in `metadata.raw`.
+    // The message quotes the request, and none of it may reach hp.
+    or.setStatus(400, { error: { message: 'Provider returned error', code: 400, metadata: { provider_name: 'Azure',
+      raw: JSON.stringify({ error: { message: "Invalid value: 'my secret plan'. Reasoning cannot be disabled for this model.",
+        type: 'invalid_request_error', param: 'reasoning.effort', code: 'unsupported_value' } }) } } });
+    const badShape = await chat(inboundPort, 'req-400-shape');
+    assert.equal(badShape.status, 400);
+    assert.match(badShape.body, /my secret plan/, 'the caller still gets the provider diagnostic');
+    await waitFor(() => hp.settles.find((s) => s.request_id === 'req-400-shape'), `the 400 settle\n${logs}`);
+    const shapeReports = hp.errors.filter((e) => e.trace?.client_request_id === 'req-400-shape');
+    assert.equal(shapeReports.length, 1, 'still one report, sent before the settle');
+    assert.equal(shapeReports[0].code, 'upstream_error_status');
+    assert.equal(shapeReports[0].upstream_status, 400);
+    assert.equal(shapeReports[0].terminal, false);
+    assert.equal(shapeReports[0].upstream_code, 'unsupported_value');
+    assert.equal(shapeReports[0].upstream_type, 'invalid_request_error');
+    assert.equal(shapeReports[0].upstream_param, 'reasoning.effort');
+    assert.equal(shapeReports[0].trace?.stream_end, undefined, 'the report trace is the one built before the outcome was written');
+    assert.equal(/secret|Invalid value|cannot be disabled|Azure/.test(JSON.stringify(shapeReports[0])), false, 'no message text and no provider name in the report');
+
+    // A param that runs into a name the caller chose is cut at that name.
+    or.setStatus(400, { error: { message: 'bad schema', type: 'invalid_request_error', code: 'invalid_function_parameters',
+      param: 'tools[0].function.parameters.properties.patient_ssn' } });
+    await chat(inboundPort, 'req-400-param');
+    await waitFor(() => hp.settles.find((s) => s.request_id === 'req-400-param'), `the param settle\n${logs}`);
+    const paramReport = hp.errors.find((e) => e.trace?.client_request_id === 'req-400-param');
+    assert.equal(paramReport.upstream_code, 'invalid_function_parameters');
+    assert.equal(paramReport.upstream_param, 'tools.function.parameters.properties._other');
+    assert.equal(JSON.stringify(paramReport).includes('patient_ssn'), false);
+
+    // A body that is not an error envelope: reported as before, without a reason.
+    or.setStatus(404);
+    const plain = hp.errors.find((e) => e.trace?.client_request_id === 'req-4xx');
+    assert.equal('upstream_code' in plain || 'upstream_type' in plain || 'upstream_param' in plain, false);
+
     or.setStatus(200);
     const ok = await chat(inboundPort, 'req-2xx');
     assert.equal(ok.status, 200);

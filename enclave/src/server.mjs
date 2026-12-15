@@ -86,6 +86,7 @@ import { ReasoningMirror, REASONING_MIRROR_PROVIDERS } from './reasoningMirror.m
 import { VeniceCitationTranslator } from './veniceCitations.mjs';
 import { classifyDirectOnlyRefusal, directOnlyRefusalReason, directOnlyFor, directOnlyNamespaceFor, directOnlyProviders } from './directOnly.mjs';
 import { abliterationFailureDetail, readFailureBody, shouldClassifyFailureBody } from './directFailureBody.mjs';
+import { REASON_BODY_WAIT_MS, reasonFields, reasonReportFields, shouldReadErrorReason, upstreamErrorReason } from './upstreamErrorReason.mjs';
 import { LAB_REFUSAL_STATUS, labRefusalCode, labRefusalMessage, shouldReadLabRefusal } from './labRefusal.mjs';
 import { parseModerationPolicies, policyForPayload } from './moderation/policy.mjs';
 import { createVerdictCache } from './moderation/cache.mjs';
@@ -2133,6 +2134,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
             reason: refusalWhy.reason,
             field: refusalWhy.field,
             upstream_code: reportedFailure?.code,
+            upstream_type: reportedFailure?.type,
             upstream_param: reportedFailure?.param,
             query_source: querySource,
             trace: traceOf(traceRec),
@@ -2151,6 +2153,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
             reason: refusalWhy.reason,
             field: refusalWhy.field,
             upstream_code: reportedFailure?.code,
+            upstream_type: reportedFailure?.type,
             upstream_param: reportedFailure?.param,
             query_source: querySource,
             trace: traceOf(traceRec),
@@ -2419,28 +2422,36 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
     // trace and the receipt copy only provider and status, so it goes no
     // further than the refusal below.
     let failureKind;
-    // The envelope's own code and parameter name, identifiers only: for the
-    // report, so a forwarded request the provider refused says what about.
+    // What the provider's error envelope says the 4xx was about, as
+    // identifiers only (upstreamErrorReason.mjs: its `code`, `type` and the
+    // request field it named, never the message): for the trace and the
+    // report, so a request a provider refused says what about. Read for
+    // every direct provider, bounded and timed; the two readings below
+    // (Abliteration AI's kind, a lab's policy refusal) use the same text.
     let failureLabels = {};
-    if (attempt.res && shouldClassifyFailureBody(cand.provider, attempt.statusCode)) {
-      const detail = abliterationFailureDetail(attempt.statusCode, await readFailureBody(attempt.res));
-      failureKind = detail.kind;
-      failureLabels = { ...(detail.code ? { code: detail.code } : {}), ...(detail.param ? { param: detail.param } : {}) };
-    } else if (attempt.res && shouldReadLabRefusal(cand.provider, attempt.statusCode)) {
-      // An OpenAI model's 400: its error code is read, bounded and timed, to
-      // tell the lab's policy refusal from a bad request (labRefusal.mjs).
-      // Any other code is not kept and the fallback proceeds as before.
-      const code = labRefusalCode(await readFailureBody(attempt.res));
-      if (code) {
-        failureKind = 'content_policy';
-        failureLabels = { code };
-        labRefusal = { provider: cand.provider, code };
+    if (attempt.res && shouldReadErrorReason(attempt.statusCode)) {
+      const failureText = await readFailureBody(attempt.res);
+      failureLabels = reasonFields(upstreamErrorReason(failureText));
+      if (shouldClassifyFailureBody(cand.provider, attempt.statusCode)) {
+        const detail = abliterationFailureDetail(attempt.statusCode, failureText);
+        failureKind = detail.kind;
+        failureLabels = { ...failureLabels, ...reasonFields(detail) };
+      } else if (shouldReadLabRefusal(cand.provider, attempt.statusCode)) {
+        // An OpenAI model's 400: its error code tells the lab's policy
+        // refusal from a bad request (labRefusal.mjs). Any other code
+        // changes nothing here and the fallback proceeds as before.
+        const code = labRefusalCode(failureText);
+        if (code) {
+          failureKind = 'content_policy';
+          failureLabels = { ...failureLabels, code };
+          labRefusal = { provider: cand.provider, code };
+        }
       }
     } else if (attempt.res) {
       drain(attempt.res);
     }
     log(`upstream ${cand.provider} failed: ${attempt.statusCode || attempt.error?.message || 'unknown'}${attempt.deadline ? ` after ${deadlineMs} ms` : ''}`);
-    lastFailure = { provider: cand.provider, status: attempt.statusCode };
+    lastFailure = { provider: cand.provider, status: attempt.statusCode, ...failureLabels };
     failedCandidates.push({
       provider: cand.provider,
       status: attempt.statusCode,
@@ -2468,6 +2479,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
         model: reportableModel,
         provider: lastFailure.provider,
         upstream_status: lastFailure.status,
+        ...reasonReportFields(lastFailure),
         query_source: querySource,
         trace: traceOf(traceRec),
       }, moderation);
@@ -2492,6 +2504,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
       model: reportableModel,
       provider: lastFailure?.provider,
       upstream_status: lastFailure?.status,
+      ...reasonReportFields(lastFailure),
       query_source: querySource,
       trace: traceOf(traceRec),
     }, moderation);
@@ -2528,6 +2541,9 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
   // `failure_status` beside it. Set only by the failure that set the code, so
   // the pair always describes the same failure; absent otherwise (never null).
   let settleFailureStatus;
+  // Sends the passed-through error's report, once (set below for an error
+  // answer; a no-op otherwise).
+  let reportErrorStatus = () => {};
 
   // A terminal candidate is chosen even when it answered 4xx/5xx — we pass the
   // upstream's error through rather than inventing one. That path still settles,
@@ -2538,22 +2554,44 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
       settleFailureCode = ERROR_CODES.UPSTREAM_ERROR_STATUS;
       settleFailureStatus = chosen.statusCode;
     }
-    reportEnclaveError(ERROR_CODES.UPSTREAM_ERROR_STATUS, {
-      request_id: requestId,
-      settle_id: settleId,
-      // Not final: the passed-through error still streams and settles below.
-      terminal: false,
-      credit_id: billedCreditId,
-      api_key_id: billedApiKeyId,
-      model: reportableModel,
-      provider: chosenProvider,
-      upstream_status: chosen.statusCode,
-      // A 402 is the provider refusing OUR account, known from the status
-      // alone (upstreamErrorBody.mjs). hp alerts on this reason.
-      reason: isProviderAccountError(chosen.statusCode) ? PROVIDER_ACCOUNT_REASON : undefined,
-      query_source: querySource,
-      trace: traceOf(traceRec),
-    });
+    // The report says what the upstream's 4xx was about (its error code,
+    // type and the field it named; upstreamErrorReason.mjs), so it is sent
+    // when the error body has been read for the caller (sanitizedErrorStream
+    // below), not here. Sent once: by that read, or by the timer when the
+    // body has not arrived in REASON_BODY_WAIT_MS or the request ends before
+    // the body is piped at all; then without a reason, as every such failure
+    // was reported before. The trace is the one built here, before the
+    // outcome below is written into it, as it always was.
+    const errorStatusTrace = traceOf(traceRec);
+    let errorStatusReported = false;
+    let errorStatusTimer;
+    reportErrorStatus = (reason) => {
+      if (errorStatusReported) return;
+      errorStatusReported = true;
+      clearTimeout(errorStatusTimer);
+      reportEnclaveError(ERROR_CODES.UPSTREAM_ERROR_STATUS, {
+        request_id: requestId,
+        settle_id: settleId,
+        // Not final: the passed-through error still streams and settles below.
+        terminal: false,
+        credit_id: billedCreditId,
+        api_key_id: billedApiKeyId,
+        model: reportableModel,
+        provider: chosenProvider,
+        upstream_status: chosen.statusCode,
+        // A 402 is the provider refusing OUR account, known from the status
+        // alone (upstreamErrorBody.mjs). hp alerts on this reason.
+        reason: isProviderAccountError(chosen.statusCode) ? PROVIDER_ACCOUNT_REASON : undefined,
+        ...reasonReportFields(reason),
+        query_source: querySource,
+        trace: errorStatusTrace,
+      });
+    };
+    if (shouldReadErrorReason(chosen.statusCode)) {
+      errorStatusTimer = setTimeout(() => reportErrorStatus(undefined), REASON_BODY_WAIT_MS);
+    } else {
+      reportErrorStatus(undefined);
+    }
     // The passed-through error IS this request's outcome, even though the
     // body still streams and settles below; the later stream-end finalize is
     // then a no-op.
@@ -2706,6 +2744,10 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
   // commitHead), so it is still ours to choose when the body has been read.
   if (chosen.statusCode >= 400) {
     src = sanitizedErrorStream(src, chosen.statusCode, {
+      // The body as the upstream sent it, in hand before anything is written
+      // to the caller: the report held above goes out now, with what the
+      // error was about. Identifiers only; the message is not read.
+      onBody: (text) => reportErrorStatus(upstreamErrorReason(text)),
       onAccountError: () => {
         accountErrorServed = true;
         // The report above already said so for a 402. A billing-marked 4xx is
@@ -5607,20 +5649,26 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
     // refused has its error envelope read, bounded and timed, and reduced to
     // a `kind`. A safety refusal is the answer: the same content is not sent
     // to the next upstream to get around it.
+    // And every direct provider's 4xx is read for what it was about, as
+    // identifiers only (upstreamErrorReason.mjs), for the trace and report.
     let failureKind;
     let failureLabels = {};
-    if (direct.res && shouldClassifyFailureBody(cand.provider, direct.statusCode)) {
-      const detail = abliterationFailureDetail(direct.statusCode, await readFailureBody(direct.res));
-      failureKind = detail.kind;
-      failureLabels = { ...(detail.code ? { code: detail.code } : {}), ...(detail.param ? { param: detail.param } : {}) };
-    } else if (direct.res && shouldReadLabRefusal(cand.provider, direct.statusCode)) {
-      // The chat loop's rule: an OpenAI model's 400 is read for the lab's
-      // policy refusal code and nothing else.
-      const code = labRefusalCode(await readFailureBody(direct.res));
-      if (code) {
-        failureKind = 'content_policy';
-        failureLabels = { code };
-        relayLabRefusal = { provider: cand.provider, code };
+    if (direct.res && shouldReadErrorReason(direct.statusCode)) {
+      const failureText = await readFailureBody(direct.res);
+      failureLabels = reasonFields(upstreamErrorReason(failureText));
+      if (shouldClassifyFailureBody(cand.provider, direct.statusCode)) {
+        const detail = abliterationFailureDetail(direct.statusCode, failureText);
+        failureKind = detail.kind;
+        failureLabels = { ...failureLabels, ...reasonFields(detail) };
+      } else if (shouldReadLabRefusal(cand.provider, direct.statusCode)) {
+        // The chat loop's rule: an OpenAI model's 400 carrying the lab's
+        // policy refusal code is the answer.
+        const code = labRefusalCode(failureText);
+        if (code) {
+          failureKind = 'content_policy';
+          failureLabels = { ...failureLabels, code };
+          relayLabRefusal = { provider: cand.provider, code };
+        }
       }
     } else if (direct.res) {
       drain(direct.res);
@@ -5708,6 +5756,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
           reason: refusalWhy.reason,
           field: refusalWhy.field,
           upstream_code: relayReportedFailure?.code,
+          upstream_type: relayReportedFailure?.type,
           upstream_param: relayReportedFailure?.param,
           query_source: querySource,
           trace: traceOf(traceRec),
@@ -5726,6 +5775,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
           reason: refusalWhy.reason,
           field: refusalWhy.field,
           upstream_code: relayReportedFailure?.code,
+          upstream_type: relayReportedFailure?.type,
           upstream_param: relayReportedFailure?.param,
           query_source: querySource,
           trace: traceOf(traceRec),
@@ -5826,30 +5876,48 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
   // sanitized of the upstream's identity, reported, never settled (the
   // endpoint bills nothing for a refused request).
   if (!served) {
-    reportEnclaveError(ERROR_CODES.UPSTREAM_ERROR_STATUS, {
-      request_id: requestId,
-      settle_id: settleId,
-      terminal: true,
-      credit_id: billedCreditId,
-      api_key_id: billedApiKeyId,
-      model: reportableModel,
-      provider: servingProvider,
-      upstream_status: attempt.statusCode,
-      // A 402 is the provider refusing OUR account, known from the status
-      // alone (upstreamErrorBody.mjs). hp alerts on this reason.
-      reason: isProviderAccountError(attempt.statusCode) ? PROVIDER_ACCOUNT_REASON : undefined,
-      query_source: querySource,
-      ...piiUnbilled(),
-      trace: traceOf(traceRec),
-    }, moderation);
+    // The report says what the upstream's 4xx was about (its error code,
+    // type and the field it named; upstreamErrorReason.mjs), so it waits for
+    // the error body, which is being read for the caller anyway. Bounded: a
+    // body that has not arrived in REASON_BODY_WAIT_MS is reported without a
+    // reason, as every such failure was before. The trace is the one built
+    // here, before the outcome below is written into it, as it always was.
+    const errorStatusTrace = traceOf(traceRec);
+    const reportErrorStatus = (reason) =>
+      reportEnclaveError(ERROR_CODES.UPSTREAM_ERROR_STATUS, {
+        request_id: requestId,
+        settle_id: settleId,
+        terminal: true,
+        credit_id: billedCreditId,
+        api_key_id: billedApiKeyId,
+        model: reportableModel,
+        provider: servingProvider,
+        upstream_status: attempt.statusCode,
+        // A 402 is the provider refusing OUR account, known from the status
+        // alone (upstreamErrorBody.mjs). hp alerts on this reason.
+        reason: isProviderAccountError(attempt.statusCode) ? PROVIDER_ACCOUNT_REASON : undefined,
+        ...reasonReportFields(reason),
+        query_source: querySource,
+        ...piiUnbilled(),
+        trace: errorStatusTrace,
+      }, moderation);
     finalize(ERROR_CODES.UPSTREAM_ERROR_STATUS);
     traceRec.setStreamEnd('upstream_error');
-    let errBody;
-    try {
-      errBody = await readRawBody(upRes, MAX_ERROR_BODY_BYTES);
-    } catch {
-      errBody = null;
+    const errBodyRead = readRawBody(upRes, MAX_ERROR_BODY_BYTES).catch(() => null);
+    if (shouldReadErrorReason(attempt.statusCode)) {
+      let waitTimer;
+      const early = await Promise.race([
+        errBodyRead,
+        new Promise((resolve) => {
+          waitTimer = setTimeout(() => resolve(undefined), REASON_BODY_WAIT_MS);
+        }),
+      ]);
+      clearTimeout(waitTimer);
+      reportErrorStatus(early ? upstreamErrorReason(early.toString('utf8')) : undefined);
+    } else {
+      reportErrorStatus(undefined);
     }
+    const errBody = await errBodyRead;
     // The provider refusing OUR account (a 402, or a 4xx whose body names
     // billing) is served as a retryable 503 in the caller's dialect, never as
     // the provider's own status: a 402 from this API means the caller's

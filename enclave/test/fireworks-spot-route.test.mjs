@@ -265,7 +265,10 @@ test('Fireworks Spot: served when it has capacity, Standard behind it for a refu
       assert.equal(res.status, 200, res.raw);
       const settle = await settleOf('req-spot-403');
       assert.equal(settle.provider, 'fireworks');
-      assert.deepEqual(settle.trace.route.failed, [{ provider: 'fireworks-spot', status: 403, class: 'http_4xx' }]);
+      // The envelope's `type` rides the trace (upstreamErrorReason.mjs); its
+      // numeric `code` is the status again and its message is never read.
+      assert.deepEqual(settle.trace.route.failed, [{ provider: 'fireworks-spot', status: 403, class: 'http_4xx', type: 'error' }]);
+      assert.equal(JSON.stringify(settle).includes('spot capacity unavailable'), false, 'the error message never leaves');
     });
 
     await t.test('Spot does not answer before the deadline: cancelled, Standard serves, traced as a deadline', async () => {

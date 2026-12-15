@@ -1,0 +1,180 @@
+// What an upstream's error body may contribute to a report or a trace:
+// identifiers, never text. These tests are the containment property.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  PARAM_VOCABULARY,
+  reasonFields,
+  reasonLabel,
+  reasonParam,
+  reasonReportFields,
+  shouldReadErrorReason,
+  upstreamErrorReason,
+} from '../src/upstreamErrorReason.mjs';
+import { buildErrorReport, ERROR_CODES } from '../src/errorReport.mjs';
+import { sanitizeTrace } from '../src/trace.mjs';
+
+const env = (error) => JSON.stringify({ error });
+const SECRET = 'the launch codes are 0000';
+
+test('an OpenAI-shaped envelope gives code, type and param, never the message', () => {
+  const reason = upstreamErrorReason(env({
+    message: `Unsupported parameter: 'max_tokens'. ${SECRET}`,
+    type: 'invalid_request_error',
+    param: 'max_tokens',
+    code: 'unsupported_parameter',
+  }));
+  assert.deepEqual(reason, { code: 'unsupported_parameter', type: 'invalid_request_error', param: 'max_tokens' });
+  assert.equal(JSON.stringify(reason).includes('launch'), false);
+});
+
+test('each member is optional and a null is not a value', () => {
+  assert.deepEqual(upstreamErrorReason(env({ message: 'x', type: 'invalid_request_error', param: null, code: null })), { type: 'invalid_request_error' });
+  assert.deepEqual(upstreamErrorReason(env({ message: 'x' })), {});
+});
+
+test('OpenRouter: the provider envelope inside metadata.raw is read; the outer numeric code is not a code', () => {
+  const body = JSON.stringify({
+    error: {
+      message: 'Provider returned error',
+      code: 400,
+      metadata: {
+        provider_name: 'Azure',
+        raw: env({ message: `Invalid 'reasoning.effort': ${SECRET}`, type: 'invalid_request_error', param: 'reasoning.effort', code: 'unsupported_value' }),
+      },
+    },
+    user_id: 'org_x',
+  });
+  assert.deepEqual(upstreamErrorReason(body), { code: 'unsupported_value', type: 'invalid_request_error', param: 'reasoning.effort' });
+  // raw as an object, and raw as prose (not JSON): nothing is taken from prose.
+  assert.deepEqual(
+    upstreamErrorReason(JSON.stringify({ error: { message: 'x', code: 400, metadata: { raw: { error: { code: 'context_length_exceeded', message: SECRET } } } } })),
+    { code: 'context_length_exceeded' },
+  );
+  assert.deepEqual(upstreamErrorReason(JSON.stringify({ error: { message: 'x', code: 400, metadata: { raw: `no endpoints: ${SECRET}` } } })), {});
+  // The provider's word wins member by member; the gateway's fills the rest.
+  assert.deepEqual(
+    upstreamErrorReason(JSON.stringify({ error: { message: 'x', code: 'gateway_code', type: 'gateway_type', metadata: { raw: env({ code: 'provider_code' }) } } })),
+    { code: 'provider_code', type: 'gateway_type' },
+  );
+});
+
+test('Anthropic, Google and bare envelopes', () => {
+  assert.deepEqual(
+    upstreamErrorReason(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: `max_tokens: ${SECRET}` } })),
+    { type: 'invalid_request_error' },
+  );
+  assert.deepEqual(
+    upstreamErrorReason(JSON.stringify([{ error: { code: 400, message: SECRET, status: 'INVALID_ARGUMENT' } }])),
+    { code: 'INVALID_ARGUMENT' },
+  );
+  assert.deepEqual(upstreamErrorReason(JSON.stringify({ code: 'model_not_found', message: SECRET })), { code: 'model_not_found' });
+  assert.deepEqual(upstreamErrorReason(JSON.stringify({ error: SECRET, code: 'bad_request' })), { code: 'bad_request' });
+});
+
+test('a value that is not identifier-shaped is dropped whole, never truncated', () => {
+  for (const bad of [SECRET, 'two words', 'quote"d', 'a/b', '<b>x</b>', 'x'.repeat(65), 'x', '', 400, null, { a: 1 }, ['a'], '9lives', 'ünïcode']) {
+    assert.equal(reasonLabel(bad), undefined, JSON.stringify(bad));
+    assert.deepEqual(upstreamErrorReason(env({ code: bad, type: bad, message: 'm' })), {}, JSON.stringify(bad));
+  }
+  assert.equal(reasonLabel('unsupported_parameter'), 'unsupported_parameter');
+  assert.equal(reasonLabel('INVALID_ARGUMENT'), 'INVALID_ARGUMENT');
+  assert.equal(reasonLabel('invalid_request_error.sub-code'), 'invalid_request_error.sub-code');
+});
+
+test('param is rebuilt from the vocabulary: indexes dropped, cut at the first unknown name', () => {
+  assert.equal(reasonParam('max_tokens'), 'max_tokens');
+  assert.equal(reasonParam('messages[2].content'), 'messages.content');
+  assert.equal(reasonParam('messages.[2].content[0].image_url.url'), 'messages.content.image_url.url');
+  assert.equal(reasonParam('messages.0.role'), 'messages.role');
+  assert.equal(reasonParam('reasoning.effort'), 'reasoning.effort');
+  assert.equal(reasonParam('thinking.budget_tokens'), 'thinking.budget_tokens');
+  assert.equal(reasonParam('text.format.schema'), 'text.format.schema');
+  // Names the caller chose are request content: the path stops there.
+  assert.equal(reasonParam('tools[0].function.parameters.properties.patient_ssn'), 'tools.function.parameters.properties._other');
+  assert.equal(reasonParam('metadata.my_customer_name'), 'metadata._other');
+  assert.equal(reasonParam('response_format.json_schema.schema.properties.diagnosis.type'), 'response_format.json_schema.schema.properties._other');
+  assert.equal(reasonParam('launch_codes'), '_other');
+  assert.equal(reasonParam(SECRET), '_other');
+  assert.equal(reasonParam("messages['my secret'].content"), 'messages.content');
+  // Bounded: depth, input length, type.
+  assert.equal(reasonParam('items.items.items.items.items.items.items.items'), 'items.items.items.items.items.items');
+  assert.equal(reasonParam(`messages.${'content.'.repeat(60)}role`), undefined);
+  for (const bad of ['', '[0]', '...', null, undefined, 7, { a: 1 }]) assert.equal(reasonParam(bad), undefined);
+  // Idempotent, so a boundary can apply it to a value already reduced.
+  for (const p of ['messages[2].content', 'tools[0].function.parameters.properties.x', 'nope']) {
+    assert.equal(reasonParam(reasonParam(p)), reasonParam(p));
+  }
+});
+
+test('every character of a param comes from the vocabulary', () => {
+  const allowed = new Set([...PARAM_VOCABULARY, '_other']);
+  const inputs = [
+    'messages[0].content[1].text', 'tools[3].function.name', `a.${SECRET}`, 'input[0].content[0].image_url',
+    'metadata.user secret key', 'tool_choice.function.name.extra.deep.path', 'ünïcode.content', 'messages.<script>',
+  ];
+  for (const input of inputs) {
+    const out = reasonParam(input);
+    if (out === undefined) continue;
+    for (const segment of out.split('.')) assert.ok(allowed.has(segment), `${input} -> ${out}`);
+  }
+  // The vocabulary itself is plain field names.
+  for (const name of PARAM_VOCABULARY) assert.match(name, /^[A-Za-z][A-Za-z0-9_]{0,31}$/);
+});
+
+test('bodies that are not an error envelope give nothing, and nothing throws', () => {
+  for (const text of [undefined, null, '', 'upstream connect error', '<html>502</html>', '[]', 'null', '7', '"str"', '{"error":null}', '{', 'x'.repeat(70_000)]) {
+    assert.deepEqual(upstreamErrorReason(text), {}, String(text).slice(0, 20));
+  }
+  // Too large to be an envelope: not parsed even though it is valid JSON.
+  assert.deepEqual(upstreamErrorReason(JSON.stringify({ error: { code: 'real_code', message: 'm'.repeat(70_000) } })), {});
+});
+
+test('which statuses are read', () => {
+  for (const s of [400, 402, 403, 404, 413, 422]) assert.equal(shouldReadErrorReason(s), true, String(s));
+  for (const s of [200, 399, 401, 429, 500, 502, undefined, '400']) assert.equal(shouldReadErrorReason(s), false, String(s));
+});
+
+test('the report boundary: upstream_type is identifier-shaped, upstream_param is rebuilt again', () => {
+  const report = buildErrorReport(ERROR_CODES.UPSTREAM_ERROR_STATUS, {
+    upstream_status: 400,
+    ...reasonReportFields({ code: 'unsupported_parameter', type: 'invalid_request_error', param: 'messages[0].content' }),
+  });
+  assert.equal(report.upstream_code, 'unsupported_parameter');
+  assert.equal(report.upstream_type, 'invalid_request_error');
+  assert.equal(report.upstream_param, 'messages.content');
+  // Handed raw values by a careless call site, the boundary still holds.
+  const careless = buildErrorReport(ERROR_CODES.UPSTREAM_ERROR_STATUS, {
+    upstream_status: 400,
+    upstream_code: SECRET,
+    upstream_type: SECRET,
+    upstream_param: `tools[0].function.parameters.properties.${SECRET}`,
+  });
+  assert.equal('upstream_code' in careless, false);
+  assert.equal('upstream_type' in careless, false);
+  assert.equal(careless.upstream_param, 'tools.function.parameters.properties._other');
+  assert.equal(JSON.stringify(careless).includes('launch'), false);
+  // Absent stays absent.
+  assert.deepEqual(reasonReportFields(undefined), {});
+  assert.deepEqual(reasonReportFields({}), {});
+});
+
+test('the trace boundary: a failed candidate carries the reduced reason and nothing else', () => {
+  const trace = sanitizeTrace({
+    route: {
+      chosen: 'openrouter',
+      failed: [
+        { provider: 'azure', status: 400, code: 'unsupported_value', type: 'invalid_request_error', param: 'reasoning.effort', message: SECRET, kind: 'x' },
+        { provider: 'venice', status: 400, code: SECRET, type: 'two words', param: `metadata.${SECRET}` },
+        { provider: 'fireworks', status: 503 },
+      ],
+    },
+  });
+  assert.deepEqual(trace.route.failed, [
+    { provider: 'azure', status: 400, class: 'http_4xx', code: 'unsupported_value', type: 'invalid_request_error', param: 'reasoning.effort' },
+    { provider: 'venice', status: 400, class: 'http_4xx', param: 'metadata._other' },
+    { provider: 'fireworks', status: 503, class: 'http_5xx' },
+  ]);
+  assert.equal(JSON.stringify(trace).includes('launch'), false);
+  assert.deepEqual(reasonFields({ code: 'a', type: 'ok_type', param: 'model' }), { type: 'ok_type', param: 'model' });
+});

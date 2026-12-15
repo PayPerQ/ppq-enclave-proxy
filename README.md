@@ -710,6 +710,20 @@ a shape (`trace.mjs`, `sanitizeTrace`):
   this API means the caller's own balance. The trace and the settle still
   carry the upstream's real status, and the error report carries
   `reason: PROVIDER_ACCOUNT`.
+- **What an upstream's 4xx was about** (`upstreamErrorReason.mjs`): when an
+  upstream answers 4xx (other than 401 and 429), three machine fields of its
+  error envelope are read: the provider's own error `code` and `type`
+  (`unsupported_parameter`, `invalid_request_error`), kept only when the whole
+  value is identifier-shaped (letters, digits, `_ . -`, at most 64 characters,
+  no spaces), and the request field it named (`param`), rebuilt from a closed
+  list of request-field names with indexes dropped and cut at the first name
+  that is not on the list (`tools[0].function.parameters.properties.ssn`
+  leaves as `tools.function.parameters.properties._other`), because a path
+  can run into names the caller chose. They ride each `failed` candidate in
+  the trace and the error report (`upstream_code`, `upstream_type`,
+  `upstream_param`). The envelope's `message` is never read: it can quote the
+  request. What PayPerQ learns is which kind of error a provider raised and
+  about which field of the request, not any value in it.
 - **How the stream ended:** `clean`, `upstream_error`, `client_abort` or
   `cap_hit`.
 - **Two header-derived scalars, both bounded:** `client_request_id`, the
