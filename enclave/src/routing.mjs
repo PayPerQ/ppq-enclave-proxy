@@ -1100,7 +1100,10 @@ export function applySpendCap(payload, cap) {
  */
 export function isPaidWebSearchTool(t) {
   const type = t?.type;
-  return typeof type === 'string' && (type === 'openrouter:web_search' || type.startsWith('web_search'));
+  return (
+    typeof type === 'string' &&
+    (type.startsWith('openrouter:') || type.startsWith('web_search') || type.startsWith('web_fetch'))
+  );
 }
 
 /**

@@ -323,3 +323,10 @@ test('responses free strip drops caller fallback routing', () => {
   applyResponsesFreeModelStrip(body);
   assert.deepEqual(body, { model: 'openrouter/free', max_tokens: 5 });
 });
+
+test('responses free strip removes other upstream-run tools', () => {
+  const keep = { type: 'function', name: 'f' };
+  const body = { model: 'openrouter/free', tools: [{ type: 'openrouter:web_fetch' }, { type: 'web_fetch_20250910', name: 'web_fetch' }, keep] };
+  applyResponsesFreeModelStrip(body);
+  assert.deepEqual(body.tools, [keep]);
+});

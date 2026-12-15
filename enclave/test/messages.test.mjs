@@ -477,3 +477,10 @@ test('messages free strip drops caller fallback routing', () => {
   applyMessagesFreeModelStrip(body);
   assert.deepEqual(body, { model: 'openrouter/free', max_tokens: 5 });
 });
+
+test('messages free strip removes other upstream-run tools', () => {
+  const keep = { name: 'f', input_schema: { type: 'object' } };
+  const body = { model: 'openrouter/free', tools: [{ type: 'openrouter:web_fetch' }, { type: 'web_fetch_20250910', name: 'web_fetch' }, keep] };
+  applyMessagesFreeModelStrip(body);
+  assert.deepEqual(body.tools, [keep]);
+});

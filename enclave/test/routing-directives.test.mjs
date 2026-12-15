@@ -37,6 +37,13 @@ test('free strip drops caller fallback routing and keeps provider', () => {
   });
 });
 
+test('free strip removes other upstream-run tools', () => {
+  const fn = { type: 'function', function: { name: 'f' } };
+  const p = { model: 'ppq/free', tools: [{ type: 'openrouter:web_fetch' }, { type: 'web_fetch_20250910', name: 'web_fetch' }, fn] };
+  applyFreeModelStrip(p);
+  assert.deepEqual(p.tools, [fn]);
+});
+
 test('free strip removes the web_search tool but keeps other tools', () => {
   const p = {
     model: 'ppq/free',

@@ -563,7 +563,9 @@ export function applyMessagesFreeModelStrip(body) {
   if ('plugins' in body) delete body.plugins;
   if (!Array.isArray(body.tools)) return;
   const isWebSearch = (t) =>
-    isPlainRecord(t) && typeof t.type === 'string' && (t.type.startsWith('web_search') || t.type === 'openrouter:web_search');
+    isPlainRecord(t) &&
+    typeof t.type === 'string' &&
+    (t.type.startsWith('web_search') || t.type.startsWith('web_fetch') || t.type.startsWith('openrouter:'));
   const removed = body.tools.filter(isWebSearch);
   if (removed.length === 0) return;
   body.tools = body.tools.filter((t) => !isWebSearch(t));
