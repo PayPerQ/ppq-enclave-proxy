@@ -240,6 +240,7 @@ import {
 import { listenWithProxyProtocol } from './proxyListener.mjs';
 import { createTraceRecorder, describeRequestShape, resolveRequestId, routeBailField } from './trace.mjs';
 import { FirstTokenDetector, detectFirstTokenKind } from './firstToken.mjs';
+import { FIRST_TOKEN_DEADLINE_CLASS, echoedModelIds, firstTokenDeadlineMs } from './fireworksSpot.mjs';
 import { UpstreamOutcomeDetector } from './upstreamOutcome.mjs';
 import { createCounters } from './counters.mjs';
 import { pinHpHost } from './hpHosts.mjs';
@@ -558,14 +559,34 @@ const piiDetector = (() => {
  * cancel it while the headers are still pending (#411): for a non-streaming
  * upstream that wait is the whole generation, and until then nothing could be
  * cancelled in it. A destroyed request resolves through the 'error' arm.
+ *
+ * `deadlineMs` (optional) bounds the wait for the status line: past it the
+ * request is destroyed and the attempt resolves `{ ok: false, deadline: true }`,
+ * a failed candidate like any other, so the next one is tried. Only a
+ * candidate hp gave a `first_token_deadline` has one (fireworksSpot.mjs), and
+ * never the last candidate: with nothing behind it, waiting is the better
+ * answer. The timer is cleared the moment the status line arrives, so a
+ * response that has started is never cut by it.
  */
-function attemptUpstream(opts, bodyStr, onRequest) {
+function attemptUpstream(opts, bodyStr, onRequest, deadlineMs) {
   return new Promise((resolve) => {
+    let timer = null;
+    let deadlineHit = false;
     const r = https.request(opts, (res) => {
+      if (timer) clearTimeout(timer);
       const code = res.statusCode || 0;
       resolve({ ok: code >= 200 && code < 300, statusCode: code, res });
     });
-    r.on('error', (e) => resolve({ ok: false, error: e }));
+    r.on('error', (e) => {
+      if (timer) clearTimeout(timer);
+      resolve({ ok: false, error: e, ...(deadlineHit ? { deadline: true } : {}) });
+    });
+    if (deadlineMs > 0) {
+      timer = setTimeout(() => {
+        deadlineHit = true;
+        r.destroy(new Error('first-token deadline'));
+      }, deadlineMs);
+    }
     if (onRequest) onRequest(r);
     r.write(bodyStr);
     r.end();
@@ -2316,13 +2337,18 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
     if (clientGone) return abandonBeforeUpstream(cand.provider, undefined, skippedCandidates, failedCandidates);
     // Who is about to be asked, for the close handler (ABORT_DRAIN_PROVIDERS).
     inFlightProvider = cand.provider;
+    // A candidate hp bounded (Fireworks Spot) is given up on at its deadline
+    // and the next one is tried; the last candidate is always waited out,
+    // and so is a direct-only model's: past its one upstream there is only a refusal.
+    const deadlineMs =
+      terminal || directOnly ? undefined : firstTokenDeadlineMs(cand, basePayload, Buffer.byteLength(spec.bodyStr));
     // The request leaves for an upstream: the origin of time-to-first-token.
     // Only here, after every skip above, so a candidate passed over before
     // sending never sets it; first-write-wins, so the next candidate or the
     // re-attest retry below does not move it and a failed attempt stays
     // inside the window, as it does for the user.
     traceRec.mark('upstreamSent');
-    let attempt = await attemptUpstream(spec.opts, spec.bodyStr, onUpstreamRequest);
+    let attempt = await attemptUpstream(spec.opts, spec.bodyStr, onUpstreamRequest, deadlineMs);
     if (spec.apiStyle === 'tinfoil' && attempt.statusCode === KEY_CONFIG_MISMATCH_STATUS) {
       // The router rotated its HPKE key under a cached attestation: the body
       // was sealed to a key it no longer holds. Refetch, reseal, retry once;
@@ -2413,11 +2439,14 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
     } else if (attempt.res) {
       drain(attempt.res);
     }
-    log(`upstream ${cand.provider} failed: ${attempt.statusCode || attempt.error?.message || 'unknown'}`);
+    log(`upstream ${cand.provider} failed: ${attempt.statusCode || attempt.error?.message || 'unknown'}${attempt.deadline ? ` after ${deadlineMs} ms` : ''}`);
     lastFailure = { provider: cand.provider, status: attempt.statusCode };
     failedCandidates.push({
       provider: cand.provider,
       status: attempt.statusCode,
+      // Dropped at its first-token deadline: named, so hp can tell a slow
+      // Spot answer (whose prompt Fireworks still bills) from a dead socket.
+      ...(attempt.deadline ? { class: FIRST_TOKEN_DEADLINE_CLASS } : {}),
       ...(failureKind ? { kind: failureKind } : {}),
       ...failureLabels,
     });
@@ -2559,7 +2588,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
   const rewriter = chosenDirect
     ? chosen.spec.apiStyle === 'openai-responses' || chosen.spec.provider === VENICE_CLAUDE_PROVIDER
       ? new ModelKeyRewriter(chosen.spec.upstreamModel, chosen.spec.orSlug)
-      : directResponseRewriter(chosen.spec.upstreamModel, chosen.spec.orSlug)
+      : directResponseRewriter(chosen.spec.upstreamModel, chosen.spec.orSlug, echoedModelIds(chosen.spec.provider, chosen.spec.upstreamModel))
     : new Rebrander();
 
   // For EHBP requests, chunk-encrypt the response back to the browser. Writes
@@ -5533,6 +5562,11 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
     // Nobody is waiting: send nothing (the chat loop's pre-send guard).
     if (clientGone) return abandonBeforeUpstream(cand.provider, undefined);
     relayInFlightProvider = cand.provider;
+    // The chat loop's rule: a candidate hp bounded (Fireworks Spot) is given
+    // up on at its first-token deadline and the next upstream is tried.
+    // OpenRouter is always behind a direct candidate here, except for a
+    // direct-only model, whose one upstream is waited out.
+    const deadlineMs = relayDirectOnly ? undefined : firstTokenDeadlineMs(cand, projected.body, Buffer.byteLength(directStr));
     traceRec.mark('upstreamSent');
     const direct = await attemptUpstream(
       { host: '127.0.0.1', port, servername: cand.host, method: 'POST', path: directPath, headers: directHeaders },
@@ -5543,6 +5577,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
           if (relayPendingReq === r) relayPendingReq = null;
         });
       },
+      deadlineMs,
     );
     relayPendingReq = null;
     if (direct.ok) {
@@ -5590,10 +5625,11 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
     } else if (direct.res) {
       drain(direct.res);
     }
-    log(`${d.name} upstream ${cand.provider} failed: ${direct.statusCode || direct.error?.message || 'unknown'}`);
+    log(`${d.name} upstream ${cand.provider} failed: ${direct.statusCode || direct.error?.message || 'unknown'}${direct.deadline ? ` after ${deadlineMs} ms` : ''}`);
     failedCandidates.push({
       provider: cand.provider,
       status: direct.statusCode,
+      ...(direct.deadline ? { class: FIRST_TOKEN_DEADLINE_CLASS } : {}),
       ...(failureKind ? { kind: failureKind } : {}),
       ...failureLabels,
     });
@@ -6264,7 +6300,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
   const rewriter = chosenDirect
     ? d.directRewriter
       ? d.directRewriter(chosenDirect)
-      : directResponseRewriter(chosenDirect.upstreamModel, chosenDirect.orSlug)
+      : directResponseRewriter(chosenDirect.upstreamModel, chosenDirect.orSlug, echoedModelIds(chosenDirect.provider, chosenDirect.upstreamModel))
     : null;
   const rewrite = (buf) => (buf && rewriter ? rewriter.feed(buf) : buf);
   // An answer that cannot go on (a restorer that failed, a line past the

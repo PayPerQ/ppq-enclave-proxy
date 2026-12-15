@@ -61,11 +61,17 @@ export class Rebrander extends StreamReplacer {
 /**
  * Response rewriter for a DIRECT upstream: hide the wire model id behind the
  * public slug (+ the OpenRouter rebrand, harmless if the token never appears).
+ *
+ * `echoedIds` are further wire ids the answer may name instead of the one that
+ * was sent: a Fireworks Spot router answers under its Standard model id
+ * (fireworksSpot.mjs echoedModelIds). Each is hidden the same way.
  */
-export function directResponseRewriter(upstreamModelId, orSlug) {
+export function directResponseRewriter(upstreamModelId, orSlug, echoedIds = []) {
   const pairs = [];
-  if (upstreamModelId && orSlug && upstreamModelId !== orSlug) {
-    pairs.push([upstreamModelId, orSlug]);
+  for (const id of [upstreamModelId, ...echoedIds]) {
+    if (id && orSlug && id !== orSlug && !pairs.some(([needle]) => needle === id)) {
+      pairs.push([id, orSlug]);
+    }
   }
   pairs.push(['OPENROUTER', 'PPQ.AI']);
   return new StreamReplacer(pairs);
