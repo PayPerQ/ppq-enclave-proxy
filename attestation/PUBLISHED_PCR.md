@@ -8,6 +8,25 @@ Rebuild from the tagged commit with `./scripts/build-enclave.sh` and confirm you
 get the identical `PCR0`. If it matches, the running enclave is provably built
 from this source.
 
+## v0.105.0 (2026-12-15) — Fireworks Spot is served as its own provider, `fireworks-spot`, with a first-token deadline (#582)
+
+- A candidate with provider `fireworks-spot` is now admitted. It reaches `api.fireworks.ai` with the Fireworks key the enclave already holds, on the chat-completions and `/v1/messages` paths, and only under a Spot router id (`accounts/fireworks/routers/<model>-spot`); a `fireworks-spot` candidate naming any other model is skipped. Spot is Fireworks' best-effort tier of the same models: **the recipient is unchanged**, and a request Spot refuses (`429`, `503` or any other non-2xx) is served by the next candidate, as with every provider.
+- A direct candidate may carry `first_token_deadline` from horse-power (`base_ms`, `per_1k_input_tokens_ms`, `per_output_token_ms`, `assumed_output_tokens`, `max_ms`). When it does, and another candidate remains, the enclave cancels the attempt if no response headers have arrived by the deadline (clamped to 1 to 180 seconds) and tries the next candidate. Nothing has reached the caller at that point. An attempt that has started answering is never cancelled or replayed.
+- An attempt dropped at its deadline is reported in the settle trace as `route.failed[{provider, class: "deadline"}]`, with no status. No request content is involved: the trace holds the provider name and the class.
+- The model id a Spot answer carries (the Standard model id, or the router id on a non-streaming `/v1/messages` answer) is rewritten to the public model slug before the answer leaves the enclave, like every other wire id.
+- Requests that carry an image are not sent to a `fireworks-spot` candidate.
+- Built on v0.104.0 (`8c52d29`) with #582 alone. Backend counterpart: PayPerQ/horse-power#1604.
+
+| | |
+|---|---|
+| PCR0 | `3f2721bc545cc522e3a30a2608c001bb292c82b9f5461a63644141cd295589d9f2d8a6b29a81e83489e410f6a9481240` |
+| PCR1 | `4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493` (unchanged) |
+| PCR2 | `2c48e47f4a77dfc0988420f0efaf321c6a60aea75ae0ae14b55bc65484c0cb96650a76060d08988944b3cd65478ffac5` |
+| Source | `787f772` |
+| Build | run 49541269800 |
+| Cutover | run 49573491072; fleet refresh 49575528062, Successful (15:32Z–15:54Z) |
+| Previous | `63f9249299b902b821afc77f7908657c2f2763e64f0cdb322ae77b0f7d2df6437cc0c3f3c0c05fe7fff2524fb9c2080a` (v0.104.0) pruned |
+
 ## v0.104.0 (2026-12-15) — Claude's reasoning titles are written by Claude Haiku 5.5 instead of gpt-4o-mini (#580); free-model requests drop fallback routing and upstream-run tools (#583)
 
 - For a caller that sends `x-ppq-reasoning-titles: 1`, each paragraph of Claude's reasoning summary is now sent to `anthropic/claude-haiku-5.5` for its title, in place of `openai/gpt-4o-mini`, on every route that titles it (anthropic, respan and OpenRouter). **This changes the recipient**: OpenAI no longer receives those paragraphs. What is sent is unchanged (one paragraph, up to 1,200 characters, PII placeholders not restored, over OpenRouter on PayPerQ's key with `provider: { zdr: true }`), and OpenRouter serves Haiku 5.5 with zero data retention only on Google Vertex and Amazon Bedrock. Without the header, nothing is sent.
