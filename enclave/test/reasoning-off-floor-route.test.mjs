@@ -50,6 +50,10 @@ const CASES = {
   'openai/gpt-5.5': { deployment: 'gpt-5.5' },
   // No floor and Azure down: OpenRouter gets the caller's directive.
   'openai/gpt-5.4': { deployment: 'gpt-5.4' },
+  // Azure down with UNEQUAL floors: each leg must get its own.
+  'openai/gpt-5.1-codex': { deployment: 'gpt-5.1-codex', azure: 'low', openrouter: 'minimal' },
+  // Azure down, only Azure marked: OpenRouter gets the caller's directive.
+  'openai/gpt-5.2-codex': { deployment: 'gpt-5.2-codex', azure: 'low' },
   // A value outside the vocabulary is ignored, not forwarded.
   'openai/gpt-5.2': { deployment: 'gpt-5.2', azure: 'medium', openrouter: 'xhigh' },
 };
@@ -80,7 +84,7 @@ function fakeHp({ key, cert }) {
 }
 
 // Deployments the fake Azure answers 503 for, so the OpenRouter leg serves.
-const AZURE_DOWN = new Set(['gpt-5-mini', 'gpt-5.4', 'gpt-5.2']);
+const AZURE_DOWN = new Set(['gpt-5-mini', 'gpt-5.4', 'gpt-5.2', 'gpt-5.1-codex', 'gpt-5.2-codex']);
 
 const evt = (ev) => `event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`;
 const USAGE = { input_tokens: 11, output_tokens: 16, total_tokens: 27, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 9 } };
@@ -231,6 +235,21 @@ test('reasoning off on a model that cannot turn it off: each leg is sent the eff
 
     const orHigh = await send('openai/gpt-5-mini', { reasoning: { effort: 'high' } });
     assert.deepEqual(orHigh.openrouter[0].reasoning, { effort: 'high' });
+
+    // Unequal floors across a fallback: Azure is sent its `low`, fails, and
+    // OpenRouter is sent its own `minimal`, not Azure's.
+    const unequal = await send('openai/gpt-5.1-codex', { reasoning_effort: 'none' });
+    assert.equal(unequal.azure[0].reasoning?.effort, 'low');
+    assert.equal(unequal.openrouter[0].reasoning_effort, 'minimal');
+    assert.equal(unequal.settle.provider, 'openrouter');
+    const unequalObject = await send('openai/gpt-5.1-codex', { reasoning: { enabled: false } });
+    assert.equal(unequalObject.azure[0].reasoning?.effort, 'low');
+    assert.deepEqual(unequalObject.openrouter[0].reasoning, { effort: 'minimal' });
+
+    // Only Azure marked: the unmarked OpenRouter fallback gets the original.
+    const orUnmarked = await send('openai/gpt-5.2-codex', { reasoning_effort: 'none' });
+    assert.equal(orUnmarked.azure[0].reasoning?.effort, 'low');
+    assert.equal(orUnmarked.openrouter[0].reasoning_effort, 'none');
 
     // No floor from hp: both legs get the caller's own directive, as before.
     const honoured = await send('openai/gpt-5.5', { reasoning_effort: 'none' });
