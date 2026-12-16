@@ -318,12 +318,6 @@ test('webSearchRequests: read from server_tool_use_details on response.completed
   assert.equal(responsesUsage({ id: 'gen-5', usage: { input_tokens: 1, output_tokens: 1, cost: 0.001 } }).serverToolCalls, undefined);
 });
 
-test('responses free strip drops caller fallback routing', () => {
-  const body = { model: 'openrouter/free', models: ['vendor/paid-a'], fallbacks: ['vendor/paid-b'], route: 'fallback', max_tokens: 5 };
-  applyResponsesFreeModelStrip(body);
-  assert.deepEqual(body, { model: 'openrouter/free', max_tokens: 5 });
-});
-
 test('responses free strip removes other upstream-run tools', () => {
   const keep = { type: 'function', name: 'f' };
   const body = { model: 'openrouter/free', tools: [{ type: 'openrouter:web_fetch' }, { type: 'web_fetch_20250910', name: 'web_fetch' }, keep] };

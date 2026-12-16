@@ -36,6 +36,7 @@ import {
   transformPayload,
   applySafetyIdentifier,
   applyFreeModelStrip,
+  stripFallbackRouting,
   applySpendCap,
   applyAutoRouterConfig,
   parseAutoRouter,
@@ -5360,6 +5361,9 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
     return { pii_redaction_calls: piiCalls, pii_redaction_input_tokens: piiInputTokens };
   };
 
+  // Only the authorized model may answer, as on the chat path. Before the
+  // identity below, which reads a fallback list to decide who is reached.
+  stripFallbackRouting(body);
   // The output cap (#987) lands on the dialect's own output field.
   if (auth.max_tokens_cap) {
     traceRec.setMaxTokensCap({ applied: true, cap: auth.max_tokens_cap });

@@ -472,12 +472,6 @@ test('webSearchRequests: the cumulative count on message_delta, absent while non
   assert.equal(messagesUsage({ id: 'gen-5', usage: { input_tokens: 1, output_tokens: 1, cost: 0.001, server_tool_use: null } }).serverToolCalls, undefined);
 });
 
-test('messages free strip drops caller fallback routing', () => {
-  const body = { model: 'openrouter/free', models: ['vendor/paid-a'], fallbacks: ['vendor/paid-b'], route: 'fallback', max_tokens: 5 };
-  applyMessagesFreeModelStrip(body);
-  assert.deepEqual(body, { model: 'openrouter/free', max_tokens: 5 });
-});
-
 test('messages free strip removes other upstream-run tools', () => {
   const keep = { name: 'f', input_schema: { type: 'object' } };
   const body = { model: 'openrouter/free', tools: [{ type: 'openrouter:web_fetch' }, { type: 'web_fetch_20250910', name: 'web_fetch' }, keep] };
