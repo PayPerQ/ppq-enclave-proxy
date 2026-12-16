@@ -82,7 +82,19 @@ export const PARAM_VOCABULARY = Object.freeze(new Set([
   'reasoning_content', 'status', 'required', 'properties', 'items', 'enum', 'additionalProperties',
 ]));
 
-/** Marks a path cut at a segment outside the vocabulary. */
+/**
+ * Members whose own members are named by the CALLER, not by the API: a JSON
+ * schema's `properties`, the two metadata maps, `logit_bias` (token ids), a
+ * tool call's `arguments`, and a tool-use block's `input`. The path stops at
+ * one of these whatever follows, because the next segment is the caller's
+ * text even when it happens to spell a field name (`properties.reasoning`).
+ * `input` is the Responses API's own top-level member, so it is caller-keyed
+ * only below the top level.
+ */
+export const CALLER_KEYED_MEMBERS = Object.freeze(new Set(['properties', 'metadata', 'client_metadata', 'logit_bias', 'arguments']));
+const CALLER_KEYED_BELOW_TOP = Object.freeze(new Set(['input']));
+
+/** Marks a path cut at a segment outside the vocabulary, or below a caller-keyed member. */
 export const PARAM_OTHER = '_other';
 const PARAM_MAX_SEGMENTS = 6;
 const PARAM_MAX_INPUT_CHARS = 256;
@@ -91,9 +103,15 @@ const PARAM_MAX_INPUT_CHARS = 256;
  * A provider's `param`, rebuilt from PARAM_VOCABULARY: `messages[2].content`
  * becomes `messages.content`, `tools[0].function.parameters.properties.ssn`
  * becomes `tools.function.parameters.properties._other`, and a value that
- * starts outside the vocabulary becomes `_other`. Undefined when there is no
- * param. Idempotent, so a boundary may apply it again to a value it was
- * handed.
+ * starts outside the vocabulary becomes `_other`. Anything below a
+ * caller-keyed member (CALLER_KEYED_MEMBERS) is cut the same way, in the
+ * vocabulary or not. Undefined when there is no param. Idempotent, so a
+ * boundary may apply it again to a value it was handed.
+ *
+ * What this does and does not promise: every segment of the result is a word
+ * from the fixed list, never the caller's spelling of anything else. A name
+ * the caller chose can still appear only if it is itself one of those words
+ * AND sits where this function does not know the names are the caller's.
  */
 export function reasonParam(value) {
   if (typeof value !== 'string' || value.length === 0 || value.length > PARAM_MAX_INPUT_CHARS) return undefined;
@@ -106,11 +124,18 @@ export function reasonParam(value) {
   const out = [];
   for (const segment of segments) {
     if (out.length >= PARAM_MAX_SEGMENTS) break;
+    // `_other` only ever ends a path this function built; keeping it as the
+    // end is what makes a second pass a no-op.
     if (!PARAM_VOCABULARY.has(segment)) {
       out.push(PARAM_OTHER);
       break;
     }
+    const callerKeyed = CALLER_KEYED_MEMBERS.has(segment) || (out.length > 0 && CALLER_KEYED_BELOW_TOP.has(segment));
     out.push(segment);
+    if (callerKeyed) {
+      if (out.length < segments.length) out.push(PARAM_OTHER);
+      break;
+    }
   }
   return out.join('.');
 }
@@ -168,11 +193,23 @@ export function upstreamErrorReason(text) {
 }
 
 /**
- * Whether a failed attempt's error body is read for a reason: a 4xx the
- * status alone does not already explain (401 a rejected key, 429 a rate
- * limit).
+ * Upstreams whose errors stay status-only. Tinfoil serves the `private/*`
+ * models: its answers arrive sealed, the enclave opens them, and nothing from
+ * inside one is reported beyond what the usage line already carries. An error
+ * envelope's identifiers are not content, but a private request is the one
+ * place where "nothing more leaves" is the whole promise, so it is kept.
  */
-export function shouldReadErrorReason(status) {
+export const STATUS_ONLY_PROVIDERS = Object.freeze(['tinfoil']);
+const STATUS_ONLY = new Set(STATUS_ONLY_PROVIDERS);
+
+/**
+ * Whether an upstream's error body is read for a reason: a 4xx the status
+ * alone does not already explain (401 a rejected key, 429 a rate limit),
+ * from a provider that is not status-only. The provider must be named:
+ * without one, nothing is read.
+ */
+export function shouldReadErrorReason(status, provider) {
+  if (typeof provider !== 'string' || provider === '' || STATUS_ONLY.has(provider)) return false;
   return Number.isInteger(status) && status >= 400 && status <= 499 && status !== 401 && status !== 429;
 }
 

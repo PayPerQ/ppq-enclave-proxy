@@ -3,6 +3,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  CALLER_KEYED_MEMBERS,
+  STATUS_ONLY_PROVIDERS,
   PARAM_VOCABULARY,
   reasonFields,
   reasonLabel,
@@ -13,6 +15,7 @@ import {
 } from '../src/upstreamErrorReason.mjs';
 import { buildErrorReport, ERROR_CODES } from '../src/errorReport.mjs';
 import { sanitizeTrace } from '../src/trace.mjs';
+import { TINFOIL_PROVIDER } from '../src/tinfoil.mjs';
 
 const env = (error) => JSON.stringify({ error });
 const SECRET = 'the launch codes are 0000';
@@ -130,9 +133,38 @@ test('bodies that are not an error envelope give nothing, and nothing throws', (
   assert.deepEqual(upstreamErrorReason(JSON.stringify({ error: { code: 'real_code', message: 'm'.repeat(70_000) } })), {});
 });
 
-test('which statuses are read', () => {
-  for (const s of [400, 402, 403, 404, 413, 422]) assert.equal(shouldReadErrorReason(s), true, String(s));
-  for (const s of [200, 399, 401, 429, 500, 502, undefined, '400']) assert.equal(shouldReadErrorReason(s), false, String(s));
+test('which statuses are read, and from whom', () => {
+  for (const s of [400, 402, 403, 404, 413, 422]) assert.equal(shouldReadErrorReason(s, 'azure'), true, String(s));
+  for (const s of [200, 399, 401, 429, 500, 502, undefined, '400']) assert.equal(shouldReadErrorReason(s, 'azure'), false, String(s));
+  // Tinfoil (the private models) stays status-only, whatever the status.
+  assert.deepEqual([...STATUS_ONLY_PROVIDERS], ['tinfoil']);
+  assert.equal(TINFOIL_PROVIDER, 'tinfoil', 'the status-only list names the provider as the candidate loop does');
+  for (const s of [400, 403, 404, 422]) assert.equal(shouldReadErrorReason(s, TINFOIL_PROVIDER), false, String(s));
+  // No provider named: nothing is read.
+  for (const p of [undefined, null, '', 7]) assert.equal(shouldReadErrorReason(400, p), false, String(p));
+  for (const p of ['openrouter', 'venice', 'fireworks', 'openai', 'anthropic']) assert.equal(shouldReadErrorReason(400, p), true, p);
+});
+
+test('param stops at a member whose members the caller names, even when the next name is a field name', () => {
+  assert.equal(reasonParam('tools[0].function.parameters.properties.reasoning'), 'tools.function.parameters.properties._other');
+  assert.equal(reasonParam('tools[0].function.parameters.properties.model.type'), 'tools.function.parameters.properties._other');
+  assert.equal(reasonParam('response_format.json_schema.schema.properties.name'), 'response_format.json_schema.schema.properties._other');
+  assert.equal(reasonParam('text.format.schema.items.properties.content'), 'text.format.schema.items.properties._other');
+  assert.equal(reasonParam('metadata.user'), 'metadata._other');
+  assert.equal(reasonParam('client_metadata.model'), 'client_metadata._other');
+  assert.equal(reasonParam('logit_bias.50256'), 'logit_bias');
+  assert.equal(reasonParam('logit_bias.name'), 'logit_bias._other');
+  assert.equal(reasonParam('messages[1].tool_calls[0].function.arguments.content'), 'messages.tool_calls.function.arguments._other');
+  assert.equal(reasonParam('messages[1].content[0].input.name'), 'messages.content.input._other');
+  // The member itself is still named, and `input` at the top is the API's own.
+  assert.equal(reasonParam('tools[0].function.parameters.properties'), 'tools.function.parameters.properties');
+  assert.equal(reasonParam('metadata'), 'metadata');
+  assert.equal(reasonParam('input[1].content[0].type'), 'input.content.type');
+  for (const member of CALLER_KEYED_MEMBERS) assert.ok(PARAM_VOCABULARY.has(member), member);
+  // Idempotent across the cut.
+  for (const p of ['tools[0].function.parameters.properties.reasoning', 'metadata.user', 'messages.content.input.name', 'logit_bias.1']) {
+    assert.equal(reasonParam(reasonParam(p)), reasonParam(p), p);
+  }
 });
 
 test('the report boundary: upstream_type is identifier-shaped, upstream_param is rebuilt again', () => {
@@ -177,4 +209,21 @@ test('the trace boundary: a failed candidate carries the reduced reason and noth
   ]);
   assert.equal(JSON.stringify(trace).includes('launch'), false);
   assert.deepEqual(reasonFields({ code: 'a', type: 'ok_type', param: 'model' }), { type: 'ok_type', param: 'model' });
+});
+
+// A Tinfoil answer cannot be driven from a test without its attestation, so
+// the rule that keeps it status-only is pinned at the source: every place the
+// server decides to read a reason names the provider it is deciding for, and
+// a reason is only ever extracted beside such a decision.
+test('every reason read in the server is decided per provider', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('../src/server.mjs', import.meta.url), 'utf8');
+  const decisions = [...src.matchAll(/shouldReadErrorReason\(([^()]*)\)/g)].map((m) => m[1].split(',').map((a) => a.trim()));
+  assert.equal(decisions.length, 5, 'two candidate loops, two passed-through reports (one decided twice)');
+  for (const args of decisions) {
+    assert.equal(args.length, 2, `status and provider: ${args.join(', ')}`);
+    assert.match(args[1], /^(cand\.provider|chosenProvider|servingProvider)$/);
+  }
+  const extractions = [...src.matchAll(/upstreamErrorReason\(/g)].length;
+  assert.equal(extractions, 4, 'a new extraction site must be decided per provider too, and counted here');
 });

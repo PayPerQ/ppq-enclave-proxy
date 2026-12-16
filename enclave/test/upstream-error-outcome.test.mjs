@@ -50,6 +50,7 @@ function readJson(req) {
 function fakeHp({ key, cert }) {
   const settles = [];
   const errors = [];
+  const order = [];
   const server = https.createServer({ key, cert }, async (req, res) => {
     const body = await readJson(req);
     if (req.url === '/enclave/authorize') {
@@ -59,11 +60,13 @@ function fakeHp({ key, cert }) {
         resolved_model: body.model, is_free: false, upstreams: [],
       }));
     }
-    if (req.url === '/enclave/settle') { settles.push(body); res.writeHead(200); return res.end('{}'); }
-    if (req.url === '/enclave/error') { errors.push(body); res.writeHead(204); return res.end(); }
+    // `order` is the sequence hp received them in, with the time: a report
+    // must never arrive after the settle of the request it is about.
+    if (req.url === '/enclave/settle') { settles.push(body); order.push({ kind: 'settle', id: body.request_id, at: Date.now() }); res.writeHead(200); return res.end('{}'); }
+    if (req.url === '/enclave/error') { errors.push(body); order.push({ kind: 'report', id: body.trace?.client_request_id, at: Date.now() }); res.writeHead(204); return res.end(); }
     res.writeHead(404); res.end();
   });
-  return { server, settles, errors };
+  return { server, settles, errors, order };
 }
 
 /** Fake OpenRouter: answers with whatever status the current request asks for. */
@@ -71,8 +74,11 @@ function fakeOpenRouter({ key, cert }) {
   let status = 200;
   // When set, the error body to answer with instead of the default refusal.
   let errorBody = null;
+  // When set, answers the next requests itself (a body that stalls, one that is too large).
+  let handler = null;
   const server = https.createServer({ key, cert }, async (req, res) => {
     await readJson(req);
+    if (handler) return handler(res);
     res.writeHead(status, { 'content-type': 'application/json' });
     if (status >= 400 && errorBody) return res.end(JSON.stringify(errorBody));
     res.end(JSON.stringify(
@@ -88,7 +94,7 @@ function fakeOpenRouter({ key, cert }) {
             usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 } },
     ));
   });
-  return { server, setStatus: (s, body = null) => { status = s; errorBody = body; } };
+  return { server, setStatus: (s, body = null) => { status = s; errorBody = body; handler = null; }, setHandler: (h) => { handler = h; } };
 }
 
 function chat(port, requestId) {
@@ -272,6 +278,54 @@ test('an upstream 4xx settles as upstream_error, a 2xx as clean', { skip: !haveO
     const labReport = hp.errors.find((e) => e.trace?.client_request_id === 'req-400-lab');
     assert.equal('upstream_code' in labReport, false);
     assert.equal(labReport.upstream_type, 'invalid_request_error');
+
+    // The error body does not arrive: the report does not wait for it past
+    // REASON_BODY_WAIT_MS (2 s). It goes out without a reason, once, while the
+    // body is still outstanding, and the settle still follows it.
+    const STALL_MS = 3500;
+    const envelope = JSON.stringify({ error: { message: 'late', type: 'invalid_request_error', code: 'unsupported_value', param: 'max_tokens' } });
+    let headersAt = 0;
+    or.setHandler((res) => {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.flushHeaders();
+      headersAt = Date.now();
+      setTimeout(() => res.end(envelope), STALL_MS);
+    });
+    const stalledAnswer = chat(inboundPort, 'req-400-stall');
+    const stalledReport = await waitFor(() => hp.errors.find((e) => e.trace?.client_request_id === 'req-400-stall'), `the stalled report\n${logs}`);
+    const reportedAfter = hp.order.find((o) => o.kind === 'report' && o.id === 'req-400-stall').at - headersAt;
+    assert.ok(reportedAfter >= 1900 && reportedAfter < STALL_MS, `reported at the 2 s bound, before the body ended (${reportedAfter} ms)`);
+    assert.equal(hp.settles.some((s) => s.request_id === 'req-400-stall'), false, 'not settled yet: the body is still outstanding');
+    assert.equal(stalledReport.code, 'upstream_error_status');
+    assert.equal(stalledReport.upstream_status, 400);
+    assert.equal('upstream_code' in stalledReport || 'upstream_type' in stalledReport || 'upstream_param' in stalledReport, false, 'no reason: the body had not been read');
+    const stalled = await stalledAnswer;
+    assert.equal(stalled.status, 400);
+    assert.match(stalled.body, /late/, 'the caller still gets the body when it does arrive');
+    await waitFor(() => hp.settles.find((s) => s.request_id === 'req-400-stall'), `the stalled settle\n${logs}`);
+    assert.equal(hp.errors.filter((e) => e.trace?.client_request_id === 'req-400-stall').length, 1, 'the body arriving late does not send a second report');
+
+    // An error body too large to be one never reaches the reason read. Its
+    // report must still precede its settle, not trail it by the 2 s timer.
+    or.setHandler((res) => {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'x'.repeat(300 * 1024), code: 'unsupported_value' } }));
+    });
+    const huge = await chat(inboundPort, 'req-400-huge');
+    assert.equal(huge.status, 400);
+    assert.deepEqual(JSON.parse(huge.body), { error: { message: 'upstream error', code: 400 } });
+    await waitFor(() => hp.settles.find((s) => s.request_id === 'req-400-huge'), `the oversized settle\n${logs}`);
+    const hugeOrder = hp.order.filter((o) => o.id === 'req-400-huge').map((o) => o.kind);
+    assert.deepEqual(hugeOrder, ['report', 'settle'], 'the report is sent before the settle, not after it');
+    const hugeReport = hp.errors.find((e) => e.trace?.client_request_id === 'req-400-huge');
+    assert.equal('upstream_code' in hugeReport, false, 'an oversized body is not parsed for a reason');
+
+    // Every passed-through error above: its report reached hp before its settle.
+    for (const id of ['req-4xx', 'req-402', 'req-403-mod', 'req-400-shape', 'req-400-param', 'req-400-lab', 'req-400-stall']) {
+      const kinds = hp.order.filter((o) => o.id === id).map((o) => o.kind);
+      assert.equal(kinds[0], 'report', `${id}: ${kinds.join(',')}`);
+      assert.equal(kinds.at(-1), 'settle', `${id}: ${kinds.join(',')}`);
+    }
 
     // A body that is not an error envelope: reported as before, without a reason.
     or.setStatus(404);

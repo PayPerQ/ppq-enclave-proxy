@@ -2444,7 +2444,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
     // every direct provider, bounded and timed; the two readings below
     // (Abliteration AI's kind, a lab's policy refusal) use the same text.
     let failureLabels = {};
-    if (attempt.res && shouldReadErrorReason(attempt.statusCode)) {
+    if (attempt.res && shouldReadErrorReason(attempt.statusCode, cand.provider)) {
       const failureText = await readFailureBody(attempt.res);
       failureLabels = reasonFields(upstreamErrorReason(failureText));
       if (shouldClassifyFailureBody(cand.provider, attempt.statusCode)) {
@@ -2602,7 +2602,10 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
         trace: errorStatusTrace,
       });
     };
-    if (shouldReadErrorReason(chosen.statusCode)) {
+    // Not for a status-only upstream (Tinfoil, the `private/*` models): its
+    // report goes now, as it always did, and the body read below finds the
+    // report already sent.
+    if (shouldReadErrorReason(chosen.statusCode, chosenProvider)) {
       errorStatusTimer = setTimeout(() => reportErrorStatus(undefined), REASON_BODY_WAIT_MS);
     } else {
       reportErrorStatus(undefined);
@@ -2762,7 +2765,8 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
       // The body as the upstream sent it, in hand before anything is written
       // to the caller: the report held above goes out now, with what the
       // error was about. Identifiers only; the message is not read.
-      onBody: (text) => reportErrorStatus(upstreamErrorReason(text)),
+      onBody: (text) =>
+        reportErrorStatus(shouldReadErrorReason(chosen.statusCode, chosenProvider) ? upstreamErrorReason(text) : undefined),
       onAccountError: () => {
         accountErrorServed = true;
         // The report above already said so for a 402. A billing-marked 4xx is
@@ -3184,6 +3188,11 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
     if (abortDrainTimer) clearTimeout(abortDrainTimer);
     if (settled) return;
     settled = true;
+    // A passed-through error's report always precedes its settle. Normally
+    // the error body's read has sent it already (a no-op here); an error
+    // body that overflowed or failed never reached that read, and its settle
+    // must not overtake the report's timer (CodeRabbit on #584).
+    reportErrorStatus(undefined);
     traceRec.mark('end');
     traceRec.setUpstreamOutcome(outcome.finish());
     counters.streamClosed();
@@ -5668,7 +5677,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
     // identifiers only (upstreamErrorReason.mjs), for the trace and report.
     let failureKind;
     let failureLabels = {};
-    if (direct.res && shouldReadErrorReason(direct.statusCode)) {
+    if (direct.res && shouldReadErrorReason(direct.statusCode, cand.provider)) {
       const failureText = await readFailureBody(direct.res);
       failureLabels = reasonFields(upstreamErrorReason(failureText));
       if (shouldClassifyFailureBody(cand.provider, direct.statusCode)) {
@@ -5919,7 +5928,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
     finalize(ERROR_CODES.UPSTREAM_ERROR_STATUS);
     traceRec.setStreamEnd('upstream_error');
     const errBodyRead = readRawBody(upRes, MAX_ERROR_BODY_BYTES).catch(() => null);
-    if (shouldReadErrorReason(attempt.statusCode)) {
+    if (shouldReadErrorReason(attempt.statusCode, servingProvider)) {
       let waitTimer;
       const early = await Promise.race([
         errBodyRead,

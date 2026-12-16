@@ -716,14 +716,21 @@ a shape (`trace.mjs`, `sanitizeTrace`):
   (`unsupported_parameter`, `invalid_request_error`), kept only when the whole
   value is identifier-shaped (letters, digits, `_ . -`, at most 64 characters,
   no spaces), and the request field it named (`param`), rebuilt from a closed
-  list of request-field names with indexes dropped and cut at the first name
-  that is not on the list (`tools[0].function.parameters.properties.ssn`
-  leaves as `tools.function.parameters.properties._other`), because a path
-  can run into names the caller chose. They ride each `failed` candidate in
-  the trace and the error report (`upstream_code`, `upstream_type`,
-  `upstream_param`). The envelope's `message` is never read: it can quote the
-  request. What PayPerQ learns is which kind of error a provider raised and
-  about which field of the request, not any value in it.
+  list of request-field names: indexes are dropped, and the path is cut at
+  the first name that is not on the list and below any member whose members
+  the caller names (a schema's `properties`, `metadata`, `logit_bias`, a tool
+  call's `arguments`), because a path can run into names the caller chose
+  (`tools[0].function.parameters.properties.ssn` leaves as
+  `tools.function.parameters.properties._other`). They ride each `failed`
+  candidate in the trace and the error report (`upstream_code`,
+  `upstream_type`, `upstream_param`). The envelope's `message` is never read:
+  it can quote the request. What PayPerQ learns is which kind of error a
+  provider raised and about which field of the request, not any value in it.
+  The limit of the `param` rule: every word of it comes from the fixed list,
+  but a name the caller chose could still appear if it is itself one of the
+  listed field names and sits somewhere the enclave does not know to be
+  caller-named. Tinfoil (`private/*`) is excluded: its errors are reported by
+  status only.
 - **How the stream ended:** `clean`, `upstream_error`, `client_abort` or
   `cap_hit`.
 - **Two header-derived scalars, both bounded:** `client_request_id`, the
