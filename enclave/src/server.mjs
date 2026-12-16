@@ -164,6 +164,7 @@ import {
   isOpenRouter,
   normalizeCandidates,
 } from './upstreams.mjs';
+import { reasoningOffFloorOf, withReasoningOffFloor } from './reasoningOffFloor.mjs';
 import { DEFAULT_TIMEOUT_MS as PII_DEFAULT_TIMEOUT_MS } from './pii/detector.mjs';
 import { createAttestedDetector, DETECTOR_PLACEMENTS } from './pii/attestedDetector.mjs';
 import { PII_ERRORS, createResponseRestorer, piiErrorBody, piiErrorMessage, redactBody, takePiiFlag } from './pii/pipeline.mjs';
@@ -1909,7 +1910,15 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
   }
 
   // The OpenRouter request spec — the terminal fallback (fully-transformed body).
-  const orBodyStr = JSON.stringify(payload);
+  // When hp says OpenRouter cannot turn this model's reasoning off
+  // (`reasoning_off_as` on the OpenRouter candidate), an "off" request goes
+  // out at that effort instead of earning OpenRouter's 400 "Reasoning is
+  // mandatory for this endpoint" (reasoningOffFloor.mjs). The copy is this
+  // leg's alone: `payload` and the direct candidates are untouched.
+  const orFloor = reasoningOffFloorOf(normalizeCandidates(auth.upstreams).at(-1));
+  const orPayload = withReasoningOffFloor(payload, orFloor);
+  if (orPayload !== payload) log(`openrouter: reasoning off sent as ${orFloor}`);
+  const orBodyStr = JSON.stringify(orPayload);
   const orSpec = {
     isDirect: false,
     provider: 'openrouter',
@@ -2233,19 +2242,24 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
       // Bearer key (horse-power #1156); 'anthropic' = the Messages API on
       // api.anthropic.com (x-api-key, Anthropic SSE); everything else is the
       // OpenAI chat dialect.
+      // A candidate hp marked as unable to turn reasoning off is built from a
+      // copy whose "off" directive names the effort hp probed it to accept
+      // (reasoningOffFloor.mjs); every other candidate reads basePayload.
+      const candPayload = withReasoningOffFloor(basePayload, reasoningOffFloorOf(cand));
+      if (candPayload !== basePayload) log(`direct ${candidateLabel(cand.provider)}: reasoning off sent as ${reasoningOffFloorOf(cand)}`);
       const built = isTinfoilCandidate(cand)
         ? await buildTinfoilCandidate(cand)
         : cand.api_style === 'bedrock'
           ? buildBedrockRequest({
               candidate: cand,
-              basePayload,
+              basePayload: candPayload,
               ports: UPSTREAM_PORTS,
               creds: bedrockCreds.get(),
             })
           : cand.api_style === 'openai-responses'
             ? buildOpenAIResponsesRequest({
                 candidate: cand,
-                basePayload,
+                basePayload: candPayload,
                 ports: UPSTREAM_PORTS,
                 keys: UPSTREAM_KEYS,
                 // The AUTHENTICATED credit id, for OpenAI's per-end-user
@@ -2263,7 +2277,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
               })
             : buildDirectRequest({
                 candidate: cand,
-                basePayload,
+                basePayload: candPayload,
                 ports: UPSTREAM_PORTS,
                 // #286: per-conversation replica affinity for Fireworks'
                 // prompt cache; derived, never logged. Only the Fireworks
