@@ -47,6 +47,7 @@
 import { randomBytes } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { isLabRefusalCode } from './labRefusal.mjs';
+import { reasonFields } from './upstreamErrorReason.mjs';
 
 /** Same shape errorReport.mjs accepts: catalog identifiers, never sentences. */
 const LABEL_RE = /^[a-zA-Z0-9._:/@-]{1,96}$/;
@@ -227,6 +228,14 @@ function failedCandidate(f) {
   const out = { provider };
   if (status !== undefined) out.status = status;
   out.class = cls;
+  // What the provider's error envelope said the failure was about
+  // (upstreamErrorReason.mjs): its error code and type, identifier-shaped,
+  // and the request field it named, rebuilt from a closed vocabulary of
+  // field names. Reduced again here, at the boundary, never trusted.
+  const reason = reasonFields(f);
+  if (reason.code) out.code = reason.code;
+  if (reason.type) out.type = reason.type;
+  if (reason.param) out.param = reason.param;
   return out;
 }
 

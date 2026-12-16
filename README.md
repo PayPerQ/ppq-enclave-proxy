@@ -710,6 +710,27 @@ a shape (`trace.mjs`, `sanitizeTrace`):
   this API means the caller's own balance. The trace and the settle still
   carry the upstream's real status, and the error report carries
   `reason: PROVIDER_ACCOUNT`.
+- **What an upstream's 4xx was about** (`upstreamErrorReason.mjs`): when an
+  upstream answers 4xx (other than 401 and 429), three machine fields of its
+  error envelope are read: the provider's own error `code` and `type`
+  (`unsupported_parameter`, `invalid_request_error`), kept only when the whole
+  value is identifier-shaped (letters, digits, `_ . -`, at most 64 characters,
+  no spaces), and the request field it named (`param`), rebuilt from a closed
+  list of request-field names: indexes are dropped, and the path is cut at
+  the first name that is not on the list and below any member whose members
+  the caller names (a schema's `properties`, `metadata`, `logit_bias`, a tool
+  call's `arguments`), because a path can run into names the caller chose
+  (`tools[0].function.parameters.properties.ssn` leaves as
+  `tools.function.parameters.properties._other`). They ride each `failed`
+  candidate in the trace and the error report (`upstream_code`,
+  `upstream_type`, `upstream_param`). The envelope's `message` is never read:
+  it can quote the request. What PayPerQ learns is which kind of error a
+  provider raised and about which field of the request, not any value in it.
+  The limit of the `param` rule: every word of it comes from the fixed list,
+  but a name the caller chose could still appear if it is itself one of the
+  listed field names and sits somewhere the enclave does not know to be
+  caller-named. Tinfoil (`private/*`) is excluded: its errors are reported by
+  status only.
 - **How the stream ended:** `clean`, `upstream_error`, `client_abort` or
   `cap_hit`.
 - **Two header-derived scalars, both bounded:** `client_request_id`, the
