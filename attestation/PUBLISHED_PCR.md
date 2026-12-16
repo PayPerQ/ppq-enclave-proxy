@@ -8,6 +8,28 @@ Rebuild from the tagged commit with `./scripts/build-enclave.sh` and confirm you
 get the identical `PCR0`. If it matches, the running enclave is provably built
 from this source.
 
+## v0.106.0 (2026-12-16) — An upstream's 4xx is reported with the provider's error code, type and the request field it named (#584)
+
+- When an upstream answers 4xx (other than 401 and 429), the enclave reads three machine fields of its error envelope and reports them to horse-power: the provider's own error `code` and `type` (`unsupported_parameter`, `invalid_request_error`) and the request field the error named (`param`). They ride each `failed` candidate in the trace (on settles and error reports) and the error report itself as `upstream_code`, `upstream_type` and `upstream_param`. Until now a request a provider refused said only `azure:400`, so nobody could tell which field was at fault.
+- **This is new information leaving the enclave, and it is bounded to identifiers.** The envelope's `message` is never read: it can quote the request. `code` and `type` are kept only when the whole value is identifier-shaped (letters, digits, `_ . -`, at most 64 characters). `param` is rebuilt from a closed list of request-field names: indexes are dropped, and the path is cut at the first name not on the list and below any member whose members the caller names (a schema's `properties`, `metadata`, `logit_bias`, a tool call's `arguments`), so `tools[0].function.parameters.properties.ssn` leaves as `tools.function.parameters.properties._other`. Every word of a reported `param` therefore comes from the fixed list. The limit of that: a name the caller chose could still appear if it is itself one of the listed field names and sits somewhere the enclave does not know to be caller-named. horse-power learns which kind of error a provider raised and about which request field, not any value in the request.
+- `private/*` models are not affected: an error from Tinfoil is reported by status only, as before.
+- For OpenRouter the provider's own envelope inside `error.metadata.raw` is read by the same rules. The provider's name is not reported.
+- A lab's policy code (`cyber_policy`) is left off the report of an error passed through to the caller, so the refusals horse-power counts per account stay the ones read off a direct OpenAI or Azure attempt, as before.
+- A failed direct attempt's error body is now read, bounded to 16 KiB and 2 s, for every direct provider except Tinfoil (before: Abliteration AI, and OpenAI and Azure for a lab refusal); the fallback to the next upstream is unchanged. The report for an error passed through to the caller is sent once that error body has been read, or after 2 s without a reason; it is still one report, sent before the settle.
+- What the caller receives is unchanged: a passed-through 4xx still carries the upstream's own message, sanitized as before.
+- Either side can ship first: a horse-power without its counterpart drops the new fields.
+- Built on v0.105.0 (`787f772`) with #584 alone. Backend counterpart: PayPerQ/horse-power#1614.
+
+| | |
+|---|---|
+| PCR0 | `d207b7a97b099458174afda8efd8c4533229f9f3dff3194d01bc57137f8748939d3709e42cd61462932e89e7d03e29f0` |
+| PCR1 | `4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493` (unchanged) |
+| PCR2 | `cb1c1548c28a278116454a728d150f79bdfab77ccefa1f878ec5283d038160c21222ea92b3463b80dc9a448f73f7659e` |
+| Source | `5d4d34f` |
+| Build | run 49685586366 |
+| Cutover | run 49686381101; fleet refresh 49687836125, Successful (01:02Z–01:24Z) |
+| Previous | `3f2721bc545cc522e3a30a2608c001bb292c82b9f5461a63644141cd295589d9f2d8a6b29a81e83489e410f6a9481240` (v0.105.0) pruned |
+
 ## v0.105.0 (2026-12-15) — Fireworks Spot is served as its own provider, `fireworks-spot`, with a first-token deadline (#582)
 
 - A candidate with provider `fireworks-spot` is now admitted. It reaches `api.fireworks.ai` with the Fireworks key the enclave already holds, on the chat-completions and `/v1/messages` paths, and only under a Spot router id (`accounts/fireworks/routers/<model>-spot`); a `fireworks-spot` candidate naming any other model is skipped. Spot is Fireworks' best-effort tier of the same models: **the recipient is unchanged**, and a request Spot refuses (`429`, `503` or any other non-2xx) is served by the next candidate, as with every provider.
