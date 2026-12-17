@@ -8,6 +8,30 @@ Rebuild from the tagged commit with `./scripts/build-enclave.sh` and confirm you
 get the identical `PCR0`. If it matches, the running enclave is provably built
 from this source.
 
+## v0.107.0 (2026-12-17) — A request for no reasoning is served at the lowest effort the upstream accepts when the model cannot turn reasoning off (#586)
+
+- Chat completions: a request that turns reasoning off (`reasoning_effort: "none"`, `reasoning: { effort: "none" }` or `reasoning: { enabled: false }`) for a model that always reasons is no longer refused with HTTP 400. horse-power names, per upstream candidate, the lowest effort that upstream accepts (`reasoning_off_as`: `minimal` or `low`), and the body built for that candidate asks for that effort instead. Until now such a request earned OpenRouter's "Reasoning is mandatory for this endpoint and cannot be disabled", or an `unsupported_value` from Azure OpenAI, on every attempt.
+- The rewrite is per candidate, on a copy: the OpenRouter body and each direct body are built from the caller's own request, and only a candidate that carries the field has its "off" replaced. A candidate without it is sent the request as before, and an upstream that honours a true off (`reasoning_off`) still gets one.
+- The field is read for the OpenRouter candidate and for direct candidates on the chat, OpenAI Responses (OpenAI, Azure OpenAI) and Bedrock dialects. Candidates on Anthropic's Messages dialect and Tinfoil (`private/*`) candidates are never rewritten, whatever they carry.
+- Only an "off" is rewritten. A request that names an effort, a reasoning budget, or nothing at all goes out unchanged, and so does a contradictory `reasoning` object (`enabled: false` beside an effort other than `none`, `enabled: true` beside `effort: "none"`, or either beside a budget).
+- In the `reasoning` object form, `effort` becomes the named effort and `enabled` is removed; `exclude` is kept, and a top-level `reasoning_effort` the object was shadowing is dropped with it.
+- `reasoning_off_as` is read as an enum: any value other than `minimal` or `low` is ignored. It comes from horse-power's model catalog and is never derived from the request.
+- The substitution is stated to the caller: the response carries `Ppq-Reasoning-Effort: minimal` (or `low`), naming the effort the request went out at on the upstream that answered. It is a response header on streamed and non-streamed answers alike, is listed in `Access-Control-Expose-Headers`, and is absent whenever the request was served as asked. A model served at such an effort may still spend, and bill, a small number of reasoning tokens.
+- What leaves the enclave: one new response header to the caller, `Ppq-Reasoning-Effort`, carrying one of two fixed words from horse-power's catalog. It tells the caller only that their own "off" was sent at that effort. Nothing is added to authorize, settle, trace or error reports, and the upstream receives the same request with one reasoning value changed.
+- `/v1/responses` and `/v1/messages` are unchanged.
+- Either side can ship first: without the field from horse-power nothing is rewritten.
+- Built on v0.106.0 (`5d4d34f`) with #586 alone. Backend counterpart: PayPerQ/horse-power#1642.
+
+| | |
+|---|---|
+| PCR0 | `3a448862be74e8c79df5822566f17e7b747eaaa244f85f398aa6eb49b1732cd7afd5eca3af99aab2fd3af03aeca82e2f` |
+| PCR1 | `4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493` (unchanged) |
+| PCR2 | `87127b5aff8798cd735314d10a097fd61ce6b2cebe7f3b54f88c302a0e39766d02a372210a4abb84d64463b8e6f3c4a1` |
+| Source | `308e837` |
+| Build | run 49963720568 |
+| Cutover | run 49964893284; fleet refresh 49966217579, Successful (03:24Z–03:45Z) |
+| Previous | `d207b7a97b099458174afda8efd8c4533229f9f3dff3194d01bc57137f8748939d3709e42cd61462932e89e7d03e29f0` (v0.106.0) pruned |
+
 ## v0.106.0 (2026-12-16) — An upstream's 4xx is reported with the provider's error code, type and the request field it named (#584)
 
 - When an upstream answers 4xx (other than 401 and 429), the enclave reads three machine fields of its error envelope and reports them to horse-power: the provider's own error `code` and `type` (`unsupported_parameter`, `invalid_request_error`) and the request field the error named (`param`). They ride each `failed` candidate in the trace (on settles and error reports) and the error report itself as `upstream_code`, `upstream_type` and `upstream_param`. Until now a request a provider refused said only `azure:400`, so nobody could tell which field was at fault.
