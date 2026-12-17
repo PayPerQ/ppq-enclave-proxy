@@ -164,6 +164,7 @@ import {
   isOpenRouter,
   normalizeCandidates,
 } from './upstreams.mjs';
+import { REASONING_EFFORT_HEADER, reasoningOffFloorOf, withReasoningOffFloor } from './reasoningOffFloor.mjs';
 import { DEFAULT_TIMEOUT_MS as PII_DEFAULT_TIMEOUT_MS } from './pii/detector.mjs';
 import { createAttestedDetector, DETECTOR_PLACEMENTS } from './pii/attestedDetector.mjs';
 import { PII_ERRORS, createResponseRestorer, piiErrorBody, piiErrorMessage, redactBody, takePiiFlag } from './pii/pipeline.mjs';
@@ -1909,7 +1910,15 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
   }
 
   // The OpenRouter request spec — the terminal fallback (fully-transformed body).
-  const orBodyStr = JSON.stringify(payload);
+  // When hp says OpenRouter cannot turn this model's reasoning off
+  // (`reasoning_off_as` on the OpenRouter candidate), an "off" request goes
+  // out at that effort instead of earning OpenRouter's 400 "Reasoning is
+  // mandatory for this endpoint" (reasoningOffFloor.mjs). The copy is this
+  // leg's alone: `payload` and the direct candidates are untouched.
+  const orFloor = reasoningOffFloorOf(normalizeCandidates(auth.upstreams).at(-1));
+  const orPayload = withReasoningOffFloor(payload, orFloor);
+  if (orPayload !== payload) log(`openrouter: reasoning off sent as ${orFloor}`);
+  const orBodyStr = JSON.stringify(orPayload);
   const orSpec = {
     isDirect: false,
     provider: 'openrouter',
@@ -1923,6 +1932,9 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
     // the receipt's job is to state what was SENT, and the gap between the two
     // is precisely what it exists to expose.
     upstreamModel: typeof payload?.model === 'string' ? payload.model : null,
+    // The effort an "off" request went out at on this leg, for the
+    // Ppq-Reasoning-Effort response header; undefined when nothing was rewritten.
+    reasoningOffSentAs: orPayload !== payload ? orFloor : undefined,
     bodyStr: orBodyStr,
     opts: {
       host: '127.0.0.1',
@@ -2233,19 +2245,28 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
       // Bearer key (horse-power #1156); 'anthropic' = the Messages API on
       // api.anthropic.com (x-api-key, Anthropic SSE); everything else is the
       // OpenAI chat dialect.
+      // A candidate hp marked as unable to turn reasoning off is built from a
+      // copy whose "off" directive names the effort hp probed it to accept
+      // (reasoningOffFloor.mjs); every other candidate reads basePayload.
+      // The Tinfoil and Anthropic builders do not read the copy, so a floor on
+      // such a candidate (hp sends none) changes nothing and is not reported.
+      const candFloor =
+        isTinfoilCandidate(cand) || cand.api_style === 'anthropic' ? undefined : reasoningOffFloorOf(cand);
+      const candPayload = withReasoningOffFloor(basePayload, candFloor);
+      if (candPayload !== basePayload) log(`direct ${candidateLabel(cand.provider)}: reasoning off sent as ${candFloor}`);
       const built = isTinfoilCandidate(cand)
         ? await buildTinfoilCandidate(cand)
         : cand.api_style === 'bedrock'
           ? buildBedrockRequest({
               candidate: cand,
-              basePayload,
+              basePayload: candPayload,
               ports: UPSTREAM_PORTS,
               creds: bedrockCreds.get(),
             })
           : cand.api_style === 'openai-responses'
             ? buildOpenAIResponsesRequest({
                 candidate: cand,
-                basePayload,
+                basePayload: candPayload,
                 ports: UPSTREAM_PORTS,
                 keys: UPSTREAM_KEYS,
                 // The AUTHENTICATED credit id, for OpenAI's per-end-user
@@ -2263,7 +2284,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
               })
             : buildDirectRequest({
                 candidate: cand,
-                basePayload,
+                basePayload: candPayload,
                 ports: UPSTREAM_PORTS,
                 // #286: per-conversation replica affinity for Fireworks'
                 // prompt cache; derived, never logged. Only the Fireworks
@@ -2300,7 +2321,11 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
         if (clientGone) return abandonBeforeUpstream(cand.provider, undefined, skippedCandidates, failedCandidates);
         continue;
       }
-      spec = { ...built, isDirect: true };
+      spec = {
+        ...built,
+        isDirect: true,
+        reasoningOffSentAs: candPayload !== basePayload ? candFloor : undefined,
+      };
 
       // #58 phase 3: refuse a family/host pairing the published map does not
       // permit. hp chooses the upstream and carries no measurement, so without
@@ -2873,6 +2898,12 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
     'content-type': assembleJson ? 'application/json' : wireContentType,
     'transfer-encoding': 'chunked',
   };
+  // The caller asked for no reasoning and the upstream that answered cannot
+  // turn it off: say which effort the request went out at (reasoningOffFloor.mjs),
+  // so a substituted effort, and the thinking tokens it may bill, is never
+  // silent. Named for the candidate that ANSWERED, whatever the ones before it
+  // were sent. An enum from hp, never content.
+  if (chosen.spec.reasoningOffSentAs) respHeaders[REASONING_EFFORT_HEADER] = chosen.spec.reasoningOffSentAs;
   // Reasoning field parity for a Fireworks-dialect answer (#256; direct or on
   // Foundry, which streams the same `reasoning_content` deltas): mirror the
   // wire `reasoning_content` into OpenRouter's `reasoning` + `reasoning_details`
@@ -7291,7 +7322,7 @@ function requestRouter(req, res) {
   // (receipt.mjs); a browser client cannot verify what it cannot read.
   res.setHeader(
     'access-control-expose-headers',
-    'Ehbp-Response-Nonce, X-Tinfoil-Usage-Metrics, Ppq-Routing-Receipt, Ppq-Routing-Receipt-Sig',
+    `Ehbp-Response-Nonce, X-Tinfoil-Usage-Metrics, Ppq-Routing-Receipt, Ppq-Routing-Receipt-Sig, ${REASONING_EFFORT_HEADER}`,
   );
   if (req.method === 'OPTIONS') {
     res.writeHead(204);

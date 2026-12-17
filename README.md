@@ -1249,6 +1249,16 @@ deployment id as `model`; it is rewritten to the public slug like OpenAI's
 dated snapshot. `azure` is in `ZDR_DIRECT_PROVIDERS` (the ppq-foundry
 abuse-monitoring exemption covers models sold by Azure); `openai` is not.
 
+### Reasoning off on a model that always reasons
+
+A request that turns reasoning off (`reasoning_effort: "none"`,
+`reasoning: { effort: "none" }` or `reasoning: { enabled: false }`) on a chat
+model that cannot turn it off is sent at the lowest effort its upstream
+accepts instead of being refused. The response then carries
+`Ppq-Reasoning-Effort: minimal` (or `low`), the effort the request went out at
+on the upstream that answered; the header is absent when the request was
+served as asked, and is listed in `Access-Control-Expose-Headers`.
+
 ### Non-streaming callers: streamed from the upstream, assembled here (#411)
 
 A `POST /v1/chat/completions` without `stream: true`, served by a direct
