@@ -190,7 +190,7 @@ test('reasoning off on a model that cannot turn it off: each leg is sent the eff
     const out = await post(inboundPort, '/v1/chat/completions', { model, stream: true, max_tokens: 2000, messages, ...extra }, { 'x-request-id': id });
     assert.equal(out.status, 200, `${model} ${JSON.stringify(extra)}: ${out.body}\n${logs}`);
     const settle = await waitFor(() => hp.settles.find((s) => s.request_id === id), `the settle of ${id}\n${logs}`);
-    return { azure: az.seen.slice(azBefore).map((s) => s.body), openrouter: or.seen.slice(orBefore).map((s) => s.body), settle };
+    return { azure: az.seen.slice(azBefore).map((s) => s.body), openrouter: or.seen.slice(orBefore).map((s) => s.body), settle, sentAs: out.headers['ppq-reasoning-effort'] };
   };
   try {
     await waitFor(() => /listening \(TLS\)/.test(logs) || /worker \d listening/.test(logs), `the server to listen\n${logs}`);
@@ -207,18 +207,22 @@ test('reasoning off on a model that cannot turn it off: each leg is sent the eff
       assert.deepEqual(got.azure[0].reasoning?.effort, 'minimal', `${JSON.stringify(extra)} → ${JSON.stringify(got.azure[0].reasoning)}`);
       assert.equal(got.openrouter.length, 0, 'OpenRouter was not needed');
       assert.equal(got.settle.provider, 'azure');
+      assert.equal(got.sentAs, 'minimal', 'the response says which effort was sent');
     }
 
     // The floor is the candidate's own: `low` where hp says so.
     const astra = await send('openai/gpt-6-astra', { reasoning_effort: 'none' });
     assert.equal(astra.azure[0].reasoning?.effort, 'low');
     assert.equal(astra.settle.provider, 'azure');
+    assert.equal(astra.sentAs, 'low');
 
     // A request that does not ask for "off" is sent as it came.
     const high = await send('openai/gpt-5-nano', { reasoning_effort: 'high' });
     assert.equal(high.azure[0].reasoning?.effort, 'high');
+    assert.equal(high.sentAs, undefined, 'no header when nothing was rewritten');
     const unset = await send('openai/gpt-5-nano', {});
     assert.equal(unset.azure[0].reasoning?.effort, undefined);
+    assert.equal(unset.sentAs, undefined);
 
     // OpenRouter leg (Azure down): the same rewrite, in OpenRouter's own shape.
     const legacy = await send('openai/gpt-5-mini', { reasoning_effort: 'none' });
@@ -242,6 +246,7 @@ test('reasoning off on a model that cannot turn it off: each leg is sent the eff
     assert.equal(unequal.azure[0].reasoning?.effort, 'low');
     assert.equal(unequal.openrouter[0].reasoning_effort, 'minimal');
     assert.equal(unequal.settle.provider, 'openrouter');
+    assert.equal(unequal.sentAs, 'minimal', 'the header names the effort of the leg that ANSWERED');
     const unequalObject = await send('openai/gpt-5.1-codex', { reasoning: { enabled: false } });
     assert.equal(unequalObject.azure[0].reasoning?.effort, 'low');
     assert.deepEqual(unequalObject.openrouter[0].reasoning, { effort: 'minimal' });
@@ -250,10 +255,12 @@ test('reasoning off on a model that cannot turn it off: each leg is sent the eff
     const orUnmarked = await send('openai/gpt-5.2-codex', { reasoning_effort: 'none' });
     assert.equal(orUnmarked.azure[0].reasoning?.effort, 'low');
     assert.equal(orUnmarked.openrouter[0].reasoning_effort, 'none');
+    assert.equal(orUnmarked.sentAs, undefined, 'Azure was sent `low` but OpenRouter answered, as asked');
 
     // No floor from hp: both legs get the caller's own directive, as before.
     const honoured = await send('openai/gpt-5.5', { reasoning_effort: 'none' });
     assert.equal(honoured.azure[0].reasoning?.effort, 'none');
+    assert.equal(honoured.sentAs, undefined);
     const passthrough = await send('openai/gpt-5.4', { reasoning_effort: 'none' });
     assert.equal(passthrough.azure[0].reasoning?.effort, 'none');
     assert.equal(passthrough.openrouter[0].reasoning_effort, 'none');

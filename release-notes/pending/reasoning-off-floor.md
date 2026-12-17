@@ -9,6 +9,7 @@ privacy: no change
 - Only an "off" is rewritten. A request that names an effort, a reasoning budget, or nothing at all goes out unchanged, and so does a contradictory `reasoning` object (`enabled: false` beside an effort other than `none`, `enabled: true` beside `effort: "none"`, or either beside a budget).
 - In the `reasoning` object form, `effort` becomes the named effort and `enabled` is removed; `exclude` is kept, and a top-level `reasoning_effort` the object was shadowing is dropped with it.
 - `reasoning_off_as` is read as an enum: any value other than `minimal` or `low` is ignored. It comes from horse-power's model catalog and is never derived from the request.
-- No new information leaves the enclave: the upstream receives the same request with one reasoning value changed, and nothing is added to authorize, settle, trace or error reports.
+- The substitution is stated to the caller: the response carries `Ppq-Reasoning-Effort: minimal` (or `low`), naming the effort the request went out at on the upstream that answered. It is a response header on streamed and non-streamed answers alike, is listed in `Access-Control-Expose-Headers`, and is absent whenever the request was served as asked. A model served at such an effort may still spend, and bill, a small number of reasoning tokens.
+- No new information leaves the enclave: the upstream receives the same request with one reasoning value changed, and nothing is added to authorize, settle, trace or error reports. The new response header carries one of two fixed words from horse-power's catalog.
 - `/v1/responses` and `/v1/messages` are unchanged.
 - Either side can ship first: without the field from horse-power nothing is rewritten.

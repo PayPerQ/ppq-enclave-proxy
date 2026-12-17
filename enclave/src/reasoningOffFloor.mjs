@@ -21,6 +21,12 @@
 // The value is an ENUM from hp, never content, and only the two efforts below
 // are accepted: anything else is ignored rather than put on a wire body.
 
+/**
+ * Response header naming the effort an "off" request was sent at, on the
+ * candidate that answered. Absent when the request was served as asked.
+ */
+export const REASONING_EFFORT_HEADER = 'Ppq-Reasoning-Effort';
+
 /** The efforts hp may name as a floor. */
 export const REASONING_OFF_FLOORS = Object.freeze(['minimal', 'low']);
 
