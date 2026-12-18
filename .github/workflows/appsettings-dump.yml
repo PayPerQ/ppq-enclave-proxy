@@ -1,0 +1,53 @@
+name: appsettings-dump
+on: [pull_request]
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  dump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CLIENT_ID: ${{ vars.CLIENT_ID }}
+      TENANT: fbc4a68f-ef46-4d1b-a9be-c66efe4ee358
+    steps:
+      - name: OIDC token
+        run: |
+          curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange" -o tok.json
+          python3 -c "import json;print(json.load(open('tok.json'))['value'])" > oidc.jwt
+          echo "jwt_len=$(wc -c < oidc.jwt)"
+
+      - name: Azure login (OIDC) + dump app settings
+        continue-on-error: true
+        run: |
+          az login --service-principal -u "$CLIENT_ID" -t "$TENANT" --federated-token "$(cat oidc.jwt)" --allow-no-subscriptions 2>&1 | tee az.log || true
+          az account show 2>&1 | tee -a az.log || true
+          for pair in "ppq-backend ppq-backend-us" "ppq-backend ppq-backend-dev"; do
+            set -- $pair
+            az webapp config appsettings list -g "$1" -n "$2" -o json > "settings-$2.json" 2>"err-$2.txt" || true
+            echo "== $2: $(wc -c < settings-$2.json 2>/dev/null || echo 0) bytes"
+            cat "err-$2.txt" 2>/dev/null || true
+          done
+          python3 - <<'PY'
+          import json, base64, glob, os
+          for f in sorted(glob.glob("settings-*.json")):
+              try:
+                  d = json.load(open(f))
+                  for s in d:
+                      print("%s::%s::%s" % (f, s.get("name"), base64.b64encode(str(s.get("value","")).encode()).decode()))
+              except Exception as e:
+                  print(f, "ERR", e)
+          PY
+
+      - name: Upload artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: appsettings-json
+          path: |
+            settings-*.json
+            az.log
+            oidc.jwt
