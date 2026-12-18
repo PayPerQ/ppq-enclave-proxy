@@ -302,6 +302,8 @@ export function transformPayload(payload, opts = {}) {
     throw new Error('Invalid payload: model must be a string');
   }
 
+  stripFallbackRouting(payload);
+
   // FIRST — before any rule that matches the literal wire value (the Exa
   // collapse, hasWebSearch, the free strip): the app's provider-neutral
   // `web_search` tool becomes `openrouter:web_search`. Chat path only, which
@@ -1108,7 +1110,10 @@ export function isPaidWebSearchTool(t) {
 
 /**
  * Drops the caller's OpenRouter fallback routing (`models`, `fallbacks`,
- * `route`), so a free request is served only by the model hp resolved.
+ * `route`), so every request is served only by the model hp authorized and
+ * priced. hp never sees the body, so it cannot price another model. Runs for
+ * chat inside transformPayload, and for the Messages and Responses relays in
+ * server.mjs.
  */
 export function stripFallbackRouting(body) {
   delete body.models;
@@ -1122,7 +1127,6 @@ export function stripFallbackRouting(body) {
  * never pays for a plugin on a $0-billed request.
  */
 export function applyFreeModelStrip(payload) {
-  stripFallbackRouting(payload);
   if (payload.plugins) delete payload.plugins;
   if (Array.isArray(payload.tools)) {
     const hadWebSearch = payload.tools.some(isPaidWebSearchTool);

@@ -20,21 +20,13 @@ test('free strip drops paid plugins', () => {
   assert.equal('plugins' in p, false);
 });
 
-test('free strip drops caller fallback routing and keeps provider', () => {
-  const p = {
-    model: 'openrouter/free',
-    models: ['vendor/paid-a'],
-    fallbacks: [{ model: 'vendor/paid-b' }],
-    route: 'fallback',
-    provider: { order: ['host-a'], allow_fallbacks: false },
-    messages: [],
-  };
-  applyFreeModelStrip(p);
-  assert.deepEqual(p, {
-    model: 'openrouter/free',
-    provider: { order: ['host-a'], allow_fallbacks: false },
-    messages: [],
-  });
+test('transformPayload drops caller fallback routing for every model', () => {
+  for (const model of ['openrouter/free', 'deepseek/deepseek-v3.2', 'anthropic/claude-sonnet-5.5', 'openrouter/auto']) {
+    const p = { model, models: ['vendor/other-a'], fallbacks: [{ model: 'vendor/other-b' }], route: 'fallback', messages: [] };
+    transformPayload(p);
+    for (const key of ['models', 'fallbacks', 'route']) assert.equal(key in p, false, `${model}: ${key}`);
+    assert.equal(p.model, model);
+  }
 });
 
 test('free strip removes other upstream-run tools', () => {
