@@ -86,7 +86,7 @@ export const FAMILY_BINDINGS = Object.freeze({
   'private/': ['inference.tinfoil.sh'],
   'venice/': ['api.venice.ai'],
   // Abliteration AI's namespace goes to Abliteration AI and nowhere else,
-  // except the two models Venice also hosts (MODEL_BINDINGS above).
+  // except the models Venice also hosts (MODEL_BINDINGS above).
   'abliteration/': ['api.abliteration.ai'],
 });
 
@@ -95,8 +95,8 @@ export const FAMILY_BINDINGS = Object.freeze({
  * family map, and by equality, never by prefix: a rule that widens a family
  * must name the ids it widens it for and nothing that merely starts like them.
  *
- * Two Abliteration AI models are also hosted by Venice, which is their
- * fallback (horse-power #1371, abliterationSeed.ts): they are sourced from
+ * Three Abliteration AI models are also hosted by Venice, which is their
+ * fallback (horse-power #1371, #1693, abliterationSeed.ts): they are sourced from
  * api.abliteration.ai and may fall back to api.venice.ai. Each has two ids:
  *
  *  - `abliteration/abliterated-model-large-*`, the id they are published
@@ -113,8 +113,10 @@ export const FAMILY_BINDINGS = Object.freeze({
 const ABLITERATION_THEN_VENICE = Object.freeze(['api.abliteration.ai', 'api.venice.ai']);
 export const MODEL_BINDINGS = Object.freeze({
   'abliteration/abliterated-model-large-flash': ABLITERATION_THEN_VENICE,
+  'abliteration/abliterated-model-large-flash-v2': ABLITERATION_THEN_VENICE,
   'abliteration/abliterated-model-large-v2': ABLITERATION_THEN_VENICE,
   'venice/abliteration-abliterated-model-large-flash': ABLITERATION_THEN_VENICE,
+  'venice/abliteration-abliterated-model-large-flash-v2': ABLITERATION_THEN_VENICE,
   'venice/abliteration-abliterated-model-large-v2': ABLITERATION_THEN_VENICE,
 });
 
