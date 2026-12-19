@@ -624,15 +624,16 @@ function isSupportedAnthropicImageBlock(block) {
  * own wire, where `messages` is sent as is, also the three other blocks Claude
  * Code puts there (2.1.x, captured 2026-12-04; each answered 200 by Anthropic
  * and through Respan with no beta): an image a tool read, a PDF a tool read,
- * and a `tool_reference` naming a deferred tool a search loaded.
+ * and a `tool_reference` naming a deferred tool a search loaded. The image is
+ * also taken by the rows in TOOL_RESULT_IMAGE_PROVIDERS (`toolResultImages`).
  */
-function isSupportedToolResultBlock(block, allowImages, anthropicWire) {
+function isSupportedToolResultBlock(block, allowImages, anthropicWire, toolResultImages) {
   if (!block || typeof block !== 'object') return false;
   switch (block.type) {
     case 'text':
       return typeof block.text === 'string';
     case 'image':
-      return anthropicWire && allowImages && isSupportedAnthropicImageBlock(block);
+      return (anthropicWire || toolResultImages) && allowImages && isSupportedAnthropicImageBlock(block);
     case 'document':
       return (
         anthropicWire &&
@@ -649,7 +650,7 @@ function isSupportedToolResultBlock(block, allowImages, anthropicWire) {
 }
 
 /** One Anthropic content block, validated by its type discriminator. */
-function isSupportedAnthropicBlock(block, allowImages, anthropicWire = false) {
+function isSupportedAnthropicBlock(block, allowImages, anthropicWire = false, toolResultImages = false) {
   if (!block || typeof block !== 'object') return false;
   switch (block.type) {
     case 'tool_addition':
@@ -667,7 +668,7 @@ function isSupportedAnthropicBlock(block, allowImages, anthropicWire = false) {
         block.content === undefined ||
         typeof block.content === 'string' ||
         (Array.isArray(block.content) &&
-          block.content.every((b) => isSupportedToolResultBlock(b, allowImages, anthropicWire)))
+          block.content.every((b) => isSupportedToolResultBlock(b, allowImages, anthropicWire, toolResultImages)))
       );
     case 'image':
       // Native base64 image blocks, admitted only where the row-aware gate
@@ -679,10 +680,10 @@ function isSupportedAnthropicBlock(block, allowImages, anthropicWire = false) {
 }
 
 /** True when `/messages` content is within the supported Anthropic block vocabulary. */
-function isSupportedAnthropicContent(content, allowImages, anthropicWire = false) {
+function isSupportedAnthropicContent(content, allowImages, anthropicWire = false, toolResultImages = false) {
   if (typeof content === 'string') return true;
   if (Array.isArray(content)) {
-    return content.length > 0 && content.every((b) => isSupportedAnthropicBlock(b, allowImages, anthropicWire));
+    return content.length > 0 && content.every((b) => isSupportedAnthropicBlock(b, allowImages, anthropicWire, toolResultImages));
   }
   return false;
 }
@@ -791,6 +792,16 @@ export const FIREWORKS_WIRE_PROVIDERS = new Set(['fireworks', 'foundry', 'firewo
 export const ANTHROPIC_WIRE_PROVIDERS = new Set(['anthropic', 'respan']);
 
 /**
+ * Direct providers whose /v1/messages takes an image block inside a
+ * `tool_result`, besides the Anthropic-wire rows above. Fireworks, Standard
+ * and Spot: png, jpeg and webp, alone or beside text, read by the model and
+ * counted as input tokens (probed 2026-12-19 on kimi-k3p1-pro). A PDF there
+ * is answered 400, so `document` stays with the Anthropic wire. Row-gated
+ * like every image. Mirror of hp types.ts.
+ */
+export const TOOL_RESULT_IMAGE_PROVIDERS = new Set(['fireworks', 'fireworks-spot']);
+
+/**
  * Direct providers that serve Claude on a chat-completions wire carrying
  * Anthropic's `cache_control` marks and signed `reasoning_details`
  * (horse-power #1571): both are kept for these rows, and assistant reasoning
@@ -883,6 +894,9 @@ export const IMAGE_DIRECT_PROVIDERS = new Set([
   // row-gated and under the per-image and aggregate caps. Mirror of hp.
   'fireworks',
   'foundry',
+  // Fireworks Spot: the same host and models as `fireworks`; image parts
+  // accepted on both dialects (probed 2026-12-19). Mirror of hp.
+  'fireworks-spot',
   // OpenAI first-party (horse-power #1156): the same chat→Responses
   // translation Bedrock uses maps `image_url` data URIs to `input_image`
   // items; probed 2026-10-27 on gpt-5.5 and gpt-6-astra (200, billed as
@@ -1309,6 +1323,7 @@ export function evaluateDirectEligibility({ payload, path, modelSuffixes, row })
     // On Anthropic's own wire a message may carry its own `output_config`
     // and `tool_addition` blocks (see isToolAdditionBlock).
     const anthropicWire = isMessagesDialect && row !== undefined && ANTHROPIC_WIRE_PROVIDERS.has(row.provider);
+    const toolResultImages = isMessagesDialect && row !== undefined && TOOL_RESULT_IMAGE_PROVIDERS.has(row.provider);
     for (const key of Object.keys(message)) {
       if (key === 'output_config' && anthropicWire && isPlainObject(message.output_config)) continue;
       if (!allowedMessageFields.has(key)) {
@@ -1347,7 +1362,7 @@ export function evaluateDirectEligibility({ payload, path, modelSuffixes, row })
         row !== undefined &&
         row.supportsImageInput === true &&
         IMAGE_DIRECT_PROVIDERS.has(row.provider);
-      if (!isSupportedAnthropicContent(message.content, allowImageBlocks, anthropicWire)) {
+      if (!isSupportedAnthropicContent(message.content, allowImageBlocks, anthropicWire, toolResultImages)) {
         return bail('non_text_content');
       }
       // Aggregate cap across the payload, mirroring the chat branch.
