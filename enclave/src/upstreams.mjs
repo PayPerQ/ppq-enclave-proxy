@@ -487,12 +487,13 @@ function isAbliterationCandidate(candidate) {
 export const ABLITERATION_UNSUPPORTED_FIELDS = new Set(['min_p', 'logit_bias']);
 
 /**
- * Images the provider accepts in ONE REQUEST, counted across every message
- * (probed 2026-11-23: 4 in one message and 2+2 across two turns serve; 5 in
- * one and 3+3 across two answer 400 `media_count_exceeded`). Mirror of hp
- * abliterationSeed.ts ABLITERATION_MAX_IMAGES_PER_REQUEST.
+ * Images accepted in ONE REQUEST, counted across every message. The provider
+ * takes 12 (probed 2026-12-19; 13 answers 400 `media_count_exceeded`) and
+ * Venice, the fallback for the shared ids, 10 in one message; 10 is what both
+ * routes serve. Mirror of hp abliterationSeed.ts
+ * ABLITERATION_MAX_IMAGES_PER_REQUEST.
  */
-export const ABLITERATION_MAX_IMAGES_PER_REQUEST = 4;
+export const ABLITERATION_MAX_IMAGES_PER_REQUEST = 10;
 
 /** heic/heif, which the shared gate admits, answer 422 `media_decode_failed`. */
 const ABLITERATION_IMAGE_DATA_URI_RE = /^data:image\/(png|jpeg|webp);base64,/;
