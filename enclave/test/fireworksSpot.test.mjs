@@ -80,14 +80,13 @@ test('provider binding: a Spot candidate is the Fireworks host and key, and a Sp
   assert.deepEqual(checkProviderBinding({ ...cand({ provider: 'fireworks', upstream_model: STANDARD }) }), { allowed: true });
 });
 
-test('Spot is on the Fireworks wire, zero data retention, traceable, and not an image provider', () => {
+test('Spot is on the Fireworks wire, zero data retention, traceable, and an image provider', () => {
   assert.equal(FIREWORKS_WIRE_PROVIDERS.has('fireworks-spot'), true);
   assert.equal(ZDR_DIRECT_PROVIDERS.has('fireworks-spot'), true);
   assert.equal(isZdrRow({ provider: 'fireworks-spot' }), true);
   assert.equal(isZdrRow({ provider: 'fireworks-spot', zdr: false }), false);
   assert.equal(ROUTE_PROVIDERS.includes('fireworks-spot'), true);
-  // Not probed with an image on a Spot router: such a request goes to Standard.
-  assert.equal(IMAGE_DIRECT_PROVIDERS.has('fireworks-spot'), false);
+  assert.equal(IMAGE_DIRECT_PROVIDERS.has('fireworks-spot'), true);
 });
 
 test('first-token deadline: none without a usable policy', () => {
