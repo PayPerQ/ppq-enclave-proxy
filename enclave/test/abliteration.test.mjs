@@ -149,12 +149,13 @@ test('without tools, an inert tool_choice is dropped and one that demands a call
 });
 
 test('images are counted across the whole request, and the media types are narrowed', () => {
-  assert.equal(ABLITERATION_MAX_IMAGES_PER_REQUEST, 4);
+  assert.equal(ABLITERATION_MAX_IMAGES_PER_REQUEST, 10);
   const turn = (n) => user([{ type: 'text', text: 'a' }, ...Array.from({ length: n }, () => image())]);
-  assert.equal(build({ messages: [turn(4)] }).skip, undefined);
-  assert.equal(build({ messages: [turn(2), turn(2)] }).skip, undefined);
-  assert.deepEqual(build({ messages: [turn(5)] }), { skip: 'too_many_images', offendingField: '4' });
-  assert.deepEqual(build({ messages: [turn(3), turn(3)] }), { skip: 'too_many_images', offendingField: '4' });
+  const roomy = candidate({ max_images_per_message: 10 });
+  assert.equal(build({ messages: [turn(10)] }, roomy).skip, undefined);
+  assert.equal(build({ messages: [turn(5), turn(5)] }, roomy).skip, undefined);
+  assert.deepEqual(build({ messages: [turn(11)] }, roomy), { skip: 'too_many_images', offendingField: '10' });
+  assert.deepEqual(build({ messages: [turn(6), turn(5)] }, roomy), { skip: 'too_many_images', offendingField: '10' });
   assert.deepEqual(build({ messages: [user([image('data:image/heic;base64,AAAA')])] }), {
     skip: 'non_text_content',
     offendingField: 'image_media_type',
@@ -344,9 +345,9 @@ test('refusals: the safety filter is a 400, a rejected key is not, and no upstre
     model: 'venice/x', provider: 'venice', skipped: [], failed: [{ provider: 'venice', status: 403 }],
   });
   assert.equal(venice403.status, 503);
-  const images = classify({ skipped: [{ provider: 'abliteration', reason: 'too_many_images', field: '4' }], supportsImages: true });
+  const images = classify({ skipped: [{ provider: 'abliteration', reason: 'too_many_images', field: '10' }], supportsImages: true });
   assert.equal(images.status, 400);
-  assert.match(images.message, /at most 4 images per request/);
+  assert.match(images.message, /at most 10 images per request/);
   const field = classify({ skipped: [{ provider: 'abliteration', reason: 'unmappable_field', field: 'min_p' }] });
   assert.match(field.message, /"min_p"/);
   for (const r of [policy, images, field, failed(401), failed(429), failed(400, 'too_many_images'), failed(422, 'unsupported_media')]) {
@@ -428,7 +429,7 @@ const veniceCandidate = (o = {}) => ({
   or_slug: M,
   supports_tools: true,
   supports_image_input: true,
-  max_images_per_message: 4,
+  max_images_per_message: 10,
   zdr: false,
   ...o,
 });
@@ -461,8 +462,8 @@ test('Venice passes these models on, so the model rules apply on its route too',
   // The request-wide image cap: 3 + 3 passes Venice's per-message 4 and is
   // still more than the model takes.
   const turn = (n) => user([{ type: 'text', text: 'a' }, ...Array.from({ length: n }, () => image())]);
-  assert.deepEqual(veniceBuild({ messages: [turn(3), turn(3)] }), { skip: 'too_many_images', offendingField: '4' });
-  assert.equal(veniceBuild({ messages: [turn(2), turn(2)] }).skip, undefined);
+  assert.deepEqual(veniceBuild({ messages: [turn(6), turn(5)] }), { skip: 'too_many_images', offendingField: '10' });
+  assert.equal(veniceBuild({ messages: [turn(5), turn(5)] }).skip, undefined);
 });
 
 test('the shapes the model rejects are fixed on the Venice route as well, beside the Venice shaping', () => {
