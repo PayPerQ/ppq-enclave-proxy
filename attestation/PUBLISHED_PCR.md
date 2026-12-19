@@ -8,6 +8,28 @@ Rebuild from the tagged commit with `./scripts/build-enclave.sh` and confirm you
 get the identical `PCR0`. If it matches, the running enclave is provably built
 from this source.
 
+## v0.108.0 (2026-12-19) — A caller's fallback models are dropped on every request, not only on free models (#585); Abliterated Large Flash v2 may be served by Abliteration AI, with Venice as its fallback (#589, #591); Fireworks takes images on its Spot route and inside `/v1/messages` tool results (#590)
+
+- `models`, `fallbacks` and `route` are dropped before the request leaves, on `/v1/chat/completions`, `/v1/messages` and `/v1/responses`, for every model. Until now this applied to free models only. **This removes recipients**: a request no longer reaches another model, its provider, or the moderator used for that model's lab, through a caller's fallback list.
+- How the `provider` object is handled does not change. If no host can serve the request's model, the caller now gets the upstream's error instead of an answer from one of its fallback models.
+- `abliteration/abliterated-model-large-flash-v2` and the id it was first listed under, `venice/abliteration-abliterated-model-large-flash-v2`, may reach `api.abliteration.ai` or `api.venice.ai`, like the two Abliteration AI models Venice already hosts. Until now the `venice/` id could reach Venice only. **This adds a recipient for those requests**: Abliteration AI now receives them directly, where before they reached it through Venice.
+- The model's sampling limits are checked before the request leaves on both routes: `temperature` above 2 or `top_p` of 0 is refused by name.
+- The Abliteration AI models now take up to 10 images in one request, on both routes, where the limit was 4. The provider raised its own limit; a request over 10 is still refused before it leaves.
+- A request that carries an image is now admitted on the Fireworks Spot route, on `/v1/chat/completions` and `/v1/messages`, when the model takes images. Until now Spot refused every such request and Fireworks Standard or OpenRouter served it.
+- `/v1/messages`: an image inside a tool result is admitted on Fireworks, Standard and Spot, under the same media types and size limits as an image in a user turn. A PDF or a tool reference inside a tool result is still admitted on Anthropic's wire only.
+- **This changes the recipient for those requests**: Fireworks serves them, where OpenRouter and the host it chose did before. No new recipient is added.
+- Built on v0.107.0 (`308e837`) with #585, #589, #590 and #591. Backend counterpart of #585: PayPerQ/horse-power#1629. Backend counterpart of #589 and #591: PayPerQ/horse-power#1693. Backend counterpart of #590: PayPerQ/horse-power#1696.
+
+| | |
+|---|---|
+| PCR0 | `dd2f60e1d621b49dd15a24e6fc26f5887fe641dca1e8f22bc67d5f208df69cbc28f24ddf9a36c7f7b926d0d073beabe5` |
+| PCR1 | `4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493` (unchanged) |
+| PCR2 | `0768e062b2a9731be7b8116c31b6cbac7ecb3323c485abd2e8a7258920d4de68e1d65c27d45e6cb54018ab58b11d682c` |
+| Source | `6b9fb40` |
+| Build | run 50503675014 |
+| Cutover | run 50504235680; fleet refresh 50505156801, Successful (15:41Z–15:57Z) |
+| Previous | `3a448862be74e8c79df5822566f17e7b747eaaa244f85f398aa6eb49b1732cd7afd5eca3af99aab2fd3af03aeca82e2f` (v0.107.0) pruned |
+
 ## v0.107.0 (2026-12-17) — A request for no reasoning is served at the lowest effort the upstream accepts when the model cannot turn reasoning off (#586)
 
 - Chat completions: a request that turns reasoning off (`reasoning_effort: "none"`, `reasoning: { effort: "none" }` or `reasoning: { enabled: false }`) for a model that always reasons is no longer refused with HTTP 400. horse-power names, per upstream candidate, the lowest effort that upstream accepts (`reasoning_off_as`: `minimal` or `low`), and the body built for that candidate asks for that effort instead. Until now such a request earned OpenRouter's "Reasoning is mandatory for this endpoint and cannot be disabled", or an `unsupported_value` from Azure OpenAI, on every attempt.
