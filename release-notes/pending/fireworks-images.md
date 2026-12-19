@@ -1,6 +1,6 @@
 ---
 heading: Fireworks takes images on its Spot route and inside `/v1/messages` tool results
-backend: Backend counterpart: PayPerQ/horse-power#1695.
+backend: Backend counterpart: PayPerQ/horse-power#1696.
 privacy: changes
 ---
 - A request that carries an image is now admitted on the Fireworks Spot route, on `/v1/chat/completions` and `/v1/messages`, when the model takes images. Until now Spot refused every such request and Fireworks Standard or OpenRouter served it.
