@@ -506,6 +506,7 @@ const ABLITERATION_IMAGE_DATA_URI_RE = /^data:image\/(png|jpeg|webp);base64,/;
 export const ABLITERATION_SAMPLING_LIMITS = Object.freeze({
   'abliterated-model': Object.freeze({ temperatureMax: 2, topPMin: 0, topPMinExclusive: true }),
   'abliterated-model-large-flash': Object.freeze({ temperatureMax: 2, topPMin: 0, topPMinExclusive: true }),
+  'abliterated-model-large-flash-v2': Object.freeze({ temperatureMax: 2, topPMin: 0, topPMinExclusive: true }),
   'abliterated-model-large-v2': Object.freeze({ temperatureMax: 1, topPMin: 0.01, topPMinExclusive: false }),
 });
 
@@ -685,6 +686,7 @@ export function abliterationRequestRules(body, modelId) {
  */
 export const VENICE_HOSTED_ABLITERATION_MODELS = Object.freeze({
   'abliteration-abliterated-model-large-flash': 'abliterated-model-large-flash',
+  'abliteration-abliterated-model-large-flash-v2': 'abliterated-model-large-flash-v2',
   'abliteration-abliterated-model-large-v2': 'abliterated-model-large-v2',
 });
 

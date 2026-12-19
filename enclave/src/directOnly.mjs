@@ -46,9 +46,9 @@ export const DIRECT_ONLY_NAMESPACES = Object.freeze([
  * named here are widened, and anything that merely starts like one keeps its
  * namespace's single upstream.
  *
- * Two Abliteration AI models are also hosted by Venice and have two
+ * Three Abliteration AI models are also hosted by Venice and have two
  * upstreams: Abliteration AI, then Venice behind it (horse-power #1371,
- * abliterationSeed.ts). `providers` is the order they are tried in. Each is
+ * #1693, abliterationSeed.ts). `providers` is the order they are tried in. Each is
  * listed under both of its ids: the `abliteration/` id it is published under,
  * and the `venice/` id it was first published under, which hp still accepts
  * as an alias and a client may still send. Keep in step with
@@ -60,8 +60,10 @@ const ABLITERATION_THEN_VENICE = Object.freeze({
 });
 export const DIRECT_ONLY_MODELS = Object.freeze({
   'abliteration/abliterated-model-large-flash': ABLITERATION_THEN_VENICE,
+  'abliteration/abliterated-model-large-flash-v2': ABLITERATION_THEN_VENICE,
   'abliteration/abliterated-model-large-v2': ABLITERATION_THEN_VENICE,
   'venice/abliteration-abliterated-model-large-flash': ABLITERATION_THEN_VENICE,
+  'venice/abliteration-abliterated-model-large-flash-v2': ABLITERATION_THEN_VENICE,
   'venice/abliteration-abliterated-model-large-v2': ABLITERATION_THEN_VENICE,
 });
 
