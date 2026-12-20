@@ -1,6 +1,6 @@
 // The PII detector is only ever reached through its verified attestation
 // (pii/attestedDetector.mjs). These tests run the REAL attestor schedule
-// (createTinfoilAttestor + verifyTinfoilBundle) with only the SEV-SNP/Sigstore
+// (createTinfoilAttestor + verifyTinfoilDocument) with only the SEV-SNP/Sigstore
 // verifier replaced, and a detector that is a real EHBP recipient, so "the
 // detector received the text" means it could actually open it. Fixtures are
 // fictional.
@@ -8,7 +8,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { EhbpRecipient } from '../src/ehbp-server.mjs';
-import { createTinfoilAttestor, verifyTinfoilBundle, fetchTinfoilBundle, ATTESTATION_TTL_MS, ENCAP_KEY_HEADER } from '../src/tinfoil.mjs';
+import { createTinfoilAttestor, fetchTinfoilBundle, ATTESTATION_TTL_MS, ENCAP_KEY_HEADER } from '../src/tinfoil.mjs';
+import { fetchTinfoilDocument, verifyTinfoilDocument, ATTESTATION_DOCUMENT_PATH, MAX_DOCUMENT_BYTES } from '../src/tinfoilDocument.mjs';
 import { createAttestedDetector, DETECTOR_PLACEMENTS } from '../src/pii/attestedDetector.mjs';
 import { piiFailureReason } from '../src/errorReport.mjs';
 
@@ -19,29 +20,38 @@ const GOOD = 'a1'.repeat(48);
 const BAD = 'b2'.repeat(48);
 const TEXT = 'Hi, I am Jane Roe.';
 
+const X25519 = 'https://tinfoil.sh/key/x25519-hpke/v1';
+const NONCE = new Uint8Array(32).fill(7);
+const NONCE_HEX = Buffer.from(NONCE).toString('hex');
+
 /**
- * A stand-in for @tinfoilsh/verifier with the one rule these tests exercise:
- * the release's code measurement (here: the bundle digest, signed for REPO)
- * must equal the measurement in the enclave's report, else it throws — the
- * real verifier's compareMeasurements step.
+ * A stand-in for @tinfoilsh/verifier 2.x with the rules these tests exercise:
+ * the document answers the caller's nonce, its provenance is for the pinned
+ * repo, and the release's code measurement (`digest`) equals the measurement
+ * in the enclave's report, else it throws.
  */
-const fakeVerifier = ({ configRepo }) => ({
-  async verifyBundle(b) {
-    const report = JSON.parse(b.enclaveAttestationReport.body);
-    if (report.repo !== configRepo) throw new Error('provenance is for another repo');
-    if (report.measurement !== b.digest) throw new Error('measurement mismatch');
-    return { hpkePublicKey: report.hpkePublicKey, measurement: { type: 'fake', registers: [report.measurement] } };
+const fakeVerifier = async () => ({
+  async verifyV3(document, nonce, pin) {
+    const doc = JSON.parse(Buffer.from(document).toString('utf8'));
+    if (doc.nonce !== Buffer.from(nonce).toString('hex')) throw new Error('document answers another nonce');
+    if (doc.repo !== pin.repo) throw new Error('provenance is for another repo');
+    if (doc.measurement !== doc.digest) throw new Error('measurement mismatch');
+    return {
+      verifiedFacts: {
+        hpkePublicKey: doc.hpkePublicKey,
+        hpkePublicKeyFormat: doc.format ?? X25519,
+        ...(doc.freshUntil ? { freshnessExpiresAt: new Date(doc.freshUntil) } : {}),
+      },
+      toJSON: () => ({ verified_facts: { enclave_measurement: { platform: 'sev-snp', launch: doc.measurement } } }),
+    };
   },
 });
 
-function bundle({ domain = HOST, digest = GOOD, measurement = GOOD, repo = REPO, hpkePublicKey }) {
+/** What fetchTinfoilDocument resolves to, for a fake document. */
+function bundle({ nonce = NONCE_HEX, digest = GOOD, measurement = GOOD, repo = REPO, hpkePublicKey, format, freshUntil }) {
   return {
-    domain,
-    digest,
-    vcek: 'VVVV',
-    enclaveCert: 'CCCC',
-    sigstoreBundle: {},
-    enclaveAttestationReport: { format: 'fake', body: JSON.stringify({ repo, measurement, hpkePublicKey }) },
+    document: new Uint8Array(Buffer.from(JSON.stringify({ nonce, repo, digest, measurement, hpkePublicKey, format, freshUntil }))),
+    nonce: NONCE,
   };
 }
 
@@ -88,14 +98,14 @@ async function sealedDetector() {
 function attestorFor(atc, { now = Date.now } = {}) {
   return createTinfoilAttestor({
     enclaveHost: HOST,
-    atcPort: 1,
+    port: 1,
     configRepo: REPO,
     now,
     fetchBundle: async (args) => {
       atc.calls.push(args);
       return atc.answer();
     },
-    verify: (b, opts) => verifyTinfoilBundle(b, { ...opts, verifierImpl: fakeVerifier }),
+    verify: (b, opts) => verifyTinfoilDocument(b, { ...opts, verifierImpl: fakeVerifier }),
   });
 }
 
@@ -114,16 +124,17 @@ test('valid attestation: text is sealed to the attested key, the detector opens 
   assert.equal(det.seen[0].text, TEXT);
   assert.equal(det.seen[0].auth, 'Bearer test-key');
   assert.equal(det.seen[0].raw.includes(Buffer.from('Jane Roe')), false, 'the wire body is ciphertext');
-  // ATC was asked for THIS host's bundle under THIS placement's config repo.
-  assert.deepEqual(atc.calls, [{ atcPort: 1, enclaveHost: HOST, configRepo: REPO }]);
+  // The document was asked for from THIS host, under THIS placement's config repo.
+  assert.deepEqual(atc.calls, [{ atcPort: undefined, port: 1, enclaveHost: HOST, configRepo: REPO }]);
 });
 
 for (const [name, answer] of [
   ['wrong measurement', (k) => bundle({ hpkePublicKey: k, measurement: BAD })],
   ['provenance for another repo', (k) => bundle({ hpkePublicKey: k, repo: 'someone/else' })],
-  ['bundle for another host', (k) => bundle({ hpkePublicKey: k, domain: 'other.example.test' })],
-  ['attestation fetch fails', () => { throw new Error('ATC: HTTP 503'); }],
+  ['document answers another nonce', (k) => bundle({ hpkePublicKey: k, nonce: 'ee'.repeat(32) })],
+  ['attestation fetch fails', () => { throw new Error('attestation document HTTP 503'); }],
   ['verified attestation carries no key', () => bundle({ hpkePublicKey: '' })],
+  ['verified key is not X25519', (k) => bundle({ hpkePublicKey: k, format: 'https://tinfoil.sh/key/mlkem768-x25519-hpke/v1' })],
 ]) {
   test(`fail closed — ${name}: rejects "attestation" and the detector is never called`, async () => {
     const det = await sealedDetector();
@@ -163,6 +174,29 @@ test('the cache cannot mask a changed measurement beyond its TTL', async () => {
   await assert.rejects(d.detect([TEXT]), { reason: 'attestation' });
   assert.equal(atc.calls.length, 2, 'the TTL forced a re-verification');
   assert.equal(det.seen.length, before, 'nothing was sent after the re-verification failed');
+});
+
+test('a verification is not reused past the freshness deadline the verifier reports, even inside the TTL', async () => {
+  const det = await sealedDetector();
+  let t = 1_000_000;
+  // Each document is fresh for one minute from when it is served.
+  const atc = { calls: [], answer: () => bundle({ hpkePublicKey: det.publicKeyHex, freshUntil: t + 60_000 }) };
+  const d = make(det, attestorFor(atc, { now: () => t }));
+  await d.detect([TEXT]);
+  t += 59_999;
+  await d.detect([TEXT]);
+  assert.equal(atc.calls.length, 1);
+  t += 1;
+  await d.detect([TEXT]);
+  assert.equal(atc.calls.length, 2, 'the freshness deadline forced a re-verification');
+});
+
+test('a verification whose freshness deadline has already passed is refused, not used once', async () => {
+  const det = await sealedDetector();
+  const atc = { calls: [], answer: () => bundle({ hpkePublicKey: det.publicKeyHex, freshUntil: 999_999 }) };
+  const d = make(det, attestorFor(atc, { now: () => 1_000_000 }));
+  await assert.rejects(d.detect([TEXT]), { reason: 'attestation' });
+  assert.equal(det.seen.length, 0, 'no bytes reached the detector');
 });
 
 test('a 422 (detector rotated its key) fails the request and forces re-attestation', async () => {
@@ -246,4 +280,68 @@ test('fetchTinfoilBundle names the config repo for a non-router enclave, as the 
     server.closeAllConnections?.();
     await new Promise((r) => server.close(r));
   }
+});
+
+/** A local stand-in for the detector's attestation endpoint; `answer(req, res)` replies. */
+async function documentServer(answer) {
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    seen.push({ method: req.method, url: req.url, host: req.headers.host });
+    answer(req, res);
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const stop = async () => {
+    server.closeAllConnections?.();
+    await new Promise((r) => server.close(r));
+  };
+  return { seen, port: server.address().port, stop };
+}
+
+test('fetchTinfoilDocument GETs the host\'s own document for a fresh 32-byte nonce', async () => {
+  const s = await documentServer((req, res) => res.end(Buffer.from([1, 2, 3])));
+  try {
+    const args = { port: s.port, enclaveHost: HOST, requestImpl: http.request };
+    const a = await fetchTinfoilDocument(args);
+    const b = await fetchTinfoilDocument(args);
+    assert.deepEqual([...a.document], [1, 2, 3]);
+    assert.equal(a.nonce.length, 32);
+    assert.notDeepEqual(a.nonce, b.nonce);
+    assert.deepEqual(s.seen[0], {
+      method: 'GET',
+      url: `${ATTESTATION_DOCUMENT_PATH}?nonce=${Buffer.from(a.nonce).toString('hex')}`,
+      host: HOST,
+    });
+  } finally {
+    await s.stop();
+  }
+});
+
+test('fetchTinfoilDocument rejects a non-200, an oversized body, and a missing tunnel', async () => {
+  const bad = await documentServer((req, res) => { res.writeHead(503); res.end('{}'); });
+  const big = await documentServer((req, res) => res.end(Buffer.alloc(MAX_DOCUMENT_BYTES + 1)));
+  try {
+    await assert.rejects(fetchTinfoilDocument({ port: bad.port, enclaveHost: HOST, requestImpl: http.request }), /HTTP 503/);
+    await assert.rejects(fetchTinfoilDocument({ port: big.port, enclaveHost: HOST, requestImpl: http.request }), /too large/);
+    await assert.rejects(fetchTinfoilDocument({ port: 0, enclaveHost: HOST }), /no tunnel/);
+  } finally {
+    await bad.stop();
+    await big.stop();
+  }
+});
+
+test('verifyTinfoilDocument returns the verified key and measurement, and refuses what it cannot pin', async () => {
+  const key = 'ab'.repeat(32);
+  const v = await verifyTinfoilDocument(bundle({ hpkePublicKey: key }), { enclaveHost: HOST, configRepo: REPO, verifierImpl: fakeVerifier });
+  assert.deepEqual(v, { hpkePublicKeyHex: key, tlsPublicKeyFingerprint: '', measurement: GOOD, domain: HOST });
+  await assert.rejects(verifyTinfoilDocument(bundle({ hpkePublicKey: key }), { verifierImpl: fakeVerifier }), /no config repo/);
+  await assert.rejects(verifyTinfoilDocument({ domain: HOST }, { configRepo: REPO, verifierImpl: fakeVerifier }), /nothing to verify/);
+});
+
+test('live: the hosted detector\'s document verifies against its config repo', { skip: process.env.TINFOIL_LIVE !== '1' }, async () => {
+  const host = DETECTOR_PLACEMENTS['tinfoil-hosted'].host;
+  const { default: https } = await import('node:https');
+  const fetched = await fetchTinfoilDocument({ port: 443, enclaveHost: host, requestImpl: (o, cb) => https.request({ ...o, host }, cb) });
+  const v = await verifyTinfoilDocument(fetched, { enclaveHost: host, configRepo: REPO });
+  assert.match(v.hpkePublicKeyHex, /^[0-9a-f]{64}$/);
+  assert.match(v.measurement, /^[0-9a-f]{96}$/);
 });

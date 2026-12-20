@@ -240,6 +240,7 @@ import {
   toolIdOf,
   usageMetricsOf,
 } from './tinfoil.mjs';
+import { fetchTinfoilDocument, verifyTinfoilDocument } from './tinfoilDocument.mjs';
 import { listenWithProxyProtocol } from './proxyListener.mjs';
 import { createTraceRecorder, describeRequestShape, resolveRequestId, routeBailField } from './trace.mjs';
 import { FirstTokenDetector, detectFirstTokenKind } from './firstToken.mjs';
@@ -511,13 +512,13 @@ const tinfoilBundleCache = createBundleCache({
 // PII detector for requests that opt into `pii_redaction` (pii/attestedDetector.mjs):
 // the Tinfoil-hosted filter, through its own tunnel, with the KMS-held Tinfoil
 // key. Every call first verifies the detector's attestation against the
-// placement's measured config repo (bundle from ATC through its tunnel,
-// verified in here) and seals the text to the attested key; a failed
-// verification fails the request closed. The host is the measured placement
-// host; PII_DETECTOR_HOST exists only so tests can point it at a fake —
-// boot.sh never sets it and the init blob cannot. null when the tunnel, the
-// ATC tunnel or the key is missing: a pii_redaction request then fails closed
-// (503) and no other request is affected.
+// placement's measured config repo (the document the detector serves, fetched
+// through the same tunnel and verified in here, tinfoilDocument.mjs) and seals
+// the text to the attested key; a failed verification fails the request
+// closed. The host is the measured placement host; PII_DETECTOR_HOST exists
+// only so tests can point it at a fake — boot.sh never sets it and the init
+// blob cannot. null when the tunnel or the key is missing: a pii_redaction
+// request then fails closed (503) and no other request is affected.
 /**
  * The detector call a failed redaction still paid for: a 200 whose body could
  * not be used (pii/detector.mjs `billed`) is metered by Tinfoil all the same.
@@ -533,15 +534,18 @@ function piiBilledOnFailure(failure) {
 
 const PII_PLACEMENT = DETECTOR_PLACEMENTS['tinfoil-hosted'];
 const piiDetectorHost = process.env.PII_DETECTOR_HOST || PII_PLACEMENT.host;
+const PII_DETECTOR_PORT = Number(process.env.PII_DETECTOR_PORT || 0);
 const piiDetectorAttestor = createTinfoilAttestor({
   enclaveHost: piiDetectorHost,
-  atcPort: TINFOIL_ATC_PORT,
+  port: PII_DETECTOR_PORT,
   configRepo: PII_PLACEMENT.configRepo,
   log,
+  fetchBundle: fetchTinfoilDocument,
+  verify: verifyTinfoilDocument,
 });
 const piiDetector = (() => {
-  const port = Number(process.env.PII_DETECTOR_PORT || 0);
-  if (!port || !UPSTREAM_KEYS.tinfoil || !TINFOIL_ATC_PORT) return null;
+  const port = PII_DETECTOR_PORT;
+  if (!port || !UPSTREAM_KEYS.tinfoil) return null;
   const t = Number(process.env.PII_DETECTOR_TIMEOUT_MS);
   return createAttestedDetector({
     kind: 'tinfoil-hosted',

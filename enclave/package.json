@@ -18,6 +18,16 @@
     "@tinfoilsh/verifier": "1.1.11",
     "ehbp": "0.2.0",
     "gpt-tokenizer": "4.0.0",
-    "hpke": "1.0.4"
+    "hpke": "1.0.4",
+    "tinfoil-verifier-v2": "npm:@tinfoilsh/verifier@2.1.0"
+  },
+  "overrides": {
+    "@panva/hpke-noble": {
+      "@noble/curves": "2.2.0",
+      "@noble/hashes": "2.2.0"
+    },
+    "@freedomofpress/sigstore-browser@0.1.14": {
+      "@noble/curves": "2.2.0"
+    }
   }
 }

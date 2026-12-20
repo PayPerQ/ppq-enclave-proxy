@@ -1,5 +1,5 @@
 // The detector's attestation gates redaction end to end, through the real
-// server: a wrong measurement or an unreachable ATC means the text never
+// server: a wrong measurement or an unreachable attestation means the text never
 // leaves (the detector sees nothing), the client gets 503
 // pii_redaction_unavailable, nothing goes upstream, nothing is settled, and the
 // error report says ATTESTATION. A valid attestation lets the same request
@@ -38,21 +38,21 @@ test('detector attestation gates pii_redaction end to end', { skip: !haveOpenssl
 
   // Failures first: a failed attestation is never cached, a good one is (TTL).
   for (const [name, setup] of [
-    ['wrong measurement', () => { s.atc.measurement = 'b2'.repeat(48); }],
-    ['provenance for another repo', () => { s.atc.repo = 'someone/else'; }],
-    ['ATC unreachable', () => { s.atc.mode = 'error'; }],
+    ['wrong measurement', () => { s.attestation.measurement = 'b2'.repeat(48); }],
+    ['provenance for another repo', () => { s.attestation.repo = 'someone/else'; }],
+    ['attestation unreachable', () => { s.attestation.mode = 'error'; }],
   ]) {
     await t.test(`${name}: 503, the detector never receives the text, zero upstream, zero settles, reason ATTESTATION`, async () => {
-      Object.assign(s.atc, { mode: 'ok', measurement: GOOD_MEASUREMENT, repo: DETECTOR_REPO });
+      Object.assign(s.attestation, { mode: 'ok', measurement: GOOD_MEASUREMENT, repo: DETECTOR_REPO });
       setup();
-      const atcCalls = s.atc.requests.length;
+      const asked = s.attestation.requests.length;
       const detects = s.detector.requests.length;
       const ors = s.or.requests.length;
       const settles = s.hp.settles.length;
-      const r = await chat(`att${s.atc.requests.length}`);
+      const r = await chat(`att${s.attestation.requests.length}`);
       assert.equal(r.status, 503, r.text);
       assert.equal(JSON.parse(r.text).error.code, 'pii_redaction_unavailable');
-      assert.ok(s.atc.requests.length > atcCalls, 'the attestation was asked for');
+      assert.ok(s.attestation.requests.length > asked, 'the attestation was asked for');
       const report = await s.waitFor(() => s.hp.errors.find((e) => e.request_id === r.requestId), 'the error report');
       assert.equal(report.code, 'pii_detector_failed');
       assert.equal(report.reason, 'ATTESTATION');
@@ -63,8 +63,8 @@ test('detector attestation gates pii_redaction end to end', { skip: !haveOpenssl
     });
   }
 
-  await t.test('valid attestation: redacted, the detector opened a sealed body, ATC asked for the placement repo', async () => {
-    Object.assign(s.atc, { mode: 'ok', measurement: GOOD_MEASUREMENT, repo: DETECTOR_REPO });
+  await t.test('valid attestation: redacted, the detector opened a sealed body, its own document was asked for with a fresh nonce', async () => {
+    Object.assign(s.attestation, { mode: 'ok', measurement: GOOD_MEASUREMENT, repo: DETECTOR_REPO });
     const r = await chat('ok');
     assert.equal(r.status, 200, r.text);
     assert.equal(JSON.parse(r.text).choices[0].message.content, `You said: ${PROMPT}`);
@@ -73,10 +73,11 @@ test('detector attestation gates pii_redaction end to end', { skip: !haveOpenssl
     assert.equal(d.body.text, PROMPT);
     assert.equal(d.raw.includes(SURFACE), false, 'ciphertext on the wire');
     assert.equal(s.or.requests.at(-1).raw.includes(SURFACE), false);
-    const asked = s.atc.requests.at(-1);
-    assert.equal(asked.url, '/attestation');
-    assert.equal(asked.host, 'atc.tinfoil.sh');
-    assert.deepEqual(asked.body, { enclaveUrl: 'https://localhost', repo: DETECTOR_REPO });
+    const asked = s.attestation.requests.at(-1);
+    assert.equal(asked.path, '/.well-known/tinfoil-attestation');
+    assert.equal(asked.host, 'localhost');
+    assert.match(asked.nonce, /^[0-9a-f]{64}$/);
+    assert.equal(new Set(s.attestation.requests.map((q) => q.nonce)).size, s.attestation.requests.length, 'a nonce is never reused');
     const h = await health(s.inboundPort);
     assert.equal(h.pii_detector_attestation.verified, true);
     assert.equal(h.pii_detector_attestation.measurement, GOOD_MEASUREMENT);

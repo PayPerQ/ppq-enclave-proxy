@@ -7,7 +7,7 @@
  * proves who operates the endpoint, not what code runs behind it. So before
  * any text leaves, the enclave verifies the detector's Tinfoil attestation
  * (SEV-SNP report + Sigstore provenance of the named config repo + matching
- * measurements, all by `@tinfoilsh/verifier`, see tinfoil.mjs) and SEALS the
+ * measurements, all by `@tinfoilsh/verifier`, see tinfoilDocument.mjs) and SEALS the
  * request body with EHBP to the HPKE key that attestation vouches for. Only
  * the measured detector holds the matching private key, so the text is
  * readable by that code and nothing else — whatever the network, the TLS
@@ -17,7 +17,7 @@
  * FAIL CLOSED
  * -----------
  * No verified key, no request: an attestation that cannot be fetched or does
- * not verify (wrong measurement, wrong repo, wrong host) rejects with
+ * not verify (wrong measurement, wrong repo, another nonce) rejects with
  * DetectorError('attestation') before anything is sent. A reply that is not
  * sealed to this request's context cannot be opened and is 'bad_response'.
  * A 422 (the detector rotated its key) drops the cached attestation so the
