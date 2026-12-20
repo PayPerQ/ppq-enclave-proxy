@@ -479,6 +479,8 @@ export function createTinfoilAttestor({
     const gen = generation;
     const bundle = await fetchBundle({ atcPort, port, enclaveHost, configRepo });
     const v = await verify(bundle, { enclaveHost, configRepo });
+    // A deadline that passed while verifying: nothing may be sealed to this key.
+    if (v?.expiresAt <= now()) throw new Error('attestation freshness deadline has passed');
     if (gen !== generation) return { ...v, verifiedAt: now() };
     current = { ...v, verifiedAt: now() };
     lastError = null;

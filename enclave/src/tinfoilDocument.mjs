@@ -51,7 +51,7 @@ export function fetchTinfoilDocument({ port, enclaveHost, requestImpl = https.re
       },
       (res) => {
         if (res.statusCode !== 200) {
-          res.resume();
+          res.destroy();
           return reject(new Error(`${enclaveHost}: attestation document HTTP ${res.statusCode}`));
         }
         const chunks = [];

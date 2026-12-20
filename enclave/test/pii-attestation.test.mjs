@@ -190,6 +190,14 @@ test('a verification is not reused past the freshness deadline the verifier repo
   assert.equal(atc.calls.length, 2, 'the freshness deadline forced a re-verification');
 });
 
+test('a verification whose freshness deadline has already passed is refused, not used once', async () => {
+  const det = await sealedDetector();
+  const atc = { calls: [], answer: () => bundle({ hpkePublicKey: det.publicKeyHex, freshUntil: 999_999 }) };
+  const d = make(det, attestorFor(atc, { now: () => 1_000_000 }));
+  await assert.rejects(d.detect([TEXT]), { reason: 'attestation' });
+  assert.equal(det.seen.length, 0, 'no bytes reached the detector');
+});
+
 test('a 422 (detector rotated its key) fails the request and forces re-attestation', async () => {
   const det = await sealedDetector();
   const atc = { calls: [], answer: () => bundle({ hpkePublicKey: det.publicKeyHex }) };
