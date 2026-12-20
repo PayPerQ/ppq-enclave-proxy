@@ -459,6 +459,8 @@ export async function verifyTinfoilBundle(bundle, { enclaveHost, configRepo = TI
 export function createTinfoilAttestor({
   enclaveHost,
   atcPort,
+  // The tunnel `fetchBundle` reads from: ATC's, unless the caller fetches elsewhere.
+  port = atcPort,
   configRepo = TINFOIL_CONFIG_REPO,
   log = () => {},
   fetchBundle = fetchTinfoilBundle,
@@ -475,7 +477,7 @@ export function createTinfoilAttestor({
 
   async function refresh() {
     const gen = generation;
-    const bundle = await fetchBundle({ atcPort, enclaveHost, configRepo });
+    const bundle = await fetchBundle({ atcPort, port, enclaveHost, configRepo });
     const v = await verify(bundle, { enclaveHost, configRepo });
     if (gen !== generation) return { ...v, verifiedAt: now() };
     current = { ...v, verifiedAt: now() };
@@ -486,7 +488,8 @@ export function createTinfoilAttestor({
 
   return {
     async get() {
-      if (current && now() - current.verifiedAt < ttlMs) return current;
+      // `expiresAt`, when a verifier reports one, ends the reuse before the TTL does.
+      if (current && now() - current.verifiedAt < ttlMs && !(current.expiresAt <= now())) return current;
       if (!inflight) {
         const mine = refresh()
           .catch((e) => {
@@ -508,7 +511,7 @@ export function createTinfoilAttestor({
     },
     state() {
       return {
-        configured: Boolean(atcPort) && Boolean(enclaveHost),
+        configured: Boolean(port) && Boolean(enclaveHost),
         verified: Boolean(current),
         verified_at: current ? new Date(current.verifiedAt).toISOString() : null,
         measurement: current ? current.measurement : null,

@@ -1,8 +1,8 @@
 // Shared harness for the pii_redaction integration tests: the real server.mjs in
-// a child process against a fake horse-power, a fake OpenRouter, a fake
-// Tinfoil ATC and a fake hosted PII detector, all over TLS with one throwaway
-// certificate (the same shape as upstream-error-outcome.test.mjs). The fake
-// detector is a real EHBP recipient and the ATC serves its attestation, so the
+// a child process against a fake horse-power, a fake OpenRouter and a fake
+// hosted PII detector, all over TLS with one throwaway certificate (the same
+// shape as upstream-error-outcome.test.mjs). The fake detector is a real EHBP
+// recipient and serves its own attestation document, so the
 // enclave's attest-then-seal path runs for real; only the SEV-SNP/Sigstore
 // verifier is swapped (fixtures/fakeVerifierRegister.mjs). Fixtures are fictional.
 import { spawn, execFileSync } from 'node:child_process';
@@ -123,6 +123,7 @@ export async function startPiiStack({ extraEnv = {} } = {}) {
   // (`x-tinfoil-billable-input-tokens`), as the real gateway does; null omits it.
   const detector = { requests: [], mode: 'ok', slowMs: 400, inputTokens: 37, publicKeyHex: await recipient.publicKeyHex() };
   const detServer = https.createServer(tls, async (req, res) => {
+    if (req.method === 'GET') return serveAttestation(req, res);
     const raw = await readBody(req);
     const encap = req.headers['ehbp-encapsulated-key'];
     let opened = null;
@@ -146,32 +147,30 @@ export async function startPiiStack({ extraEnv = {} } = {}) {
     res.end(frame);
   });
 
-  // Fake Tinfoil ATC: serves the detector's attestation bundle. The fake
-  // verifier accepts it when `digest` (the release) equals `measurement` (the
-  // report) and `repo` is the placement's config repo. `atc.mode` = 'ok' | 'error'.
-  const atc = {
+  // The fake detector's attestation document, served by the detector itself
+  // for the caller's nonce. The fake verifier accepts it when `digest` (the
+  // release) equals `measurement` (the report) and `repo` is the placement's
+  // config repo. `attestation.mode` = 'ok' | 'error'.
+  const attestation = {
     requests: [], mode: 'ok',
     digest: GOOD_MEASUREMENT, measurement: GOOD_MEASUREMENT, repo: DETECTOR_REPO, hpkePublicKey: null,
   };
-  const atcServer = https.createServer(tls, async (req, res) => {
-    const body = parse(await readBody(req));
-    atc.requests.push({ url: req.url, host: req.headers.host, body });
-    if (atc.mode === 'error') { res.writeHead(503); return res.end('{}'); }
+  function serveAttestation(req, res) {
+    const url = new URL(req.url, 'https://localhost');
+    attestation.requests.push({ path: url.pathname, host: req.headers.host, nonce: url.searchParams.get('nonce') });
+    if (attestation.mode === 'error' || url.pathname !== '/.well-known/tinfoil-attestation') { res.writeHead(503); return res.end('{}'); }
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({
-      domain: 'localhost', digest: atc.digest, vcek: 'VVVV', enclaveCert: 'CCCC', sigstoreBundle: {},
-      enclaveAttestationReport: { format: 'fake', body: JSON.stringify({
-        repo: atc.repo, measurement: atc.measurement, hpkePublicKey: atc.hpkePublicKey ?? detector.publicKeyHex,
-      }) },
+      nonce: url.searchParams.get('nonce'), repo: attestation.repo, digest: attestation.digest,
+      measurement: attestation.measurement, hpkePublicKey: attestation.hpkePublicKey ?? detector.publicKeyHex,
     }));
-  });
+  }
 
-  const [inboundPort, hpPort, orPort, detPort, atcPort] = await Promise.all([freePort(), freePort(), freePort(), freePort(), freePort()]);
+  const [inboundPort, hpPort, orPort, detPort] = await Promise.all([freePort(), freePort(), freePort(), freePort()]);
   await Promise.all([
     new Promise((r) => hpServer.listen(hpPort, '127.0.0.1', r)),
     new Promise((r) => orServer.listen(orPort, '127.0.0.1', r)),
     new Promise((r) => detServer.listen(detPort, '127.0.0.1', r)),
-    new Promise((r) => atcServer.listen(atcPort, '127.0.0.1', r)),
   ]);
 
   const child = spawn(process.execPath, [
@@ -187,13 +186,12 @@ export async function startPiiStack({ extraEnv = {} } = {}) {
       OPENROUTER_API_KEY: 'test-key', ENCLAVE_SETTLE_SECRET: 'test-secret',
       TINFOIL_API_KEY: 'test-tinfoil-key',
       PII_DETECTOR_HOST: 'localhost', PII_DETECTOR_PORT: String(detPort),
-      TINFOIL_ATC_PORT: String(atcPort),
       NODE_EXTRA_CA_CERTS: certPath,
       ...extraEnv,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  const stack = { hp, or, detector, atc, inboundPort, logs: '' };
+  const stack = { hp, or, detector, attestation, inboundPort, logs: '' };
   child.stdout.on('data', (d) => { stack.logs += d; });
   child.stderr.on('data', (d) => { stack.logs += d; });
 
@@ -239,8 +237,8 @@ export async function startPiiStack({ extraEnv = {} } = {}) {
 
   stack.stop = async () => {
     child.kill('SIGKILL');
-    for (const s of [hpServer, orServer, detServer, atcServer]) s.closeAllConnections?.();
-    await Promise.all([hpServer, orServer, detServer, atcServer].map((s) => new Promise((r) => s.close(r))));
+    for (const s of [hpServer, orServer, detServer]) s.closeAllConnections?.();
+    await Promise.all([hpServer, orServer, detServer].map((s) => new Promise((r) => s.close(r))));
     rmSync(dir, { recursive: true, force: true });
   };
   return stack;
