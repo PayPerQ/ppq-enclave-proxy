@@ -179,7 +179,8 @@ test('the cache cannot mask a changed measurement beyond its TTL', async () => {
 test('a verification is not reused past the freshness deadline the verifier reports, even inside the TTL', async () => {
   const det = await sealedDetector();
   let t = 1_000_000;
-  const atc = { calls: [], answer: () => bundle({ hpkePublicKey: det.publicKeyHex, freshUntil: 1_000_000 + 60_000 }) };
+  // Each document is fresh for one minute from when it is served.
+  const atc = { calls: [], answer: () => bundle({ hpkePublicKey: det.publicKeyHex, freshUntil: t + 60_000 }) };
   const d = make(det, attestorFor(atc, { now: () => t }));
   await d.detect([TEXT]);
   t += 59_999;
