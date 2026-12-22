@@ -3329,6 +3329,8 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
       // counts above, cache tier included). Absent when the line carried none.
       tinfoil_cost_usd: tinfoilUsage?.costUsd,
       cache_write_tokens: usage.cacheWriteTokens,
+      // The one-hour share of cache_write_tokens; absent when the upstream reports no split.
+      cache_write_1h_tokens: usage.cacheWrite1hTokens,
       // Verbatim reasoning count; hp folds it into billed output ONLY for
       // providers whose descriptor marks reasoning additive (Vertex).
       reasoning_tokens: usage.reasoningTokens,
@@ -6316,6 +6318,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
         query_source: querySource,
         cache_read_tokens: usage.cacheReadTokens,
         cache_write_tokens: usage.cacheWriteTokens,
+        cache_write_1h_tokens: usage.cacheWrite1hTokens,
         // Verbatim reasoning count where the dialect reports one (Responses:
         // output_tokens_details); hp folds it in only where it is additive.
         reasoning_tokens: usage.reasoningTokens,

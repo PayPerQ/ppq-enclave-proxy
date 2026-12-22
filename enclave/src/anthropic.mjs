@@ -865,6 +865,15 @@ export class MessagesToChatSse {
           ...(usage.cache_creation_input_tokens !== undefined
             ? { cache_creation_input_tokens: Number(usage.cache_creation_input_tokens) }
             : {}),
+          // The write split by lifetime, where the upstream reports it.
+          ...(Number.isFinite(usage.cache_creation?.ephemeral_1h_input_tokens)
+            ? {
+                cache_creation: {
+                  ephemeral_5m_input_tokens: Number(usage.cache_creation.ephemeral_5m_input_tokens) || 0,
+                  ephemeral_1h_input_tokens: usage.cache_creation.ephemeral_1h_input_tokens,
+                },
+              }
+            : {}),
         };
         return this._chunk({ role: 'assistant', content: '' });
       }

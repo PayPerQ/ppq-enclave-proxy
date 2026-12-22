@@ -478,3 +478,12 @@ test('messages free strip removes other upstream-run tools', () => {
   applyMessagesFreeModelStrip(body);
   assert.deepEqual(body.tools, [keep]);
 });
+
+test('the one-hour share of a cache write is read off a Messages usage', () => {
+  const x = new MessagesUsageExtractor();
+  x.feed('data: ' + JSON.stringify({ type: 'message_start', message: { id: 'msg_1', model: 'claude-opus-5-6', usage: { input_tokens: 2, output_tokens: 1, cache_read_input_tokens: 10, cache_creation_input_tokens: 12, cache_creation: { ephemeral_5m_input_tokens: 4, ephemeral_1h_input_tokens: 8 } } } }));
+  x.feed('data: ' + JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 7 } }));
+  assert.equal(x.result.cacheWriteTokens, 12);
+  assert.equal(x.result.cacheWrite1hTokens, 8);
+  assert.equal(x.result.outputTokens, 7);
+});

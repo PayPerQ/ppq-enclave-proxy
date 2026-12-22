@@ -239,6 +239,7 @@ test('/v1/messages: an Anthropic first-party candidate serves the dialect direct
     assert.equal(settle.input_tokens, 12, 'message_start’s input side');
     assert.equal(settle.cache_read_tokens, 4);
     assert.equal(settle.cache_write_tokens, 2);
+    assert.equal(settle.cache_write_1h_tokens, undefined, 'no split reported, none settled');
     assert.equal(settle.output_tokens, 3, 'message_delta’s output count');
     assert.equal(settle.usage_source, 'upstream');
     assert.equal(settle.trace?.route?.chosen, 'anthropic');
