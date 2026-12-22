@@ -602,15 +602,23 @@ test('createLegacyBundleSource: only a bundle for the pinned key, one refetch, a
   c = cacheOf([BUNDLE, good]);
   assert.equal(await createLegacyBundleSource({ cache: c })(TEST_CERT_SPKI), good);
   assert.deepEqual([c.gets, c.invalidated], [2, 1]);
-  // Still another key: none, and the next caller asks again (no pause).
-  c = cacheOf([BUNDLE]);
-  let src = createLegacyBundleSource({ cache: c });
-  assert.equal(await src(TEST_CERT_SPKI), undefined);
-  assert.equal(c.gets, 2);
-  await src(TEST_CERT_SPKI);
-  assert.equal(c.gets, 4);
-  // A failed fetch: none, and nothing is asked for until the pause is over.
+  // Still another key: none, and none is asked for that key again until the
+  // short pause is over. Another key is asked for at once.
   let t = 0;
+  c = cacheOf([BUNDLE, BUNDLE, good]);
+  let src = createLegacyBundleSource({ cache: c, mismatchPauseMs: 100, now: () => t });
+  const OTHER = 'ab'.repeat(32);
+  assert.equal(await src(OTHER), undefined);
+  assert.equal(c.gets, 2);
+  assert.equal(await src(OTHER), undefined);
+  assert.equal(c.gets, 2);
+  assert.equal(await src(TEST_CERT_SPKI), good);
+  assert.equal(c.gets, 3);
+  t = 100;
+  assert.equal(await src(OTHER), undefined);
+  assert.equal(c.gets, 5);
+  // A failed fetch: none, and nothing is asked for until the pause is over.
+  t = 0;
   c = cacheOf([new Error('atc down'), good]);
   src = createLegacyBundleSource({ cache: c, retryMs: 1000, now: () => t });
   assert.equal(await src(TEST_CERT_SPKI), undefined);

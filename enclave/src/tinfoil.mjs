@@ -410,33 +410,39 @@ export function bundleTlsKeyFingerprint(bundle) {
 
 export const LEGACY_BUNDLE_WAIT_MS = 3000;
 export const LEGACY_BUNDLE_RETRY_MS = 10 * 60 * 1000;
+export const LEGACY_BUNDLE_MISMATCH_PAUSE_MS = 60 * 1000;
 
 /**
  * The legacy bundle for a client that still verifies one: `(tlsKeyHex) =>
  * Promise<bundle | undefined>`, only ever a bundle that speaks for that TLS
  * key. A cached bundle for another key (a router restart) is dropped and
- * fetched again, once. A caller waits at most `waitMs`, and after a failed
- * fetch none is asked for until `retryMs` has passed; a bundle for another
- * key does not start that pause. `cache` is a createBundleCache, or null.
+ * fetched again, once. A caller waits at most `waitMs` per call. After a
+ * failed fetch none is asked for until `retryMs` has passed; after a refetch
+ * that still names another key, none is asked for THAT key until
+ * `mismatchPauseMs` has passed. `cache` is a createBundleCache, or null.
  */
 export function createLegacyBundleSource({
   cache,
   log = () => {},
   waitMs = LEGACY_BUNDLE_WAIT_MS,
   retryMs = LEGACY_BUNDLE_RETRY_MS,
+  mismatchPauseMs = LEGACY_BUNDLE_MISMATCH_PAUSE_MS,
   now = Date.now,
 }) {
   let failedAt = -Infinity;
+  let mismatched = { key: '', at: -Infinity };
   async function matching(tlsKeyHex) {
     for (let attempt = 0; attempt < 2; attempt++) {
       const bundle = await cache.get();
       if (bundleTlsKeyFingerprint(bundle) === tlsKeyHex) return bundle;
       cache.invalidate();
     }
+    mismatched = { key: tlsKeyHex, at: now() };
     return undefined;
   }
   return function legacyBundleFor(tlsKeyHex) {
     if (!cache || now() - failedAt < retryMs) return Promise.resolve(undefined);
+    if (mismatched.key === tlsKeyHex && now() - mismatched.at < mismatchPauseMs) return Promise.resolve(undefined);
     let timer;
     const found = matching(tlsKeyHex).catch((e) => {
       failedAt = now();
