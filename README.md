@@ -779,6 +779,13 @@ a shape (`trace.mjs`, `sanitizeTrace`):
   `labRefusal.mjs`), and `refusal: true`, when the answer carried a non-empty
   structured `refusal` field. That the model declined is recorded; what it
   said is not read.
+  When Anthropic refuses (`stop_reason: "refusal"`) it names a category in
+  `stop_details`; that one word is kept as `refusal_category`, from a closed
+  list (`cyber`, `bio`, `frontier_llm`, `reasoning_extraction`,
+  `general_harms`, `cryptanalysis`), with any other value reported as
+  `other`. The explanation beside it is prose and is never read.
+  The outcome is recorded on every route that relays an answer: chat
+  completions, `/v1/messages` and `/v1/responses`.
   It also records the `provider` object the enclave placed on the OpenRouter
   request (`provider_out`), so a routing complaint can be answered from the
   row.
