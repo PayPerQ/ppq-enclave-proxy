@@ -283,21 +283,25 @@ export class UpstreamOutcomeDetector {
       }
       return;
     }
+    // A line that continues a `stop_details` object is still read for the
+    // other members: `"category":"cyber"}, "stop_reason":"refusal"}` closes
+    // the object and names the stop reason on the same line.
+    let closed;
     if (this.detailsCarry !== null) {
       const joined = this.detailsCarry + '\n' + line;
       const { span, complete } = objectSpan(joined, 0);
       if (complete || joined.length >= ERROR_SPAN_CHARS) {
-        this._category(span);
+        closed = span;
         this.detailsCarry = null;
       } else {
         this.detailsCarry = joined;
       }
-      return;
     }
     Object.assign(this.state, readOutcomeLine(line));
+    if (closed !== undefined) this._category(closed);
     const open = openError(line);
     if (open && !open.complete) this.errorCarry = line.slice(open.start);
-    if (line.length <= MAX_LINE_CHARS) {
+    if (this.detailsCarry === null && closed === undefined && line.length <= MAX_LINE_CHARS) {
       const details = openStopDetails(line);
       if (details && !details.complete) this.detailsCarry = line.slice(details.start);
     }

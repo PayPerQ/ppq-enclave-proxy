@@ -182,6 +182,10 @@ test('a pretty-printed Message carries its stop_details category across lines', 
   d.feed('{\n  "type": "message",\n  "content": [],\n  "stop_reason": "refusal",\n  "stop_details": {\n    "type": "refusal",\n');
   d.feed(`    "category": "cyber",\n    "explanation": "${SECRET}"\n  },\n  "usage": {\n    "output_tokens": 0\n  }\n}`);
   assert.deepEqual(d.finish(), { native_finish_reason: 'refusal', refusal_category: 'cyber' });
+  // The line that closes the object can name the stop reason too.
+  const same = new UpstreamOutcomeDetector();
+  same.feed('{"stop_details": {\n"category":"cyber"}, "stop_reason":"refusal"}');
+  assert.deepEqual(same.finish(), { native_finish_reason: 'refusal', refusal_category: 'cyber' });
   // The body ends inside the object: what arrived is still read.
   const cut = new UpstreamOutcomeDetector();
   cut.feed('{\n  "stop_reason": "refusal",\n  "stop_details": {\n    "category": "bio",\n');
