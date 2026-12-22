@@ -201,6 +201,8 @@ test('the routing table: only the enclave routes stay, any method on anything el
   assert.equal(isEnclaveRoute('GET', '/private/attestation'), true);
   assert.equal(isEnclaveRoute('POST', '/private/attestation'), true);
   assert.equal(isEnclaveRoute('GET', '/private/.well-known/hpke-keys'), true);
+  assert.equal(isEnclaveRoute('GET', '/private/.well-known/tinfoil-attestation'), true);
+  assert.equal(isEnclaveRoute('POST', '/private/.well-known/tinfoil-attestation'), false);
   // ...while document conversion and the legacy aliases keep going to horse-power.
   assert.equal(isEnclaveRoute('POST', '/private/v1/convert/file'), false);
   assert.equal(isEnclaveRoute('POST', '/encrypted/v1/chat/completions'), false);

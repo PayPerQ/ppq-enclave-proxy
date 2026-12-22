@@ -1,6 +1,5 @@
 /**
- * Tinfoil attestation documents (attestation-collaterals/v3), for enclaves
- * whose SEV-SNP report the 1.x verifier in tinfoil.mjs cannot parse.
+ * Tinfoil attestation documents (attestation-collaterals/v3).
  *
  * The enclave serves its own document for a nonce the caller picks:
  * `GET /.well-known/tinfoil-attestation?nonce=<hex>`, fetched through that
@@ -9,9 +8,9 @@
  * Sigstore provenance of the pinned config repo and that the measurements
  * agree. It opens no connection.
  *
- * `fetchTinfoilDocument` and `verifyTinfoilDocument` plug into
- * createTinfoilAttestor as its `fetchBundle` and `verify`, so the TTL,
- * single-flight and invalidation schedule is the one in tinfoil.mjs.
+ * `fetchTinfoilDocument` and `verifyTinfoilDocument` are createTinfoilAttestor's
+ * `fetchBundle` and `verify`, so the TTL, single-flight and invalidation
+ * schedule is the one in tinfoil.mjs.
  */
 import https from 'node:https';
 import { randomBytes } from 'node:crypto';
@@ -20,16 +19,24 @@ import { Verifier, KEY_X25519_HPKE_V1_FORMAT, NONCE_SIZE } from 'tinfoil-verifie
 export const ATTESTATION_DOCUMENT_PATH = '/.well-known/tinfoil-attestation';
 /** A document is ~90 KB; anything far past that is not one. */
 export const MAX_DOCUMENT_BYTES = 1024 * 1024;
+/** A nonce as a relay client sends it: NONCE_SIZE bytes, lowercase hex. */
+export const NONCE_HEX_RE = new RegExp(`^[0-9a-f]{${NONCE_SIZE * 2}}$`);
 
 /**
- * Fetch the document `enclaveHost` serves for a fresh nonce. Resolves to
+ * Fetch the document `enclaveHost` serves for a nonce: a fresh one, or the
+ * caller's (the relay, whose client picked it). Resolves to
  * `{ document, nonce }`; the nonce is what the verifier binds the document to.
  */
-export function fetchTinfoilDocument({ port, enclaveHost, requestImpl = https.request, timeoutMs = 15_000 }) {
+export function fetchTinfoilDocument({
+  port,
+  enclaveHost,
+  nonce = randomBytes(NONCE_SIZE),
+  requestImpl = https.request,
+  timeoutMs = 15_000,
+}) {
   return new Promise((resolve, reject) => {
     if (!port || !enclaveHost) return reject(new Error('attestation document: no tunnel'));
-    const nonce = randomBytes(NONCE_SIZE);
-    const path = `${ATTESTATION_DOCUMENT_PATH}?nonce=${nonce.toString('hex')}`;
+    const path = `${ATTESTATION_DOCUMENT_PATH}?nonce=${Buffer.from(nonce).toString('hex')}`;
     // `timeout` is socket inactivity only; this is the wall-clock bound.
     const deadline = setTimeout(() => req.destroy(new Error(`${enclaveHost}: attestation document deadline exceeded`)), timeoutMs);
     deadline.unref?.();
@@ -86,7 +93,7 @@ function defaultVerifier() {
 
 /**
  * Verify a fetched document against `configRepo` and return the X25519 HPKE
- * key it endorses, in the shape verifyTinfoilBundle returns. `verifierImpl`
+ * key it endorses, in the shape createTinfoilAttestor caches. `verifierImpl`
  * is injectable so the schedule around it can be tested without a real quote.
  */
 export async function verifyTinfoilDocument(fetched, { enclaveHost, configRepo, verifierImpl } = {}) {

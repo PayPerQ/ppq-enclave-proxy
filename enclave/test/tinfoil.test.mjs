@@ -9,20 +9,25 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { PassThrough } from 'node:stream';
 import { once } from 'node:events';
 
 import { EhbpRecipient } from '../src/ehbp-server.mjs';
+import { verifyTinfoilDocument } from '../src/tinfoilDocument.mjs';
 import { normalizeCandidates } from '../src/upstreams.mjs';
 import {
   DEFAULT_PRIVATE_MODEL,
   KEY_CONFIG_MISMATCH_STATUS,
   TINFOIL_ATC_HOST,
+  TINFOIL_CONFIG_REPO,
   TINFOIL_PROVIDER,
   USAGE_METRICS_HEADER,
   buildTinfoilRequest,
   claimedPrivateModel,
+  bundleTlsKeyFingerprint,
   createBundleCache,
+  createLegacyBundleSource,
   createResponseOpener,
   createTinfoilAttestor,
   decryptedStream,
@@ -43,8 +48,6 @@ import {
   sealForTinfoil,
   toolIdOf,
   usageMetricsOf,
-  validateBundleShape,
-  verifyTinfoilBundle,
   abortedRelayOutputFloor,
   RELAY_ABORT_FLOOR_BYTES_PER_TOKEN,
 } from '../src/tinfoil.mjs';
@@ -474,42 +477,27 @@ const BUNDLE = {
   enclaveCert: 'CCCC',
 };
 
-test('validateBundleShape names the missing field', () => {
-  assert.equal(validateBundleShape(BUNDLE), BUNDLE);
-  assert.throws(() => validateBundleShape(null), /not an object/);
-  assert.throws(() => validateBundleShape({ ...BUNDLE, vcek: '' }), /missing vcek/);
-  assert.throws(() => validateBundleShape({ ...BUNDLE, enclaveAttestationReport: {} }), /enclaveAttestationReport/);
-  assert.throws(() => validateBundleShape({ ...BUNDLE, sigstoreBundle: 'nope' }), /sigstoreBundle/);
-});
+// A self-signed test certificate (CN=bundle.test) and the SHA-256 of its SubjectPublicKeyInfo.
+const TEST_CERT = `-----BEGIN CERTIFICATE-----
+MIIBgzCCASmgAwIBAgIUCnVjvamM1r/Y2hz98UeE6dUj7zswCgYIKoZIzj0EAwIw
+FjEUMBIGA1UEAwwLYnVuZGxlLnRlc3QwIBcNMjYxMjIyMTI1MDI1WhgPMjEyNjEx
+MjgxMjUwMjVaMBYxFDASBgNVBAMMC2J1bmRsZS50ZXN0MFkwEwYHKoZIzj0CAQYI
+KoZIzj0DAQcDQgAEorbBkds7vEbBoHVlnoZjjAUdW4iLgiPjcv0nn4G3L3tzpSK3
+fbGM6UG0wBMlvSGyRVxwsbhEKzM0LoD6rgm+Y6NTMFEwHQYDVR0OBBYEFOokpZ0y
+cW0e3/Wjvu58CduddfrXMB8GA1UdIwQYMBaAFOokpZ0ycW0e3/Wjvu58CduddfrX
+MA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIhAPYvkQmKI6TGxe3L
+VBX4h/t3/Kea2kKt3dMCin3PW4dgAiAbApeWwjiInfHlbs8lF30G8mCYr0SHvBg6
+8U7RgYlk2g==
+-----END CERTIFICATE-----
+`;
+const TEST_CERT_SPKI = '42770926fc7ecc852dfcd7db7daee8700f6d306736af4402200e548e49182267';
 
-test('verifyTinfoilBundle hands the verifier the bundle and returns only a well-formed key', async () => {
-  const seen = [];
-  const verifierImpl = () => ({
-    async verifyBundle(b) {
-      seen.push(b);
-      return { hpkePublicKey: 'AB'.repeat(32), measurement: { registers: ['m'.repeat(96)] } };
-    },
-  });
-  const v = await verifyTinfoilBundle(BUNDLE, { enclaveHost: 'inference.tinfoil.sh', verifierImpl });
-  assert.equal(v.hpkePublicKeyHex, 'ab'.repeat(32));
-  assert.equal(v.measurement, 'm'.repeat(96));
-  assert.equal(v.domain, 'inference.tinfoil.sh');
-  assert.deepEqual(Object.keys(seen[0]).sort(), ['digest', 'domain', 'enclaveAttestationReport', 'enclaveCert', 'sigstoreBundle', 'vcek']);
-  // A bundle for a different router than the pin names is refused before verification.
-  await assert.rejects(
-    verifyTinfoilBundle({ ...BUNDLE, domain: 'other.tinfoil.sh' }, { enclaveHost: 'inference.tinfoil.sh', verifierImpl }),
-    /expected inference.tinfoil.sh/,
-  );
-  // A verifier that returns no usable key is a failure, not an empty key.
-  await assert.rejects(
-    verifyTinfoilBundle(BUNDLE, { verifierImpl: () => ({ async verifyBundle() { return { hpkePublicKey: 'short' }; } }) }),
-    /no 32-byte HPKE key/,
-  );
-  // The verifier's own rejection propagates.
-  await assert.rejects(
-    verifyTinfoilBundle(BUNDLE, { verifierImpl: () => ({ async verifyBundle() { throw new Error('measurement mismatch'); } }) }),
-    /measurement mismatch/,
-  );
+test('bundleTlsKeyFingerprint is the SPKI hash of the certificate a bundle names', () => {
+  const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  assert.equal(bundleTlsKeyFingerprint(BUNDLE), '');
+  assert.equal(bundleTlsKeyFingerprint(null), '');
+  assert.equal(bundleTlsKeyFingerprint({ ...BUNDLE, enclaveCert: privateKey.export({ type: 'pkcs8', format: 'pem' }) }), '');
+  assert.equal(bundleTlsKeyFingerprint({ ...BUNDLE, enclaveCert: TEST_CERT }), TEST_CERT_SPKI);
 });
 
 test('fetchTinfoilBundle POSTs the pinned router to ATC over its tunnel', async () => {
@@ -543,7 +531,7 @@ test('the attestor fetches once per TTL, shares one in-flight fetch, and refetch
   let verifies = 0;
   const attestor = createTinfoilAttestor({
     enclaveHost: 'inference.tinfoil.sh',
-    atcPort: 9455,
+    port: 9455,
     ttlMs: 1000,
     now: () => clock,
     fetchBundle: async () => {
@@ -584,7 +572,7 @@ test('the attestor fetches once per TTL, shares one in-flight fetch, and refetch
 test('an attestation failure surfaces to the caller and on state(), without the error text', async () => {
   const attestor = createTinfoilAttestor({
     enclaveHost: 'inference.tinfoil.sh',
-    atcPort: 9455,
+    port: 9455,
     fetchBundle: async () => {
       throw new Error('ECONNREFUSED atc details that must not leave');
     },
@@ -594,25 +582,70 @@ test('an attestation failure surfaces to the caller and on state(), without the 
   assert.equal(st.verified, false);
   assert.equal(st.last_error, 'failed');
   assert.equal(JSON.stringify(st).includes('ECONNREFUSED'), false);
-  // Unconfigured (no ATC tunnel) is stated, not guessed.
-  assert.equal(createTinfoilAttestor({ enclaveHost: 'x', atcPort: 0 }).state().configured, false);
+  // Unconfigured (no tunnel) is stated, not guessed.
+  assert.equal(createTinfoilAttestor({ enclaveHost: 'x', port: 0 }).state().configured, false);
+});
+
+test('createLegacyBundleSource: only a bundle for the pinned key, one refetch, a bounded wait, a pause after a failure', async () => {
+  const good = { ...BUNDLE, enclaveCert: TEST_CERT };
+  const cacheOf = (answers) => {
+    const c = { gets: 0, invalidated: 0, get: async () => { const a = answers[Math.min(c.gets++, answers.length - 1)]; if (a instanceof Error) throw a; return a; }, invalidate: () => (c.invalidated += 1) };
+    return c;
+  };
+  // No ATC tunnel: nothing.
+  assert.equal(await createLegacyBundleSource({ cache: null })(TEST_CERT_SPKI), undefined);
+  // The cached bundle names the pinned key.
+  let c = cacheOf([good]);
+  assert.equal(await createLegacyBundleSource({ cache: c })(TEST_CERT_SPKI), good);
+  assert.equal(c.invalidated, 0);
+  // A stale bundle (router restart) is dropped and fetched again, once.
+  c = cacheOf([BUNDLE, good]);
+  assert.equal(await createLegacyBundleSource({ cache: c })(TEST_CERT_SPKI), good);
+  assert.deepEqual([c.gets, c.invalidated], [2, 1]);
+  // Still another key: none, and the next caller asks again (no pause).
+  c = cacheOf([BUNDLE]);
+  let src = createLegacyBundleSource({ cache: c });
+  assert.equal(await src(TEST_CERT_SPKI), undefined);
+  assert.equal(c.gets, 2);
+  await src(TEST_CERT_SPKI);
+  assert.equal(c.gets, 4);
+  // A failed fetch: none, and nothing is asked for until the pause is over.
+  let t = 0;
+  c = cacheOf([new Error('atc down'), good]);
+  src = createLegacyBundleSource({ cache: c, retryMs: 1000, now: () => t });
+  assert.equal(await src(TEST_CERT_SPKI), undefined);
+  assert.equal(await src(TEST_CERT_SPKI), undefined);
+  assert.equal(c.gets, 1);
+  t = 1000;
+  assert.equal(await src(TEST_CERT_SPKI), good);
+  // A fetch that hangs costs the caller `waitMs`, no more.
+  const hung = { get: () => new Promise(() => {}), invalidate() {} };
+  const keepAlive = setTimeout(() => {}, 5000); // the wait's own timer is unref'd
+  assert.equal(await createLegacyBundleSource({ cache: hung, waitMs: 10 })(TEST_CERT_SPKI), undefined);
+  clearTimeout(keepAlive);
 });
 
 // ─── live (opt-in) ──────────────────────────────────────────────────────────
-// `TINFOIL_LIVE=1 node --test test/tinfoil.test.mjs` verifies a real bundle
-// from ATC with the real verifier — the check the enclave performs at runtime,
+// `TINFOIL_LIVE=1 node --test test/tinfoil.test.mjs` verifies the router's real
+// document with the real verifier — the check the enclave performs at runtime,
 // minus the tunnel. Needs network; never runs in CI.
 
-test('live: a real ATC bundle for the pinned router verifies', { skip: process.env.TINFOIL_LIVE !== '1' }, async () => {
-  const res = await fetch(`https://${TINFOIL_ATC_HOST}/attestation`, {
+test('live: the pinned router\'s attestation document verifies', { skip: process.env.TINFOIL_LIVE !== '1' }, async () => {
+  const nonce = randomBytes(32);
+  const res = await fetch(`https://inference.tinfoil.sh/.well-known/tinfoil-attestation?nonce=${nonce.toString('hex')}`);
+  const document = new Uint8Array(await res.arrayBuffer());
+  const v = await verifyTinfoilDocument({ document, nonce: new Uint8Array(nonce) }, { enclaveHost: 'inference.tinfoil.sh', configRepo: TINFOIL_CONFIG_REPO });
+  assert.match(v.hpkePublicKeyHex, /^[0-9a-f]{64}$/);
+  assert.match(v.tlsPublicKeyFingerprint, /^[0-9a-f]{64}$/);
+  assert.match(v.measurement, /^[0-9a-f]{96}$/);
+  assert.ok(v.expiresAt > Date.now());
+  // The legacy bundle ATC still serves names the same TLS key.
+  const legacy = await fetch(`https://${TINFOIL_ATC_HOST}/attestation`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ enclaveUrl: 'https://inference.tinfoil.sh' }),
   });
-  const bundle = await res.json();
-  const v = await verifyTinfoilBundle(bundle, { enclaveHost: 'inference.tinfoil.sh' });
-  assert.match(v.hpkePublicKeyHex, /^[0-9a-f]{64}$/);
-  assert.match(v.measurement, /^[0-9a-f]{96}$/);
+  if (legacy.ok) assert.equal(bundleTlsKeyFingerprint(await legacy.json()), v.tlsPublicKeyFingerprint);
 });
 
 // ─── /private/attestation bundle cache ──────────────────────────────────────

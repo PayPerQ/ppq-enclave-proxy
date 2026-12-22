@@ -125,7 +125,7 @@ test('valid attestation: text is sealed to the attested key, the detector opens 
   assert.equal(det.seen[0].auth, 'Bearer test-key');
   assert.equal(det.seen[0].raw.includes(Buffer.from('Jane Roe')), false, 'the wire body is ciphertext');
   // The document was asked for from THIS host, under THIS placement's config repo.
-  assert.deepEqual(atc.calls, [{ atcPort: undefined, port: 1, enclaveHost: HOST, configRepo: REPO }]);
+  assert.deepEqual(atc.calls, [{ port: 1, enclaveHost: HOST, configRepo: REPO }]);
 });
 
 for (const [name, answer] of [
