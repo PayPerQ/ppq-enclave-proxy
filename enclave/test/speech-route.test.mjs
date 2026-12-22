@@ -145,10 +145,11 @@ before(async () => {
   // bytes and whether it opened; answers sealed PCM in several frames.
   // `router.mode` = 'ok' | 'refuse' (a sealed 400) | 'unsealed' (a 2xx with no nonce).
   const recipient = await EhbpRecipient.generate();
-  const router = { requests: [], documents: [], mode: 'ok', publicKeyHex: await recipient.publicKeyHex() };
+  const router = { requests: [], documents: [], documentHeaders: [], mode: 'ok', publicKeyHex: await recipient.publicKeyHex() };
   const routerServer = https.createServer(tls, async (req, res) => {
     if (req.method === 'GET' && req.url.startsWith('/.well-known/tinfoil-attestation')) {
       router.documents.push(req.url);
+      router.documentHeaders.push(req.headers);
       const nonce = new URL(req.url, 'http://x').searchParams.get('nonce');
       res.writeHead(200, { 'content-type': 'application/json' });
       return res.end(JSON.stringify({ nonce, repo: TINFOIL_CONFIG_REPO, digest: MEASUREMENT, measurement: MEASUREMENT, hpkePublicKey: router.publicKeyHex }));
@@ -538,9 +539,9 @@ test('a credit id in the body and no header (the production web app\'s shape) is
 
 // ─── the attestation document relay ─────────────────────────────────────────
 
-function get(path) {
+function get(path, headers = {}) {
   return new Promise((resolve, reject) => {
-    const req = https.request({ host: '127.0.0.1', port: env.inboundPort, method: 'GET', path, rejectUnauthorized: false }, (res) => {
+    const req = https.request({ host: '127.0.0.1', port: env.inboundPort, method: 'GET', path, headers, rejectUnauthorized: false }, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
       res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
@@ -564,6 +565,16 @@ test('/private/.well-known/tinfoil-attestation relays the pinned router\'s docum
     assert.equal(parse(r.body).hpkePublicKey, env.router.publicKeyHex);
   }
   assert.deepEqual(env.router.documents.slice(before), [`/.well-known/tinfoil-attestation?nonce=${nonce}`, `/.well-known/tinfoil-attestation?nonce=${nonce}`]);
+  // Of the caller's headers, the router is shown the SDK identity and nothing else.
+  await get(`${path}?nonce=${nonce}`, { 'tinfoil-sdk': 'tinfoil-js', 'tinfoil-sdk-version': '2.1.0', authorization: 'Bearer sk-caller', 'x-credit-id': 'caller' });
+  const shown = env.router.documentHeaders.at(-1);
+  assert.equal(shown['tinfoil-sdk'], 'tinfoil-js');
+  assert.equal(shown['tinfoil-sdk-version'], '2.1.0');
+  assert.equal(shown.authorization, undefined);
+  assert.equal(shown['x-credit-id'], undefined);
+  await get(`${path}?nonce=${nonce}`, { 'tinfoil-sdk': 'not a token', 'tinfoil-sdk-version': 'v'.repeat(33) });
+  assert.equal(env.router.documentHeaders.at(-1)['tinfoil-sdk'], undefined);
+  assert.equal(env.router.documentHeaders.at(-1)['tinfoil-sdk-version'], undefined);
   // Refused here, never forwarded: no nonce, a malformed one, another host.
   const reached = env.router.documents.length;
   for (const q of ['', '?nonce=zz', `?nonce=${nonce.toUpperCase()}`, `?nonce=${nonce}00`, `?nonce=${nonce}&enclave=other.tinfoil.sh`, `?nonce=${nonce}&enclave=`]) {

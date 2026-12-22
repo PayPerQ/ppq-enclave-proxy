@@ -19,6 +19,19 @@ import { Verifier, KEY_X25519_HPKE_V1_FORMAT, NONCE_SIZE } from 'tinfoil-verifie
 export const ATTESTATION_DOCUMENT_PATH = '/.well-known/tinfoil-attestation';
 /** A document is ~90 KB; anything far past that is not one. */
 export const MAX_DOCUMENT_BYTES = 1024 * 1024;
+/**
+ * The Tinfoil SDK identity headers of a relayed request, for the document
+ * fetch made on its behalf: only these two names, only short token values.
+ */
+export function sdkIdentityHeaders(requestHeaders) {
+  const out = {};
+  for (const name of ['tinfoil-sdk', 'tinfoil-sdk-version']) {
+    const value = requestHeaders?.[name];
+    if (typeof value === 'string' && /^[A-Za-z0-9._-]{1,32}$/.test(value)) out[name] = value;
+  }
+  return out;
+}
+
 /** A nonce as a relay client sends it: NONCE_SIZE bytes, lowercase hex. */
 export const NONCE_HEX_RE = new RegExp(`^[0-9a-f]{${NONCE_SIZE * 2}}$`);
 
@@ -31,6 +44,10 @@ export function fetchTinfoilDocument({
   port,
   enclaveHost,
   nonce = randomBytes(NONCE_SIZE),
+  // Extra request headers (the relay forwards its client's SDK identity).
+  headers = {},
+  // Aborting it ends the fetch (the relay's client went away).
+  signal,
   requestImpl = https.request,
   timeoutMs = 15_000,
 }) {
@@ -53,8 +70,9 @@ export function fetchTinfoilDocument({
         servername: enclaveHost,
         method: 'GET',
         path,
-        headers: { host: enclaveHost, accept: 'application/json' },
+        headers: { ...headers, host: enclaveHost, accept: 'application/json' },
         timeout: timeoutMs,
+        ...(signal ? { signal } : {}),
       },
       (res) => {
         if (res.statusCode !== 200) {

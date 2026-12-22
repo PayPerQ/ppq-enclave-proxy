@@ -1369,9 +1369,12 @@ attested key can produce `hello_ack`, which is what tells the client its audio
 is going to the measured code and not to something in front of it.
 
 For a Tinfoil session `ready` carries
-`{"tinfoil":{"bundle":…,"tls_public_key":"<hex>"}}`: the attestation bundle
-the enclave verified and the key it pinned the socket to, so the client can
-run Tinfoil's verifier itself and compare.
+`{"tinfoil":{"tls_public_key":"<hex>","bundle":…}}`: the attested TLS key the
+enclave pinned the socket to, so the client can verify the router itself
+(the document from `GET /private/.well-known/tinfoil-attestation` for its own
+nonce) and compare the TLS key that document endorses. `bundle` is the older
+attestation format, relayed from `atc.tinfoil.sh` for clients that still
+verify it; it is present only when it names that same key.
 
 **What this does not claim.** The audio is plaintext inside this enclave, as
 chat prompts are. A private session is verified enclave to verified enclave;

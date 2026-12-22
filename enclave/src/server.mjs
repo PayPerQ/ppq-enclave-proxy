@@ -240,7 +240,7 @@ import {
   toolIdOf,
   usageMetricsOf,
 } from './tinfoil.mjs';
-import { fetchTinfoilDocument, verifyTinfoilDocument, NONCE_HEX_RE } from './tinfoilDocument.mjs';
+import { fetchTinfoilDocument, verifyTinfoilDocument, NONCE_HEX_RE, sdkIdentityHeaders } from './tinfoilDocument.mjs';
 import { listenWithProxyProtocol } from './proxyListener.mjs';
 import { createTraceRecorder, describeRequestShape, resolveRequestId, routeBailField } from './trace.mjs';
 import { FirstTokenDetector, detectFirstTokenKind } from './firstToken.mjs';
@@ -7275,18 +7275,28 @@ async function handlePrivateAttestationDocument(req, res) {
     return sendJson(res, 503, { error: 'Private inference service busy' });
   }
   documentRelays += 1;
+  // A caller that goes away frees its slot at once, not at the fetch deadline.
+  const gone = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) gone.abort();
+  };
+  res.on('close', onClose);
   try {
     const { document } = await fetchTinfoilDocument({
       port,
       enclaveHost: cfg.tinfoilHost,
       nonce: Buffer.from(nonce, 'hex'),
+      headers: sdkIdentityHeaders(req.headers),
+      signal: gone.signal,
     });
     res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
     return res.end(Buffer.from(document));
   } catch (e) {
+    if (gone.signal.aborted) return undefined;
     log(`private attestation document relay failed: ${e.message}`);
     return sendJson(res, 502, { error: 'Private inference service unreachable' });
   } finally {
+    res.off('close', onClose);
     documentRelays -= 1;
   }
 }
@@ -7436,7 +7446,7 @@ function requestRouter(req, res) {
       reasoning_titles: counters.reasoningTitlesSnapshot(),
       // Tinfoil's router key for Class B private/* requests (#210): whether
       // one has been verified, when, and against which measurement. Never the
-      // key. `configured: false` means no ATC tunnel — private/* requests on
+      // key. `configured: false` means no router tunnel — private/* requests on
       // the chat route are refused on this box.
       tinfoil: tinfoilAttestor.state(),
       // The PII detector's attestation, same shape: verified or not, when,
