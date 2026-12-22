@@ -78,7 +78,7 @@ function fakeHp({ key, cert }) {
 const sse = (ev) => `data: ${JSON.stringify(ev)}\n\n`;
 // Anthropic's own convention: the input side (and both cache buckets) on
 // message_start, the output count on message_delta; `msg_…` ids.
-const AN_START = { type: 'message_start', message: { id: 'msg_an1', type: 'message', role: 'assistant', content: [], model: ECHOED_ID, stop_reason: null, stop_sequence: null, usage: { input_tokens: 12, output_tokens: 1, cache_read_input_tokens: 4, cache_creation_input_tokens: 2 } } };
+const AN_START = { type: 'message_start', message: { id: 'msg_an1', type: 'message', role: 'assistant', content: [], model: ECHOED_ID, stop_reason: null, stop_sequence: null, usage: { input_tokens: 12, output_tokens: 1, cache_read_input_tokens: 4, cache_creation_input_tokens: 2, cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 2 } } } };
 const AN_END = [
   { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 3 } },
   { type: 'message_stop' },
@@ -240,6 +240,7 @@ test('Respan serves Claude on the Messages wire ahead of Anthropic; Anthropic an
     assert.equal(settle.input_tokens, 12);
     assert.equal(settle.cache_read_tokens, 4);
     assert.equal(settle.cache_write_tokens, 2);
+    assert.equal(settle.cache_write_1h_tokens, 2, 'the one-hour share of the write');
     assert.equal(settle.output_tokens, 3);
     assert.equal(settle.trace?.route?.chosen, 'respan');
 
