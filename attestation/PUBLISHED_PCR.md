@@ -8,6 +8,26 @@ Rebuild from the tagged commit with `./scripts/build-enclave.sh` and confirm you
 get the identical `PCR0`. If it matches, the running enclave is provably built
 from this source.
 
+## v0.109.0 (2026-12-22) — The PII detector is verified from the attestation document it serves, with `@tinfoilsh/verifier` 2.1.0 (#592); the settle reports the one-hour share of a prompt-cache write (#595)
+
+- `pii_redaction: true` works again: the hosted detector's current SEV-SNP report is one the 1.x verifier cannot parse, so every such request ended in 503 `pii_redaction_unavailable`. Nothing was sent unredacted; the request failed closed.
+- The detector's attestation is now the document it serves at `/.well-known/tinfoil-attestation` for a fresh 32-byte nonce, fetched through the detector's own tunnel and verified in the enclave by `@tinfoilsh/verifier` 2.1.0 (installed as `tinfoil-verifier-v2`) against the pinned config repo `tinfoilsh/confidential-pii-cpu`. **The attestation service `atc.tinfoil.sh` is no longer contacted for the detector**; the only thing the new request carries is the nonce. No request content is involved.
+- The text is sealed to the X25519 HPKE key the verified document endorses, as before; a document that endorses no key in that format is refused. A failed fetch or verification still fails the request closed.
+- `private/*` chat, speech and `/private/attestation` keep the 1.1.11 verifier and the ATC bundle. `@noble/curves` and `@noble/hashes` stay at 2.2.0 for every existing dependency (`overrides`); the new verifier carries its own 2.5.1.
+- Claude upstreams report cache-write tokens split by cache lifetime (five minutes or one hour). The settle sent only the total; it now also sends `cache_write_1h_tokens`, the one-hour share, when the upstream reports the split.
+- Read on the Messages dialect and on chat completions. A token count only; nothing about request or response content is added to the settle.
+- Built on v0.108.0 (`6b9fb40`) with #592 and #595. Backend counterpart of #595: PayPerQ/horse-power#1713.
+
+| | |
+|---|---|
+| PCR0 | `e73ba436c2ee22f9a7a29738a5371c93fe3181725e7e45a62685bff2735d622962b0d152445cf2ca7cd645a72eaf4249` |
+| PCR1 | `4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493` (unchanged) |
+| PCR2 | `1f89a2fcedf1c9a4f79c3a9773ad4e59bba7ec0c77c55631c4ed084ff421efcd0ee3464613a6228aa11a64a81b3984f4` |
+| Source | `8a9d5eb` |
+| Build | run 51085023610 |
+| Cutover | run 51087381015; fleet refresh 51089539477, Successful (15:10Z–15:32Z) |
+| Previous | `dd2f60e1d621b49dd15a24e6fc26f5887fe641dca1e8f22bc67d5f208df69cbc28f24ddf9a36c7f7b926d0d073beabe5` (v0.108.0) pruned |
+
 ## v0.108.0 (2026-12-19) — A caller's fallback models are dropped on every request, not only on free models (#585); Abliterated Large Flash v2 may be served by Abliteration AI, with Venice as its fallback (#589, #591); Fireworks takes images on its Spot route and inside `/v1/messages` tool results (#590)
 
 - `models`, `fallbacks` and `route` are dropped before the request leaves, on `/v1/chat/completions`, `/v1/messages` and `/v1/responses`, for every model. Until now this applied to free models only. **This removes recipients**: a request no longer reaches another model, its provider, or the moderator used for that model's lab, through a caller's fallback list.
