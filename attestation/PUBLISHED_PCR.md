@@ -8,6 +8,23 @@ Rebuild from the tagged commit with `./scripts/build-enclave.sh` and confirm you
 get the identical `PCR0`. If it matches, the running enclave is provably built
 from this source.
 
+## v0.110.0 (2026-12-22) — `/v1/messages` and `/v1/responses` report how the upstream ended the answer, and Anthropic's refusal category (#596)
+
+- The settle trace's `upstream_outcome` (the upstream's finish reason, its own stop reason, a block reason, an in-band error code) was reported on chat completions only. It is now reported on `/v1/messages` and `/v1/responses` too, read from the upstream's own frames in the same way.
+- A new member, `upstream_outcome.refusal_category`, carries the category Anthropic gives in `stop_details.category` when it refuses a request: one of `cyber`, `bio`, `frontier_llm`, `reasoning_extraction`, `general_harms`, `cryptanalysis`, or `other` for a value not on that list.
+- **This adds data to the settle sent to horse-power** for those two routes: fixed words and a three-digit code, as chat completions already sent. No request or response text is read; the explanation Anthropic writes beside the category never leaves the enclave.
+- Built on v0.109.0 (`8a9d5eb`) with #596 alone. Backend counterpart: PayPerQ/horse-power#1714. Either side can ship first; horse-power drops `refusal_category` until its change is deployed.
+
+| | |
+|---|---|
+| PCR0 | `973d459e83b054b60bfdf41a49bfcaf9c5fbe5b99f6f20678c679261c27d139d1a74aa530515014890749c37c2b566a1` |
+| PCR1 | `4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493` (unchanged) |
+| PCR2 | `c0faa43cd4af4dcad62dc3ac8ff14f4999fd037ad9f80e464f37683cef8621b402c8176f7d0de8f5ed727dcc7be33b2d` |
+| Source | `4c62853` |
+| Build | run 51136808153 |
+| Cutover | run 51143898281; fleet refresh 51145934658, Successful (19:19Z–19:36Z) |
+| Previous | `e73ba436c2ee22f9a7a29738a5371c93fe3181725e7e45a62685bff2735d622962b0d152445cf2ca7cd645a72eaf4249` (v0.109.0) pruned |
+
 ## v0.109.0 (2026-12-22) — The PII detector is verified from the attestation document it serves, with `@tinfoilsh/verifier` 2.1.0 (#592); the settle reports the one-hour share of a prompt-cache write (#595)
 
 - `pii_redaction: true` works again: the hosted detector's current SEV-SNP report is one the 1.x verifier cannot parse, so every such request ended in 503 `pii_redaction_unavailable`. Nothing was sent unredacted; the request failed closed.
