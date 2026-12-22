@@ -165,3 +165,42 @@ test('sanitizeUpstreamOutcome keeps a listed refusal category and drops anything
   assert.equal(sanitizeUpstreamOutcome({ refusal_category: SECRET }), undefined);
   for (const c of REFUSAL_CATEGORIES) assert.equal(OUTCOME_REFUSAL_CATEGORIES.includes(c), true, c);
 });
+
+test('a stop_details category is classified whatever its length or spelling', () => {
+  const line = (category) => `{"stop_reason":"refusal","stop_details":{"type":"refusal","category":${category},"explanation":null}}`;
+  // Longer than any listed word, and longer than the object bound: still a category we do not know.
+  assert.equal(readOutcomeLine(line(JSON.stringify('x'.repeat(65)))).refusal_category, 'other');
+  assert.equal(readOutcomeLine(line(JSON.stringify('x'.repeat(4000)))).refusal_category, 'other');
+  // A JSON-escaped spelling of a listed word is that word; an escaped unknown is `other`.
+  assert.equal(readOutcomeLine(line('"\\u0063yber"')).refusal_category, 'cyber');
+  assert.equal(readOutcomeLine(line('"a \\"quoted\\" one"')).refusal_category, 'other');
+  assert.equal('refusal_category' in readOutcomeLine(line('""')), false);
+});
+
+test('a pretty-printed Message carries its stop_details category across lines', () => {
+  const d = new UpstreamOutcomeDetector();
+  d.feed('{\n  "type": "message",\n  "content": [],\n  "stop_reason": "refusal",\n  "stop_details": {\n    "type": "refusal",\n');
+  d.feed(`    "category": "cyber",\n    "explanation": "${SECRET}"\n  },\n  "usage": {\n    "output_tokens": 0\n  }\n}`);
+  assert.deepEqual(d.finish(), { native_finish_reason: 'refusal', refusal_category: 'cyber' });
+  // The body ends inside the object: what arrived is still read.
+  const cut = new UpstreamOutcomeDetector();
+  cut.feed('{\n  "stop_reason": "refusal",\n  "stop_details": {\n    "category": "bio",\n');
+  assert.deepEqual(cut.finish(), { native_finish_reason: 'refusal', refusal_category: 'bio' });
+});
+
+test('a long Responses object keeps the filter verdict that sits ahead of its output', () => {
+  const body = (chars) => `{"id":"resp_1","object":"response","status":"incomplete","error":null,"incomplete_details":{"reason":"content_filter"},"output":[{"type":"message","content":[{"type":"output_text","text":"${'a'.repeat(chars)}"}]}],"usage":{"output_tokens":9}}`;
+  // Past the line bound, whole in one read.
+  assert.equal(readOutcomeLine(body(70_000)).finish_reason, 'content_filter');
+  // Past the pending bound, in chunks, as a non-streaming body and as a stream's terminal event.
+  for (const prefix of ['', 'data: {"type":"response.incomplete","response":']) {
+    const d = new UpstreamOutcomeDetector();
+    const text = prefix + body(600_000) + (prefix ? '}\n\n' : '');
+    for (let i = 0; i < text.length; i += 16_384) d.feed(text.slice(i, i + 16_384));
+    assert.equal(d.finish().finish_reason, 'content_filter');
+  }
+  // An ordinary long answer, and one cut for length, gain nothing.
+  const plain = body(70_000).replace('{"reason":"content_filter"}', 'null');
+  assert.equal('finish_reason' in readOutcomeLine(plain), false);
+  assert.equal('finish_reason' in readOutcomeLine(body(70_000).replace('content_filter', 'max_output_tokens')), false);
+});
