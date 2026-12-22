@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { UpstreamOutcomeDetector, readOutcomeLine, providerSlug, FINISH_REASONS } from '../src/upstreamOutcome.mjs';
-import { createTraceRecorder, sanitizeUpstreamOutcome, OUTCOME_FINISH_REASONS } from '../src/trace.mjs';
+import { UpstreamOutcomeDetector, readOutcomeLine, providerSlug, FINISH_REASONS, REFUSAL_CATEGORIES, refusalCategory } from '../src/upstreamOutcome.mjs';
+import { createTraceRecorder, sanitizeUpstreamOutcome, OUTCOME_FINISH_REASONS, OUTCOME_REFUSAL_CATEGORIES } from '../src/trace.mjs';
 
 const SECRET = 'my secret prompt about a divorce';
 const enc = (s) => new TextEncoder().encode(s);
@@ -134,4 +134,34 @@ test('sanitizeUpstreamOutcome drops prose and out-of-range codes', () => {
   assert.deepEqual(sanitizeUpstreamOutcome({ error_code: 599, finish_reason: 'error' }), { error_code: 599, finish_reason: 'error' });
   assert.equal(sanitizeUpstreamOutcome({ error_code: 600 }), undefined);
   assert.equal(sanitizeUpstreamOutcome('stop'), undefined);
+});
+
+test('Anthropic says why it refused in stop_details: the category is kept, from a closed list', () => {
+  // Non-streaming Message object.
+  assert.deepEqual(
+    readOutcomeLine(`{"id":"msg_1","type":"message","content":[],"stop_reason":"refusal","stop_sequence":null,"stop_details":{"type":"refusal","category":"cyber","explanation":"${SECRET}"},"usage":{"output_tokens":0}}`),
+    { native_finish_reason: 'refusal', refusal_category: 'cyber' },
+  );
+  // A stream's message_delta.
+  const d = new UpstreamOutcomeDetector();
+  d.feed('event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"refusal","stop_sequence":null,"stop_details":{"type":"refusal","category":"general_harms","explanation":"x"}},"usage":{"output_tokens":18}}\n\n');
+  assert.deepEqual(d.finish(), { native_finish_reason: 'refusal', refusal_category: 'general_harms' });
+  // A category Anthropic adds later is counted, never copied.
+  assert.equal(readOutcomeLine('{"stop_reason":"refusal","stop_details":{"type":"refusal","category":"a new one, with prose","explanation":null}}').refusal_category, 'other');
+  // No category, no detail, an ordinary ending: nothing.
+  assert.equal('refusal_category' in readOutcomeLine('{"stop_reason":"refusal","stop_details":{"type":"refusal","category":null,"explanation":null}}'), false);
+  assert.equal('refusal_category' in readOutcomeLine('{"stop_reason":"end_turn","stop_details":null}'), false);
+  // A `category` member elsewhere on the line is not the refusal's, and one spelled inside text is not a member.
+  assert.equal('refusal_category' in readOutcomeLine('{"category":"cyber","stop_reason":"end_turn","stop_details":null}'), false);
+  assert.equal('refusal_category' in readOutcomeLine('{"type":"content_block_delta","delta":{"type":"text_delta","text":"\\"stop_details\\":{\\"category\\":\\"cyber\\"}"}}'), false);
+  assert.equal(refusalCategory('bio'), 'bio');
+  assert.equal(refusalCategory(''), undefined);
+  assert.equal(refusalCategory(null), undefined);
+});
+
+test('sanitizeUpstreamOutcome keeps a listed refusal category and drops anything else', () => {
+  assert.deepEqual(sanitizeUpstreamOutcome({ native_finish_reason: 'refusal', refusal_category: 'cyber' }), { native_finish_reason: 'refusal', refusal_category: 'cyber' });
+  assert.deepEqual(sanitizeUpstreamOutcome({ refusal_category: 'other' }), { refusal_category: 'other' });
+  assert.equal(sanitizeUpstreamOutcome({ refusal_category: SECRET }), undefined);
+  for (const c of REFUSAL_CATEGORIES) assert.equal(OUTCOME_REFUSAL_CATEGORIES.includes(c), true, c);
 });

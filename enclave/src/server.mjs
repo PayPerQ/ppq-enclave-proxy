@@ -6189,7 +6189,15 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
   // dialect (the translation's own tail).
   const translateIn = (raw) => (chosenTranslator ? chosenTranslator.feed(raw) : raw);
   const translateTail = () => (chosenTranslator ? chosenTranslator.finish() : Buffer.alloc(0));
+  // How the upstream ended the answer (#468), as on the chat path: read from
+  // the structure of the upstream's OWN frames, ahead of any translation,
+  // never from their text. A Messages or Responses answer the provider
+  // refused (`stop_reason: refusal`, a content-filter ending, an in-band
+  // error frame) settled here with no outcome on its trace, so horse-power
+  // never saw it. Lands on the trace at settle.
+  const outcome = new UpstreamOutcomeDetector();
   const readUpstream = (raw) => {
+    outcome.feed(raw);
     const bytes = translateIn(raw);
     if (bytes.length > 0) consume(bytes);
     return bytes;
@@ -6229,6 +6237,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
     settled = true;
     ctx.settleSent = true;
     traceRec.mark('end');
+    traceRec.setUpstreamOutcome(outcome.finish());
     counters.streamClosed();
     finalize(traceRec.streamEnd());
     // A JSON answer: its usage block is the authority, read once whole.

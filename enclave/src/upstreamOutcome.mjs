@@ -87,6 +87,37 @@ const REFUSAL_RE = /(?<!\\)"refusal"\s*:\s*"[^"]/;
  * `delta`, with no `refusal` member. The event type is matched exactly, so an
  * ordinary `response.output_text.delta` is not read as one.
  */
+/**
+ * Anthropic says why it refused in `stop_details` beside `stop_reason:
+ * "refusal"`: `{"type":"refusal","category":"cyber","explanation":"…"}`, on
+ * the Message object and in a stream's `message_delta`. Only `category` is
+ * read, and only to match it against REFUSAL_CATEGORIES: a value not on the
+ * list is reported as `other` (Anthropic adds categories), a null as nothing.
+ * The explanation is prose and is never read.
+ */
+export const REFUSAL_CATEGORIES = Object.freeze(['cyber', 'bio', 'frontier_llm', 'reasoning_extraction', 'general_harms', 'cryptanalysis']);
+export const REFUSAL_CATEGORY_OTHER = 'other';
+const REFUSAL_CATEGORY_SET = new Set(REFUSAL_CATEGORIES);
+const STOP_DETAILS_RE = /(?<!\\)"stop_details"\s*:\s*\{/g;
+const CATEGORY_RE = /(?<!\\)"category"\s*:\s*"([^"\\]{1,64})"/;
+
+/** A stop_details category as the trace carries it: a listed word, `other`, or undefined. */
+export function refusalCategory(value) {
+  if (typeof value !== 'string' || value.length === 0) return undefined;
+  return REFUSAL_CATEGORY_SET.has(value) ? value : REFUSAL_CATEGORY_OTHER;
+}
+
+/** The category of the LAST `stop_details` object on the line, or undefined. */
+function readStopDetails(text) {
+  let m;
+  let at = -1;
+  STOP_DETAILS_RE.lastIndex = 0;
+  while ((m = STOP_DETAILS_RE.exec(text)) !== null) at = m.index + m[0].length - 1;
+  if (at === -1) return undefined;
+  const { span } = objectSpan(text, at);
+  return refusalCategory(span.match(CATEGORY_RE)?.[1]);
+}
+
 const REFUSAL_DELTA_TYPE_RE = /(?<!\\)"type"\s*:\s*"response\.refusal\.delta"/;
 const NONEMPTY_DELTA_RE = /(?<!\\)"delta"\s*:\s*"[^"]/;
 
@@ -149,6 +180,8 @@ export function readOutcomeLine(line) {
   const incomplete = lastMatch(INCOMPLETE_RE, text);
   if (incomplete === 'content_filter') out.finish_reason = 'content_filter';
   if (REFUSAL_RE.test(text) || (REFUSAL_DELTA_TYPE_RE.test(text) && NONEMPTY_DELTA_RE.test(text))) out.refusal = true;
+  const category = readStopDetails(text);
+  if (category !== undefined) out.refusal_category = category;
   const block = lastMatch(BLOCK_REASON_RE, text);
   if (block !== undefined && OUTCOME_TOKEN_RE.test(block)) out.block_reason = block;
   const errAt = text.search(ERROR_OBJECT_RE);
