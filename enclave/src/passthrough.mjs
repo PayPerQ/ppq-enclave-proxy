@@ -368,7 +368,8 @@ function connectionNominated(headers) {
 /**
  * Response headers back to the client: verbatim minus the hop-by-hop set and
  * minus any field the upstream's own `Connection` header nominated. `trailer`
- * stays: the ordinary path relays the trailers it announces.
+ * stays: the ordinary path relays the trailers it announces, to a client that
+ * can receive them (`canAnnounceTrailers`).
  */
 export function responseHeaders(upstream) {
   const out = {};
@@ -381,6 +382,18 @@ export function responseHeaders(upstream) {
     out[key] = v;
   }
   return out;
+}
+
+/**
+ * Whether a response to `req` may announce trailers. They exist only in a
+ * chunked body, so only for a request that says HTTP/1.1 (the parser also
+ * accepts 0.9, 1.0 and 2.0 on the request line, and Node chunks for none of
+ * them), and not on a HEAD, a 1xx, 204 or 304, or a declared length.
+ */
+export function canAnnounceTrailers(req, statusCode, headers = {}) {
+  if (req.httpVersion !== '1.1' || req.method === 'HEAD') return false;
+  if (statusCode < 200 || statusCode === 204 || statusCode === 304) return false;
+  return headers['content-length'] === undefined;
 }
 
 /**
@@ -535,7 +548,9 @@ export function createPassthrough({
       up.on('response', (upRes) => {
         responded = true;
         up.setTimeout(0);
-        res.writeHead(upRes.statusCode, upRes.statusMessage, responseHeaders(upRes.headers));
+        const headers = responseHeaders(upRes.headers);
+        if (!canAnnounceTrailers(req, upRes.statusCode, headers)) delete headers.trailer;
+        res.writeHead(upRes.statusCode, upRes.statusMessage, headers);
         // end:false so trailers can be appended before the final chunk.
         upRes.pipe(res, { end: false });
         upRes.on('end', () => {
