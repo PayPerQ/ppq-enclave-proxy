@@ -183,7 +183,7 @@ import { VertexTokenMinter } from './vertexAuth.mjs';
 import { resolveHpkeIdentity } from './hpkeIdentity.mjs';
 import { EhbpRecipient } from './ehbp-server.mjs';
 import { MSG, isMessage, workerCount } from './clusterProto.mjs';
-import { createPassthrough, enclaveClientIpMac, outboundHeaders, routeDecision } from './passthrough.mjs';
+import { createPassthrough, enclaveClientIpMac, isOriginForm, outboundHeaders, routeDecision } from './passthrough.mjs';
 import { acceptUpgrade, refusalResponse, wsConnect } from './wsFrames.mjs';
 import {
   TRANSCRIBE_PATH,
@@ -1157,6 +1157,13 @@ function serveTranscription(req, socket, head) {
 function handleUpgrade(req, socket, head) {
   if (!socket.viaProxyProtocol) return socket.destroy();
   const decision = transcribeUpgradeDecision(req.url, TRANSCRIBE_IN_ENCLAVE);
+  // As requestRouter: a request-target that is not origin-form is answered
+  // 400 here instead of being proxied (see isOriginForm).
+  if (decision === 'proxy' && !isOriginForm(req.url)) {
+    if (socket.writable) socket.end(refusalResponse(400, 'Bad Request'));
+    else socket.destroy();
+    return undefined;
+  }
   if (decision === 'serve') return serveTranscription(req, socket, head);
   if (decision === 'refuse') {
     if (socket.writable) socket.end(refusalResponse(404, 'Not Found'));
@@ -7377,6 +7384,13 @@ function requestRouter(req, res) {
       // length only: it is caller text.
       log(`refused near-miss of an enclave route: ${req.method} (${String(req.url || '').length} chars)`);
       return sendJson(res, 404, { error: { message: 'Not found', code: 404 } });
+    }
+    if (decision === 'bad-target') {
+      // A request-target that is not origin-form (`http://host/path`, `*`):
+      // answered here, content-free, and never proxied (see isOriginForm).
+      // Logged with its length only: it is caller text.
+      log(`refused a request-target that is not origin-form: ${req.method} (${String(req.url || '').length} chars)`);
+      return sendJson(res, 400, { error: { message: 'Bad request', code: 400 } });
     }
     if (decision === 'proxy') return passthrough.handle(req, res);
   }
