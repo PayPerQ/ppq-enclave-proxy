@@ -203,13 +203,31 @@ export function isEnclaveRouteNearMiss(url) {
 }
 
 /**
+ * Is this request-target in origin-form (RFC 9112 §3.2.1): a path, starting
+ * with `/`? Node's parser also accepts two other forms and hands them to
+ * `req.url` as typed: absolute-form (`http://host/path`), which a client
+ * sends only to a forward proxy, and asterisk-form (`*`, as in `OPTIONS *`).
+ * The proxy forwards a path and nothing else, so only origin-form is proxied
+ * (`routeDecision` below, and `handleUpgrade` in server.mjs).
+ */
+export function isOriginForm(url) {
+  return typeof url === 'string' && url.startsWith('/');
+}
+
+/**
  * The one routing decision server.mjs's requestRouter makes for a request
  * that arrived on the api (PROXY-protocol) port:
  *
- *   'enclave'  — the literal path and method are ours; served here
- *   'refuse'   — a near-miss spelling of one of ours; the enclave answers
- *                404 itself and horse-power never sees the request
- *   'proxy'    — anything else; passed through to horse-power verbatim
+ *   'enclave'     — the literal path and method are ours; served here
+ *   'refuse'      — a near-miss spelling of one of ours; the enclave answers
+ *                   404 itself and horse-power never sees the request
+ *   'bad-target'  — a request-target that is not origin-form; the enclave
+ *                   answers 400 itself and horse-power never sees the request
+ *   'proxy'       — anything else; passed through to horse-power verbatim
+ *
+ * In that order: a near-miss written in absolute-form
+ * (`http://api.ppq.ai/v1/chat/completions`) keeps its 404, so 'bad-target'
+ * is only ever a request that would otherwise have been proxied.
  *
  * Exported as one function so the test suite exercises exactly the check the
  * server runs, instead of a copy of it.
@@ -217,6 +235,7 @@ export function isEnclaveRouteNearMiss(url) {
 export function routeDecision(method, url) {
   if (isEnclaveRoute(method, url)) return 'enclave';
   if (isEnclaveRouteNearMiss(url)) return 'refuse';
+  if (!isOriginForm(url)) return 'bad-target';
   return 'proxy';
 }
 
