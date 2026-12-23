@@ -812,6 +812,160 @@ test('a body keeps its framing on every method: horse-power reads one request, b
   assert.equal(pt.inflight(), 0);
 });
 
+/**
+ * A fake horse-power that answers `/early` as soon as it has the headers, the
+ * way a route answers that decides on them alone, and any other path once the
+ * body is in. It records each request with the connection it arrived on, and
+ * never closes an idle connection itself while a test runs.
+ */
+async function earlyHp() {
+  const seen = [];
+  const conns = [];
+  const server = http.createServer((req, res) => {
+    const rec = { url: req.url, conn: conns.indexOf(req.socket), body: '', complete: false };
+    seen.push(rec);
+    req.on('data', (c) => (rec.body += c.toString('latin1')));
+    req.on('end', () => {
+      rec.complete = true;
+      if (req.url !== '/early') res.end(`hp:${req.url}`);
+    });
+    req.on('error', () => {});
+    if (req.url === '/early') {
+      res.writeHead(401, { 'content-type': 'text/plain', trailer: 'x-usage' });
+      res.write('early');
+      res.addTrailers({ 'x-usage': 'none' });
+      res.end();
+    }
+  });
+  server.keepAliveTimeout = 60_000;
+  server.on('connection', (s) => conns.push(s));
+  const port = await listen(server);
+  return { port, seen, open: () => conns.filter((s) => !s.destroyed).length };
+}
+
+/** The early answer as the front relays it: chunked, trailers after the last chunk. */
+const EARLY_ANSWER_END = '5\r\nearly\r\n0\r\nx-usage: none\r\n\r\n';
+
+/** A raw client connection to the front: what has arrived on it, and whether it is closed. */
+async function rawClient(port) {
+  const sock = net.connect(port, '127.0.0.1');
+  let text = '';
+  let closed = false;
+  sock.on('data', (d) => (text += d.toString('latin1')));
+  sock.on('error', () => {});
+  sock.on('close', () => (closed = true));
+  await once(sock, 'connect');
+  return { write: (s) => sock.write(s), destroy: () => sock.destroy(), text: () => text, closed: () => closed };
+}
+
+test('once horse-power has answered, a request whose body never completes does not keep its upstream connection', async () => {
+  const hp = await earlyHp();
+  // One kept-alive socket to horse-power, so a held one would be the only one.
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+  const pt = createPassthrough({
+    host: 'h',
+    port: hp.port,
+    requestImpl: (o, cb) => http.request({ ...o, agent: o.agent === false ? false : agent }, cb),
+  });
+  const front = await enclaveFront(pt);
+  const unfinished = 'POST /early HTTP/1.1\r\nHost: h\r\nContent-Length: 1000\r\n\r\npartial';
+
+  // The client leaves after the answer...
+  const gone = await rawClient(front);
+  gone.write(unfinished);
+  await waitFor(() => gone.text().endsWith(EARLY_ANSWER_END), 'the answer on the first connection');
+  gone.destroy();
+  await waitFor(() => hp.open() === 0, 'the upstream connection of the first request to close', 1500);
+
+  // ...or stays and sends nothing more.
+  const silent = await rawClient(front);
+  silent.write(unfinished);
+  await waitFor(() => silent.text().endsWith(EARLY_ANSWER_END), 'the answer on the second connection');
+  await waitFor(() => hp.open() === 0, 'the upstream connection of the second request to close', 1500);
+  assert.equal(pt.inflight(), 0);
+
+  // The agent's one socket is there for the next request.
+  const r = await request(front, { path: '/v1/models' });
+  assert.equal(r.body, 'hp:/v1/models');
+  assert.deepEqual(
+    hp.seen.map((s) => [s.url, s.complete]),
+    [
+      ['/early', false],
+      ['/early', false],
+      ['/v1/models', true],
+    ],
+  );
+  silent.destroy();
+  agent.destroy();
+});
+
+test('an early answer, then the rest of the body: the whole response, one request upstream, and the connection goes on', async () => {
+  const hp = await earlyHp();
+  const pt = createPassthrough({ host: 'h', port: hp.port, requestImpl: http.request });
+  const front = await enclaveFront(pt);
+  const rest = 'GET /v1/in-body HTTP/1.1\r\nHost: h\r\n\r\n';
+  const client = await rawClient(front);
+  client.write(`POST /early HTTP/1.1\r\nHost: h\r\nContent-Length: ${'partial'.length + rest.length}\r\n\r\npartial`);
+  await waitFor(() => client.text().endsWith(EARLY_ANSWER_END), 'the early answer');
+  // The response is whole, trailers included, while the body is still open.
+  assert.ok(client.text().startsWith('HTTP/1.1 401 Unauthorized\r\n'), client.text());
+  assert.match(client.text(), /\r\ntrailer: x-usage\r\n/i);
+  // The upstream request ended with its response: it does not wait for the rest.
+  await waitFor(() => hp.open() === 0, 'the upstream connection to close');
+  // The rest is still body of that request: it is read and dropped here, and
+  // the next request on the connection is the next request.
+  client.write(rest);
+  client.write('GET /v1/models HTTP/1.1\r\nHost: h\r\n\r\n');
+  await waitFor(() => client.text().endsWith('hp:/v1/models'), 'the answer to the next request');
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(
+    hp.seen.map((s) => s.url),
+    ['/early', '/v1/models'],
+  );
+  assert.equal((client.text().match(/HTTP\/1\.1 \d+/g) || []).length, 2);
+  assert.equal(client.closed(), false);
+  assert.equal(pt.inflight(), 0);
+  client.destroy();
+});
+
+test('a body that is complete when horse-power answers is delivered whole, and its connection is pooled again', async () => {
+  const hp = await earlyHp();
+  const agent = new http.Agent({ keepAlive: true });
+  const pt = createPassthrough({
+    host: 'h',
+    port: hp.port,
+    requestImpl: (o, cb) => http.request({ ...o, agent: o.agent === false ? false : agent }, cb),
+  });
+  const front = await enclaveFront(pt);
+  const body = 'GET /v1/in-body HTTP/1.1\r\nHost: h\r\n\r\n';
+  // Headers first, the body a moment later, then horse-power's early answer.
+  const client = await rawClient(front);
+  client.write(`POST /early HTTP/1.1\r\nHost: h\r\nContent-Length: ${body.length}\r\n\r\n`);
+  await new Promise((r) => setTimeout(r, 50));
+  client.write(body);
+  await waitFor(() => client.text().endsWith(EARLY_ANSWER_END), 'the answer');
+  await waitFor(() => hp.seen[0]?.complete === true, 'the body upstream');
+  assert.equal(hp.seen[0].body, body);
+  // An ordinary request with a body, then one without: all three on one
+  // upstream connection, which is still open.
+  const posted = await request(front, { method: 'POST', path: '/v1/thing', body: '{"a":1}' });
+  assert.equal(posted.body, 'hp:/v1/thing');
+  const got = await request(front, { path: '/v1/models' });
+  assert.equal(got.body, 'hp:/v1/models');
+  assert.deepEqual(
+    hp.seen.map((s) => [s.url, s.conn, s.complete]),
+    [
+      ['/early', 0, true],
+      ['/v1/thing', 0, true],
+      ['/v1/models', 0, true],
+    ],
+  );
+  assert.equal(hp.open(), 1);
+  assert.equal(pt.inflight(), 0);
+  client.destroy();
+  agent.destroy();
+});
+
 test('a request Trailer header is not forwarded, whatever the method or framing', async () => {
   const hp = await fakeHp();
   const pt = createPassthrough({ host: 'h', port: hp.port, requestImpl: http.request });
