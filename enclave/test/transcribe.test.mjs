@@ -172,7 +172,7 @@ test('an Upgrade gets the route decision an ordinary request gets: the enclave\'
 test('the transcription verdict comes first and is unchanged by the route decision', () => {
   const urls = [
     '/ws/transcribe', '/ws/transcribe?x=1', '/WS/Transcribe', '/ws/transcribe/', '//ws/transcribe', '/ws/%74ranscribe',
-    '/a/../ws/transcribe', 'http://api.ppq.ai/ws/transcribe', '/ws/voice', '/',
+    '/a/../ws/transcribe', '/ws/voice', '/',
   ];
   for (const on of [true, false]) {
     for (const url of urls) {
@@ -184,6 +184,16 @@ test('the transcription verdict comes first and is unchanged by the route decisi
   assert.equal(upgradeDecision('GET', '/ws/transcribe', true), 'serve');
   assert.equal(upgradeDecision('GET', '/WS/Transcribe', true), 'refuse');
   assert.equal(upgradeDecision('GET', '/ws/transcribe', false), 'proxy');
+  // A request-target that is not origin-form keeps routeDecision's own verdict,
+  // unless it spells a route that is refused first.
+  for (const on of [true, false]) {
+    assert.equal(upgradeDecision('GET', 'http://other.example/ws/voice', on), 'bad-target');
+    assert.equal(upgradeDecision('OPTIONS', '*', on), 'bad-target');
+    assert.equal(upgradeDecision('POST', 'http://api.ppq.ai/v1/chat/completions', on), 'refuse');
+  }
+  assert.equal(upgradeDecision('GET', 'http://api.ppq.ai/ws/transcribe', true), 'refuse');
+  // With the route off that spelling is no route of ours, only a target that is not origin-form.
+  assert.equal(upgradeDecision('GET', 'http://api.ppq.ai/ws/transcribe', false), 'bad-target');
   assert.equal(upgradeDecision('GET', '/WS/Transcribe', false), 'proxy');
 });
 

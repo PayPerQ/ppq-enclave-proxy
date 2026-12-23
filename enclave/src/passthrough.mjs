@@ -203,13 +203,31 @@ export function isEnclaveRouteNearMiss(url) {
 }
 
 /**
+ * Is this request-target in origin-form (RFC 9112 §3.2.1): a path, starting
+ * with `/`? Node's parser also accepts two other forms and hands them to
+ * `req.url` as typed: absolute-form (`http://host/path`), which a client
+ * sends only to a forward proxy, and asterisk-form (`*`, as in `OPTIONS *`).
+ * The proxy forwards a path and nothing else, so only origin-form is proxied
+ * (`routeDecision` below, and `handleUpgrade` in server.mjs).
+ */
+export function isOriginForm(url) {
+  return typeof url === 'string' && url.startsWith('/');
+}
+
+/**
  * The one routing decision server.mjs's requestRouter makes for a request
  * that arrived on the api (PROXY-protocol) port:
  *
- *   'enclave'  — the literal path and method are ours; served here
- *   'refuse'   — a near-miss spelling of one of ours; the enclave answers
- *                404 itself and horse-power never sees the request
- *   'proxy'    — anything else; passed through to horse-power verbatim
+ *   'enclave'     — the literal path and method are ours; served here
+ *   'refuse'      — a near-miss spelling of one of ours; the enclave answers
+ *                   404 itself and horse-power never sees the request
+ *   'bad-target'  — a request-target that is not origin-form; the enclave
+ *                   answers 400 itself and horse-power never sees the request
+ *   'proxy'       — anything else; passed through to horse-power verbatim
+ *
+ * In that order: a near-miss written in absolute-form
+ * (`http://api.ppq.ai/v1/chat/completions`) keeps its 404, so 'bad-target'
+ * is only ever a request that would otherwise have been proxied.
  *
  * Exported as one function so the test suite exercises exactly the check the
  * server runs, instead of a copy of it.
@@ -217,6 +235,7 @@ export function isEnclaveRouteNearMiss(url) {
 export function routeDecision(method, url) {
   if (isEnclaveRoute(method, url)) return 'enclave';
   if (isEnclaveRouteNearMiss(url)) return 'refuse';
+  if (!isOriginForm(url)) return 'bad-target';
   return 'proxy';
 }
 
@@ -325,7 +344,7 @@ const CLIENT_IP_HEADERS = new Set([
 
 /**
  * Headers to send upstream: everything inbound minus hop-by-hop, minus
- * connection-named, minus IP claims, minus `host` (replaced), plus the MAC'd
+ * connection-named, minus IP claims, minus `trailer`, minus `host` (replaced), plus the MAC'd
  * client address when the enclave knows it. `keepUpgrade` retains
  * `connection`/`upgrade` for a WebSocket handshake, where they are the point.
  */
@@ -341,6 +360,9 @@ export function outboundHeaders(inbound, { host, clientIp, mac, keepUpgrade = fa
     // A PII redaction count is never the client's to state (an older hp
     // billed on it): dropped on every passed-through request.
     if (key.startsWith('x-ppq-pii-calls')) continue;
+    // Request trailers are not relayed, so none are announced. (The response
+    // direction keeps `trailer`: see responseHeaders.)
+    if (key === 'trailer') continue;
     if (HOP_BY_HOP.has(key)) {
       if (!(keepUpgrade && (key === 'connection' || key === 'upgrade'))) continue;
     } else if (named.includes(key)) {

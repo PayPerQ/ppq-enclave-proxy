@@ -130,7 +130,11 @@ export function transcribeUpgradeDecision(url, enabled) {
  *    as one of the enclave's own routes or a near-miss spelling of one. None
  *    of those routes is upgradable; the enclave answers 404 itself and
  *    horse-power never sees the handshake.
- *  - `proxy`: anything else, horse-power's.
+ *  - `bad-target`: a request-target that is not origin-form and is none of
+ *    the above; the enclave answers 400 itself, as it does for an ordinary
+ *    request (`routeDecision`).
+ *  - `proxy`: anything else, horse-power's. Any other verdict `routeDecision`
+ *    may return is read as `refuse`, so only `proxy` is ever forwarded.
  * The transcription verdict comes first and is `transcribeUpgradeDecision`'s,
  * unchanged. Exported as one function so the test suite exercises exactly the
  * check the server runs.
@@ -138,7 +142,9 @@ export function transcribeUpgradeDecision(url, enabled) {
 export function upgradeDecision(method, url, transcribeEnabled) {
   const transcribe = transcribeUpgradeDecision(url, transcribeEnabled);
   if (transcribe !== 'proxy') return transcribe;
-  return routeDecision(method, url) === 'proxy' ? 'proxy' : 'refuse';
+  const route = routeDecision(method, url);
+  if (route === 'proxy' || route === 'bad-target') return route;
+  return 'refuse';
 }
 
 /** As horse-power's `parseProvider`: anything but `tinfoil` is Deepgram. */

@@ -418,6 +418,24 @@ test('a near-miss spelling of the route is refused in the enclave and never reac
   assert.equal(env.hp.upgrades.length, before);
 });
 
+test('with the route on, an absolute-form spelling of it keeps its 404; any other absolute-form Upgrade is a 400', { skip: SKIP }, async () => {
+  const before = env.hp.upgrades.length;
+  for (const [path, status] of [
+    ['http://localhost/ws/transcribe', 404],
+    ['http://other-host.example/WS/Transcribe/', 404],
+    ['http://other-host.example/ws/voice', 400],
+    ['http://user:pass@other-host.example/ws/voice', 400],
+  ]) {
+    const socket = await apiSocket();
+    await assert.rejects(
+      wsConnect({ port: env.ppPort, servername: 'localhost', path, tlsOptions: { socket, rejectUnauthorized: false } }),
+      (e) => e.code === 'REFUSED' && e.status === status,
+      path,
+    );
+  }
+  assert.equal(env.hp.upgrades.length, before);
+});
+
 test('an Upgrade that does not arrive through the api port is dropped', { skip: SKIP }, async () => {
   const before = env.hp.upgrades.length;
   await assert.rejects(wsConnect({ port: env.inboundPort, servername: 'localhost', path: '/ws/transcribe', tlsOptions: { rejectUnauthorized: false } }));

@@ -1158,14 +1158,17 @@ function serveTranscription(req, socket, head) {
  * of requestRouter, whatever its method, so the route decision requestRouter
  * makes is made here as well (`upgradeDecision`): a target that is one of the
  * enclave's own routes, or a near-miss spelling of one, is answered 404 here,
- * content-free, and never forwarded.
+ * and one that is not origin-form 400; content-free, and never forwarded.
  */
 function handleUpgrade(req, socket, head) {
   if (!socket.viaProxyProtocol) return socket.destroy();
   const decision = upgradeDecision(req.method, req.url, TRANSCRIBE_IN_ENCLAVE);
   if (decision === 'serve') return serveTranscription(req, socket, head);
-  if (decision === 'refuse') {
-    if (socket.writable) socket.end(refusalResponse(404, 'Not Found'));
+  // Forwarded only on 'proxy'. As requestRouter: a request-target that is not
+  // origin-form is answered 400 (see isOriginForm), every other refusal 404.
+  if (decision !== 'proxy') {
+    const [status, reason] = decision === 'bad-target' ? [400, 'Bad Request'] : [404, 'Not Found'];
+    if (socket.writable) socket.end(refusalResponse(status, reason));
     else socket.destroy();
     return undefined;
   }
@@ -7020,6 +7023,12 @@ async function privateRelay(req, res, finalize, ctx = {}) {
     host: '127.0.0.1',
     port,
     servername: cfg.tinfoilHost,
+    // The sealed request is sent on its own connection: opened for it, used
+    // by no other request, and closed when the response ends. The body here
+    // is the client's bytes as they arrived; every other body sent to the
+    // router is one this enclave serialised, and those calls stay on the
+    // shared keep-alive agent. Costs one TLS handshake per relay request.
+    agent: false,
     method: 'POST',
     path: '/v1/chat/completions',
     headers: relayHeaders(req.headers, { host: cfg.tinfoilHost, key, bodyLength: rawBody.length }),
@@ -7377,6 +7386,13 @@ function requestRouter(req, res) {
       // length only: it is caller text.
       log(`refused near-miss of an enclave route: ${req.method} (${String(req.url || '').length} chars)`);
       return sendJson(res, 404, { error: { message: 'Not found', code: 404 } });
+    }
+    if (decision === 'bad-target') {
+      // A request-target that is not origin-form (`http://host/path`, `*`):
+      // answered here, content-free, and never proxied (see isOriginForm).
+      // Logged with its length only: it is caller text.
+      log(`refused a request-target that is not origin-form: ${req.method} (${String(req.url || '').length} chars)`);
+      return sendJson(res, 400, { error: { message: 'Bad request', code: 400 } });
     }
     if (decision === 'proxy') return passthrough.handle(req, res);
   }
