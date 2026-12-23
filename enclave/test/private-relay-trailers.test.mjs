@@ -129,7 +129,13 @@ for (const [version, announced] of [['1.1', true], ['1.0', false], ['2.0', false
     // Without a trailer, nothing follows the sealed bytes.
     if (!announced) assert.match(got, /\r\n\r\nsealed-bytes$/);
     await waitFor(() => env.settles.length > before, 'the settle');
-    assert.equal(env.settles.at(-1).usage_source, 'upstream');
+    // The figures of the router's usage line (USAGE), not just their source:
+    // a line that was never read settles as `upstream` too, with zero tokens.
+    const settle = env.settles.at(-1);
+    assert.equal(settle.usage_source, 'upstream');
+    assert.equal(settle.input_tokens, 3);
+    assert.equal(settle.output_tokens, 2);
+    assert.equal(settle.served_model, 'glm-5-2');
     assert.equal(env.child.exitCode, null);
   });
 }
