@@ -1102,6 +1102,20 @@ function isAbsorbableProviderObject(p, row) {
 export const SINGLE_ROUTE_PROVIDERS = new Set(['venice', 'abliteration']);
 
 /**
+ * A pin on a Vertex REGION (`google-vertex/us-east5`) is not a pin on the
+ * Vertex row: the row is served from the global endpoint only
+ * (upstreamBinding.mjs), and `provider` is never forwarded, so the region
+ * would be dropped silently. `google-vertex` and `google-vertex/global` are
+ * this row. Other providers' suffixes are endpoint variants (`fireworks/fast`)
+ * and stay as they were. Mirror of hp eligibility.ts.
+ */
+function namesUnservedRegion(entry, row) {
+  if (row.provider !== 'vertex') return false;
+  const suffix = entry.trim().toLowerCase().split('/')[1];
+  return !!suffix && suffix !== 'global';
+}
+
+/**
  * The member of a caller's `provider` object the direct row cannot honour,
  * or undefined when the whole object is absorbed. `''` when no one member is
  * at fault (not an object, or empty). See isAbsorbableProviderObject for the
@@ -1129,7 +1143,7 @@ export function unabsorbableProviderMember(p, row) {
   const pins = new Set(OPENROUTER_PROVIDER_PIN_REFS[row.provider] ?? []);
   if (excluded.size === 0 || pins.size === 0) return '';
   const excludesRow = (entry) => excluded.has(normalizeOrProviderRef(entry));
-  const pinsRow = (entry) => pins.has(normalizeOrProviderRef(entry));
+  const pinsRow = (entry) => pins.has(normalizeOrProviderRef(entry)) && !namesUnservedRegion(entry, row);
   if ('ignore' in p && (!isProviderList(p.ignore) || p.ignore.some(excludesRow))) return 'ignore';
   // An `order` is a preference: on a single-route row it is absorbed whoever
   // it names, as long as it is a list. Elsewhere its first entry must name

@@ -1022,6 +1022,12 @@ test('provider.order / provider.only naming the row provider are absorbed (hp #1
   const vertex = row({ provider: 'vertex', upstreamModelId: 'google/gemini-2.5-flash' });
   assert.equal(evalE(p({ order: ['google'] }), { row: vertex }).eligible, false);
   assert.deepEqual(evalE(p({ order: ['google-vertex'] }), { row: vertex }), { eligible: true });
+  // A Vertex region is not the global-only Vertex row; `global` and the bare slug are.
+  assert.deepEqual(evalE(p({ only: ['google-vertex/global'] }), { row: vertex }), { eligible: true });
+  for (const provider of [{ only: ['google-vertex/us-east5'] }, { only: ['google-vertex/us-east5', 'anthropic'] }, { order: ['Google-Vertex/EU'] }]) {
+    assert.equal(evalE(p(provider), { row: vertex }).eligible, false, JSON.stringify(provider));
+  }
+  assert.deepEqual(evalE(p({ only: ['google-vertex/us-east5', 'google-vertex'] }), { row: vertex }), { eligible: true });
   assert.equal(evalE(p({ ignore: ['google'] }), { row: vertex }).eligible, false);
   // An Anthropic-or-Vertex allow-list: the respan (Anthropic first-party) and
   // anthropic rows are on it, a bedrock row is not (hp #1740).
