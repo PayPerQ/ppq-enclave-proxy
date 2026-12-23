@@ -235,23 +235,27 @@ export async function openSealedChannel(recipient, encHex) {
 /**
  * Open Tinfoil's realtime socket PINNED to the attested TLS key.
  *
- * `attestor.get()` yields a verified `{ tlsPublicKeyFingerprint, bundle }`;
+ * `attestor.get()` yields a verified `{ tlsPublicKeyFingerprint }`;
  * `connect(pin)` opens the socket with that pin and rejects with
  * `code: 'PIN_MISMATCH'` when the served key is another one. A mismatch is
  * what a router restart with a new key looks like, so the attestation is
  * dropped and verified again, ONCE: a second mismatch is a peer that is not
- * the attested router, and nothing is sent to it.
+ * the attested router, and nothing is sent to it. `legacyBundle(pin)` may add
+ * the older bundle format for the same key, for clients that verify that.
  */
-export async function connectPinnedTinfoil({ attestor, connect }) {
+export async function connectPinnedTinfoil({ attestor, connect, legacyBundle }) {
   for (let attempt = 0; ; attempt++) {
     const att = await attestor.get();
     const pin = att?.tlsPublicKeyFingerprint;
     if (typeof pin !== 'string' || !HEX_32.test(pin)) {
       throw Object.assign(new Error('attestation carries no TLS key to pin'), { code: 'NO_PIN' });
     }
+    // Before the socket opens: the router speaks first, and nothing may be
+    // awaited between the connect and the caller wiring its listeners.
+    const bundle = legacyBundle ? await legacyBundle(pin).catch(() => undefined) : undefined;
     try {
       const { conn } = await connect(pin);
-      return { conn, bundle: att.bundle, tlsPublicKey: pin };
+      return { conn, bundle, tlsPublicKey: pin };
     } catch (e) {
       if (e?.code === 'PIN_MISMATCH' && attempt === 0) {
         attestor.invalidate();
@@ -554,9 +558,11 @@ export function createTranscriptionSession({
                 return fail('provider_unreachable', 'Private transcription service unavailable');
               }
               provider.ready = true;
-              // The attestation this socket is pinned to, for a client that
-              // wants to check it against its own verifier.
-              send({ type: 'ready', tinfoil: { bundle, tls_public_key: tlsPublicKey } });
+              // The attested key this socket is pinned to, for a client that
+              // wants to check it against its own verification of the router
+              // (`/private/.well-known/tinfoil-attestation`); `bundle` is the
+              // legacy format, absent when there is none for this key.
+              send({ type: 'ready', tinfoil: { ...(bundle ? { bundle } : {}), tls_public_key: tlsPublicKey } });
             }
             for (const m of r.send) send(m);
             if (r.failed) send({ type: 'error', message: 'Transcription service error' });

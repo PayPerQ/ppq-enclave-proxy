@@ -103,8 +103,19 @@ before(async () => {
   });
 
   // Fake Tinfoil router: vLLM's native realtime dialect.
-  const router = { upgrades: [], messages: [] };
-  const routerServer = https.createServer(creds, (req, res) => { res.writeHead(404); res.end(); });
+  // `router.tlsFp` is the TLS key its attestation document commits it to: the
+  // served one by default, another to play an impostor.
+  const router = { upgrades: [], messages: [], documents: [], publicKeyHex: 'ab'.repeat(32), tlsFp: servedPin };
+  const routerServer = https.createServer(creds, (req, res) => {
+    if (req.method === 'GET' && req.url.startsWith('/.well-known/tinfoil-attestation')) {
+      router.documents.push(req.url);
+      const nonce = new URL(req.url, 'http://x').searchParams.get('nonce');
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ nonce, repo: TINFOIL_CONFIG_REPO, digest: MEASUREMENT, measurement: MEASUREMENT, hpkePublicKey: router.publicKeyHex, tlsPublicKeyFingerprint: router.tlsFp }));
+    }
+    res.writeHead(404);
+    res.end();
+  });
   routerServer.on('upgrade', (req, socket, head) => {
     router.upgrades.push({ url: req.url, auth: req.headers.authorization });
     const conn = acceptUpgrade(req, socket, head);
@@ -118,17 +129,17 @@ before(async () => {
     });
   });
 
-  // Fake ATC. `atc.tlsFp` is the TLS key the attestation commits the router to:
-  // the served one by default, another to play an impostor.
-  const atc = { requests: 0, tlsFp: servedPin };
+  // Fake ATC: the legacy bundle, for clients that still verify one. `atc.cert`
+  // is the certificate it names: the served one by default.
+  const atc = { requests: 0, cert: creds.cert.toString() };
   const atcServer = https.createServer(creds, (req, res) => {
     req.resume();
     req.on('end', () => {
       atc.requests += 1;
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({
-        domain: TINFOIL_HOST, digest: MEASUREMENT, vcek: 'VVVV', enclaveCert: 'CCCC', sigstoreBundle: {},
-        enclaveAttestationReport: { format: 'fake', body: JSON.stringify({ repo: TINFOIL_CONFIG_REPO, measurement: MEASUREMENT, hpkePublicKey: 'ab'.repeat(32), tlsPublicKeyFingerprint: atc.tlsFp }) },
+        domain: TINFOIL_HOST, digest: MEASUREMENT, vcek: 'VVVV', enclaveCert: atc.cert, sigstoreBundle: {},
+        enclaveAttestationReport: { format: 'fake', body: '{}' },
       }));
     });
   });
@@ -295,10 +306,10 @@ test('Deepgram: audio goes to the provider, horse-power gets a metered session w
 // Runs before any private session has succeeded: the attestation is cached
 // once verified, and this test is about the one the enclave fetches fresh.
 test('Tinfoil: a router serving a key the attestation does not name is never spoken to', { skip: SKIP }, async () => {
-  const { router, atc, deepgram } = env;
+  const { router, deepgram } = env;
   const routerBefore = router.upgrades.length;
   const dgBefore = deepgram.upgrades.length;
-  atc.tlsFp = 'ee'.repeat(32);
+  router.tlsFp = 'ee'.repeat(32);
   try {
     const client = await connectClient();
     client.send({ type: 'auth', api_key: 'sk-private', provider: 'tinfoil' });
@@ -311,7 +322,7 @@ test('Tinfoil: a router serving a key the attestation does not name is never spo
     assert.equal(router.upgrades.length, routerBefore);
     assert.equal(deepgram.upgrades.length, dgBefore);
   } finally {
-    atc.tlsFp = env.servedPin;
+    router.tlsFp = env.servedPin;
   }
   // A truthful attestation again (the wrong one is dropped on the next
   // mismatch and verified afresh): the next private session works.
@@ -335,7 +346,7 @@ test('Tinfoil, sealed: pinned to the attested key, the attestation handed to the
   assert.match(ack.n, /^[0-9a-f]{32}$/);
   client.send(c.seal({ type: 'auth', api_key: 'sk-private', provider: 'tinfoil', model: TINFOIL_STT_MODEL, n: ack.n }));
   const ready = await waitSealed('ready');
-  // The bundle the enclave verified and the key it pinned: the served one.
+  // The key the enclave pinned is the served one, and the legacy bundle for it.
   assert.equal(ready.tinfoil.tls_public_key, env.servedPin);
   assert.equal(ready.tinfoil.bundle.domain, TINFOIL_HOST);
   assert.equal(ready.tinfoil.bundle.digest, MEASUREMENT);

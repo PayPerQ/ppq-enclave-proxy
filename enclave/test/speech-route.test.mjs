@@ -145,8 +145,15 @@ before(async () => {
   // bytes and whether it opened; answers sealed PCM in several frames.
   // `router.mode` = 'ok' | 'refuse' (a sealed 400) | 'unsealed' (a 2xx with no nonce).
   const recipient = await EhbpRecipient.generate();
-  const router = { requests: [], mode: 'ok', publicKeyHex: await recipient.publicKeyHex() };
+  const router = { requests: [], documents: [], documentHeaders: [], mode: 'ok', publicKeyHex: await recipient.publicKeyHex() };
   const routerServer = https.createServer(tls, async (req, res) => {
+    if (req.method === 'GET' && req.url.startsWith('/.well-known/tinfoil-attestation')) {
+      router.documents.push(req.url);
+      router.documentHeaders.push(req.headers);
+      const nonce = new URL(req.url, 'http://x').searchParams.get('nonce');
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ nonce, repo: TINFOIL_CONFIG_REPO, digest: MEASUREMENT, measurement: MEASUREMENT, hpkePublicKey: router.publicKeyHex }));
+    }
     const raw = await readBody(req);
     const encap = req.headers['ehbp-encapsulated-key'];
     let opened = null;
@@ -168,8 +175,9 @@ before(async () => {
     res.end();
   });
 
-  // Fake Tinfoil ATC: the router's attestation bundle, accepted by the fake
-  // verifier when digest === measurement and repo is the router's config repo.
+  // Fake Tinfoil ATC: the legacy bundle `/private/attestation` relays. The
+  // router's own document (above) is what the enclave verifies, accepted by the
+  // fake verifier when digest === measurement and repo is the router's config repo.
   const atc = { requests: [] };
   const atcServer = https.createServer(tls, async (req, res) => {
     atc.requests.push({ url: req.url, host: req.headers.host, body: parse(await readBody(req)) });
@@ -332,7 +340,8 @@ test('Voxtral: sealed to the attested router, single-line text, PCM levelled and
     // The line break after "!" becomes a space: the Voxtral form (horse-power #1185).
     input: 'Welcome aboard! This answer was generated privately. Now it is read aloud.',
   });
-  assert.ok(env.atc.requests.length >= 1, 'the router was attested through ATC first');
+  assert.ok(env.router.documents.length >= 1, 'the router was attested from its own document first');
+  assert.equal(env.atc.requests.length, 0, 'nothing sealed depends on ATC');
 
   const settle = await settleFor('tf-1');
   assert.equal(settle.provider, 'tinfoil');
@@ -526,4 +535,50 @@ test('a credit id in the body and no header (the production web app\'s shape) is
   // An unusable body value is no credential.
   const r = await post('body-cred-2', { model: 'deepgram_aura_2', input: TEXT, credit_id: { $ne: 'x' } }, { headers: { 'x-credit-id': '' } });
   assert.equal(r.status, 401);
+});
+
+// ─── the attestation document relay ─────────────────────────────────────────
+
+function get(path, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const req = https.request({ host: '127.0.0.1', port: env.inboundPort, method: 'GET', path, headers, rejectUnauthorized: false }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+test('/private/.well-known/tinfoil-attestation relays the pinned router\'s document for the caller\'s nonce', { skip: SKIP }, async () => {
+  const nonce = 'a1'.repeat(32);
+  const path = '/private/.well-known/tinfoil-attestation';
+  const before = env.router.documents.length;
+  for (const q of [`?nonce=${nonce}`, `?nonce=${nonce}&enclave=${TINFOIL_HOST}`]) {
+    const r = await get(path + q);
+    assert.equal(r.status, 200);
+    assert.equal(r.headers['content-type'], 'application/json');
+    assert.equal(r.headers['cache-control'], 'no-store');
+    // The router's bytes, answering this nonce.
+    assert.equal(parse(r.body).nonce, nonce);
+    assert.equal(parse(r.body).hpkePublicKey, env.router.publicKeyHex);
+  }
+  assert.deepEqual(env.router.documents.slice(before), [`/.well-known/tinfoil-attestation?nonce=${nonce}`, `/.well-known/tinfoil-attestation?nonce=${nonce}`]);
+  // Of the caller's headers, the router is shown the SDK identity and nothing else.
+  await get(`${path}?nonce=${nonce}`, { 'tinfoil-sdk': 'tinfoil-js', 'tinfoil-sdk-version': '2.1.0', authorization: 'Bearer sk-caller', 'x-credit-id': 'caller' });
+  const shown = env.router.documentHeaders.at(-1);
+  assert.equal(shown['tinfoil-sdk'], 'tinfoil-js');
+  assert.equal(shown['tinfoil-sdk-version'], '2.1.0');
+  assert.equal(shown.authorization, undefined);
+  assert.equal(shown['x-credit-id'], undefined);
+  await get(`${path}?nonce=${nonce}`, { 'tinfoil-sdk': 'not a token', 'tinfoil-sdk-version': 'v'.repeat(33) });
+  assert.equal(env.router.documentHeaders.at(-1)['tinfoil-sdk'], undefined);
+  assert.equal(env.router.documentHeaders.at(-1)['tinfoil-sdk-version'], undefined);
+  // Refused here, never forwarded: no nonce, a malformed one, another host.
+  const reached = env.router.documents.length;
+  for (const q of ['', '?nonce=zz', `?nonce=${nonce.toUpperCase()}`, `?nonce=${nonce}00`, `?nonce=${nonce}&enclave=other.tinfoil.sh`, `?nonce=${nonce}&enclave=`]) {
+    assert.equal((await get(path + q)).status, 400, q);
+  }
+  assert.equal(env.router.documents.length, reached);
 });

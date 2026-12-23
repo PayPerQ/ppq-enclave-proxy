@@ -231,7 +231,7 @@ test('the Tinfoil dialect accumulates deltas and takes the final text from trans
 test('connectPinnedTinfoil pins to the attested key and re-verifies once on a mismatch', async () => {
   const mismatch = () => Promise.reject(Object.assign(new Error('pin'), { code: 'PIN_MISMATCH' }));
   const attestorWith = (pins) => {
-    const a = { gets: 0, invalidated: 0, get: async () => ({ tlsPublicKeyFingerprint: pins[Math.min(a.gets++, pins.length - 1)], bundle: BUNDLE }), invalidate: () => (a.invalidated += 1) };
+    const a = { gets: 0, invalidated: 0, get: async () => ({ tlsPublicKeyFingerprint: pins[Math.min(a.gets++, pins.length - 1)] }), invalidate: () => (a.invalidated += 1) };
     return a;
   };
 
@@ -239,8 +239,15 @@ test('connectPinnedTinfoil pins to the attested key and re-verifies once on a mi
   let a = attestorWith([PIN]);
   const seen = [];
   const ok = await connectPinnedTinfoil({ attestor: a, connect: async (pin) => (seen.push(pin), { conn: 'c' }) });
-  assert.deepEqual(ok, { conn: 'c', bundle: BUNDLE, tlsPublicKey: PIN });
+  assert.deepEqual(ok, { conn: 'c', bundle: undefined, tlsPublicKey: PIN });
   assert.deepEqual(seen, [PIN]);
+  // The legacy bundle is asked for by the pinned key; a failure to get one costs nothing.
+  const asked = [];
+  const withBundle = await connectPinnedTinfoil({ attestor: attestorWith([PIN]), connect: async () => ({ conn: 'c' }), legacyBundle: async (pin) => (asked.push(pin), BUNDLE) });
+  assert.deepEqual(withBundle, { conn: 'c', bundle: BUNDLE, tlsPublicKey: PIN });
+  assert.deepEqual(asked, [PIN]);
+  const noBundle = await connectPinnedTinfoil({ attestor: attestorWith([PIN]), connect: async () => ({ conn: 'c' }), legacyBundle: async () => { throw new Error('atc down'); } });
+  assert.equal(noBundle.bundle, undefined);
 
   // The router restarted with a new key: one re-verification, then connected to the NEW attested key.
   const NEW = 'cd'.repeat(32);
@@ -786,7 +793,7 @@ test('an attestation refresh that began before an invalidate neither answers a l
   let fetched = 0;
   const attestor = createTinfoilAttestor({
     enclaveHost: 'router.test',
-    atcPort: 1,
+    port: 1,
     fetchBundle: () => new Promise((resolve) => gates.push(() => resolve({ id: ++fetched }))),
     verify: async (bundle) => ({ hpkePublicKeyHex: 'aa', measurement: 'm'.repeat(32), tlsPublicKeyFingerprint: `pin-${bundle.id}`, bundle }),
   });

@@ -280,7 +280,8 @@ check first: is this `method + path` one the enclave serves itself?
   `response.completed`. The stored-response routes (`GET /v1/responses/{id}`
   and friends) still go to horse-power, which answers 404.
 - `POST /private/v1/chat/completions`, `POST /private/chat/completions`,
-  `GET|POST /private/attestation`, `GET /private/.well-known/hpke-keys`
+  `GET|POST /private/attestation`, `GET /private/.well-known/tinfoil-attestation`,
+  `GET /private/.well-known/hpke-keys`
   (the Tinfoil private models, `tinfoil.mjs`)
 - `POST /v1/audio/speech` (text-to-speech, `speech.mjs`): horse-power
   authorizes on the model, voice, language and a character count and prices
@@ -1375,9 +1376,12 @@ attested key can produce `hello_ack`, which is what tells the client its audio
 is going to the measured code and not to something in front of it.
 
 For a Tinfoil session `ready` carries
-`{"tinfoil":{"bundle":…,"tls_public_key":"<hex>"}}`: the attestation bundle
-the enclave verified and the key it pinned the socket to, so the client can
-run Tinfoil's verifier itself and compare.
+`{"tinfoil":{"tls_public_key":"<hex>","bundle":…}}`: the attested TLS key the
+enclave pinned the socket to, so the client can verify the router itself
+(the document from `GET /private/.well-known/tinfoil-attestation` for its own
+nonce) and compare the TLS key that document endorses. `bundle` is the older
+attestation format, relayed from `atc.tinfoil.sh` for clients that still
+verify it; it is present only when it names that same key.
 
 **What this does not claim.** The audio is plaintext inside this enclave, as
 chat prompts are. A private session is verified enclave to verified enclave;
@@ -1411,13 +1415,18 @@ so a client must seal the same model it claims (billing goes by the router's
 attested model either way). A request without a seal is refused with 400
 `missing_encryption`.
 
-**Verification is offline and in here.** `@tinfoilsh/verifier` checks the
-router's SEV-SNP report against the VCEK carried in the attestation bundle,
-the Sigstore provenance of the `tinfoilsh/confidential-model-router` release
-against an embedded trusted root, and that the two measurements agree. The
-bundle comes from `atc.tinfoil.sh` for the pinned router (`TINFOIL_HOST` in
+**Verification is offline and in here.** The pinned router (`TINFOIL_HOST` in
 `tinfoil.mjs`, a measured constant: `inference.tinfoil.sh`, the same router
-horse-power's candidate names), through its own control-plane tunnel. The
+horse-power's candidate names) serves its own attestation document at
+`/.well-known/tinfoil-attestation` for a nonce this enclave picks, fetched
+through the router's tunnel. `@tinfoilsh/verifier` 2.x checks that the document
+answers that nonce, the hardware quote, the Sigstore provenance of the
+`tinfoilsh/confidential-model-router` release against an embedded trusted
+root, and that the two measurements agree. A client that seals its own
+requests gets the same document for its own nonce from
+`GET /private/.well-known/tinfoil-attestation` and verifies it itself;
+`/private/attestation` still relays the older bundle from `atc.tinfoil.sh`
+for clients that have not moved, and nothing in here trusts it. The
 verified key is cached for an hour per worker and dropped on a key-config
 `422` from the router (one re-attest-and-retry, then the router's answer
 passes through). A `2xx` from the router with no response nonce is refused

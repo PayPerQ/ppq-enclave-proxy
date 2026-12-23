@@ -223,8 +223,8 @@ import {
   claimedPrivateModel,
   createBundleCache,
   createResponseOpener,
+  createLegacyBundleSource,
   createTinfoilAttestor,
-  verifyTinfoilBundle,
   decryptedStream,
   hasTinfoilCandidate,
   isPrivateModel,
@@ -240,7 +240,7 @@ import {
   toolIdOf,
   usageMetricsOf,
 } from './tinfoil.mjs';
-import { fetchTinfoilDocument, verifyTinfoilDocument } from './tinfoilDocument.mjs';
+import { fetchTinfoilDocument, verifyTinfoilDocument, NONCE_HEX_RE, sdkIdentityHeaders } from './tinfoilDocument.mjs';
 import { listenWithProxyProtocol } from './proxyListener.mjs';
 import { createTraceRecorder, describeRequestShape, resolveRequestId, routeBailField } from './trace.mjs';
 import { FirstTokenDetector, detectFirstTokenKind } from './firstToken.mjs';
@@ -458,8 +458,8 @@ function settleWithModeration(meta, moderation) {
   if (!moderation) return reportSettlement(meta);
   moderation.run.then((result) => reportSettlement(result ? { ...meta, moderation: result } : meta));
 }
-// Tinfoil's attestation service, a control-plane tunnel: one bundle fetch per
-// attestation TTL (or per router key rotation), never per request.
+// Tinfoil's attestation service, a control-plane tunnel. Only the legacy
+// bundle `/private/attestation` relays comes from it.
 const TINFOIL_ATC_PORT = Number(process.env.TINFOIL_ATC_PORT || 0);
 
 // Bedrock SigV4 credentials: short-lived STS creds the host re-delivers over
@@ -481,27 +481,26 @@ const vertexMinter = new VertexTokenMinter({
 });
 
 // Tinfoil's verified HPKE key for Class B requests (#210, tinfoil.mjs): the
-// bundle is fetched from ATC through its tunnel and verified in here, offline.
-// Lazy: nothing is fetched until the first private/* request asks, and a
-// failure only ever costs that request (there is no fallback for it, by design).
+// router's attestation document is fetched through its tunnel and verified in
+// here, offline. Lazy: nothing is fetched until the first private/* request
+// asks, and a failure only ever costs that request (there is no fallback for
+// it, by design).
 const tinfoilAttestor = createTinfoilAttestor({
   enclaveHost: cfg.tinfoilHost,
-  atcPort: TINFOIL_ATC_PORT,
+  port: UPSTREAM_PORTS[cfg.tinfoilHost],
   log,
 });
 // The same router, verified for the realtime speech socket (transcribe.mjs):
-// that socket cannot be sealed, so it is pinned to the attested TLS key, and
-// the bundle the pin came from is kept so the client can be shown it. A
+// that socket cannot be sealed, so it is pinned to the attested TLS key. A
 // shorter life than the chat attestor's because the pin has to track a router
 // restart; a mismatch re-verifies at once in any case.
 const sttAttestor = createTinfoilAttestor({
   enclaveHost: cfg.tinfoilHost,
-  atcPort: TINFOIL_ATC_PORT,
+  port: UPSTREAM_PORTS[cfg.tinfoilHost],
   log,
   ttlMs: 10 * 60 * 1000,
-  verify: async (bundle, o) => ({ ...(await verifyTinfoilBundle(bundle, o)), bundle }),
 });
-// The unverified bundle `/private/attestation` relays to Class A clients:
+// The unverified legacy bundle `/private/attestation` relays to Class A clients:
 // cached and single-flight, so that unauthenticated route costs one ATC fetch
 // per TTL, not one per request.
 const tinfoilBundleCache = createBundleCache({
@@ -1133,9 +1132,10 @@ function serveTranscription(req, socket, head) {
     connectTinfoil: () =>
       connectPinnedTinfoil({
         attestor: sttAttestor,
+        legacyBundle: legacyBundleFor,
         connect: (pinSpkiSha256) =>
           wsConnect({
-            port: UPSTREAM_KEYS.tinfoil && TINFOIL_ATC_PORT ? UPSTREAM_PORTS[cfg.tinfoilHost] : 0,
+            port: UPSTREAM_KEYS.tinfoil ? UPSTREAM_PORTS[cfg.tinfoilHost] : 0,
             servername: cfg.tinfoilHost,
             path: tinfoilRealtimePath(),
             headers: { authorization: `Bearer ${UPSTREAM_KEYS.tinfoil}` },
@@ -7259,6 +7259,60 @@ async function handlePrivateAttestation(req, res) {
   }
 }
 
+// The legacy bundle for a speech client that still verifies one (tinfoil.mjs).
+const legacyBundleFor = createLegacyBundleSource({ cache: TINFOIL_ATC_PORT ? tinfoilBundleCache : null, log });
+
+// Bounds the unauthenticated document relay: each request is one upstream
+// fetch that cannot be cached (the document answers the caller's nonce).
+const MAX_DOCUMENT_RELAYS = 8;
+let documentRelays = 0;
+
+/**
+ * `GET /private/.well-known/tinfoil-attestation?nonce=<hex>[&enclave=<host>]`
+ * — the PINNED router's attestation document for the caller's nonce, relayed
+ * unchanged. What a Tinfoil SDK 2.x client fetches (`attestationRelay`) before
+ * sealing; the client verifies it itself. Only the pinned router is served.
+ */
+async function handlePrivateAttestationDocument(req, res) {
+  const q = new URL(req.url, 'http://x').searchParams;
+  const nonce = q.get('nonce') || '';
+  const enclave = q.get('enclave');
+  if (!NONCE_HEX_RE.test(nonce) || (enclave !== null && enclave !== cfg.tinfoilHost)) {
+    return sendJson(res, 400, { error: 'Bad attestation request' });
+  }
+  const port = UPSTREAM_PORTS[cfg.tinfoilHost];
+  if (!port) return sendJson(res, 503, { error: 'Private inference service unreachable' });
+  if (documentRelays >= MAX_DOCUMENT_RELAYS) {
+    res.setHeader('retry-after', '1');
+    return sendJson(res, 503, { error: 'Private inference service busy' });
+  }
+  documentRelays += 1;
+  // A caller that goes away frees its slot at once, not at the fetch deadline.
+  const gone = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) gone.abort();
+  };
+  res.on('close', onClose);
+  try {
+    const { document } = await fetchTinfoilDocument({
+      port,
+      enclaveHost: cfg.tinfoilHost,
+      nonce: Buffer.from(nonce, 'hex'),
+      headers: sdkIdentityHeaders(req.headers),
+      signal: gone.signal,
+    });
+    res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+    return res.end(Buffer.from(document));
+  } catch (e) {
+    if (gone.signal.aborted) return undefined;
+    log(`private attestation document relay failed: ${e.message}`);
+    return sendJson(res, 502, { error: 'Private inference service unreachable' });
+  } finally {
+    res.off('close', onClose);
+    documentRelays -= 1;
+  }
+}
+
 /**
  * `GET /private/.well-known/hpke-keys` — the router's RFC 9458 key config,
  * relayed byte for byte (`application/ohttp-keys`). The ehbp client fetches it
@@ -7404,7 +7458,7 @@ function requestRouter(req, res) {
       reasoning_titles: counters.reasoningTitlesSnapshot(),
       // Tinfoil's router key for Class B private/* requests (#210): whether
       // one has been verified, when, and against which measurement. Never the
-      // key. `configured: false` means no ATC tunnel — private/* requests on
+      // key. `configured: false` means no router tunnel — private/* requests on
       // the chat route are refused on this box.
       tinfoil: tinfoilAttestor.state(),
       // The PII detector's attestation, same shape: verified or not, when,
@@ -7489,6 +7543,12 @@ function requestRouter(req, res) {
   if ((req.method === 'GET' || req.method === 'POST') && url === '/private/attestation') {
     return handlePrivateAttestation(req, res).catch((e) => {
       log(`private attestation relay error: ${e.message}`);
+      if (!res.headersSent) sendJson(res, 502, { error: 'Private inference service unreachable' });
+    });
+  }
+  if (req.method === 'GET' && url === '/private/.well-known/tinfoil-attestation') {
+    return handlePrivateAttestationDocument(req, res).catch((e) => {
+      log(`private attestation document relay error: ${e.message}`);
       if (!res.headersSent) sendJson(res, 502, { error: 'Private inference service unreachable' });
     });
   }

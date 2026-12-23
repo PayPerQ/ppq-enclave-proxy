@@ -31,13 +31,14 @@
  *
  * WHAT IS VERIFIED, AND OFFLINE
  * -----------------------------
- * `@tinfoilsh/verifier` checks the router's attestation report against the
- * VCEK carried in the bundle, the Sigstore provenance of the router release
- * against an EMBEDDED trusted root, and that the two measurements agree. Given
- * the bundle it makes no network call, so the only egress this adds is the
- * bundle fetch from `atc.tinfoil.sh` and the router itself — both through the
- * same pinned vsock tunnels every other upstream uses. Trusting horse-power's
- * `/private/.well-known/hpke-keys` instead would let hp substitute a key.
+ * The router serves its own attestation document for a nonce picked here
+ * (tinfoilDocument.mjs). `@tinfoilsh/verifier` checks the nonce binding, the
+ * hardware quote, the Sigstore provenance of the router release against an
+ * EMBEDDED trusted root, and that the two measurements agree. Given the
+ * document it makes no network call, so the only egress this adds is the
+ * router itself, through the same pinned vsock tunnel every other upstream
+ * uses. Trusting horse-power's `/private/.well-known/hpke-keys` instead would
+ * let hp substitute a key.
  *
  * NEVER OPENROUTER
  * ----------------
@@ -55,6 +56,7 @@
  */
 
 import https from 'node:https';
+import { X509Certificate, createHash } from 'node:crypto';
 import { Transform } from 'node:stream';
 import { CipherSuite } from 'hpke';
 import {
@@ -70,7 +72,7 @@ import {
   EXPORT_LENGTH,
   RESPONSE_NONCE_LENGTH,
 } from 'ehbp';
-import { Verifier } from '@tinfoilsh/verifier';
+import { fetchTinfoilDocument, verifyTinfoilDocument } from './tinfoilDocument.mjs';
 
 const enc = new TextEncoder();
 
@@ -331,7 +333,8 @@ function tunnelJson({ port, host, method, path, body, requestImpl = https.reques
 }
 
 /**
- * Fetch the attestation bundle for the PINNED router from ATC. A POST naming
+ * Fetch the legacy attestation bundle for the PINNED router from ATC, for
+ * `/private/attestation` only; nothing in here trusts it. A POST naming
  * the router, never the bare GET: the GET returns a bundle for a random
  * router in Tinfoil's fleet, whose key is not the pinned router's, and every
  * request sealed to it would be refused (horse-power learned this the hard
@@ -392,60 +395,65 @@ export function createBundleCache({
   };
 }
 
-/** Shape-check a bundle before the verifier sees it, so a bad relay fails with a reason. */
-export function validateBundleShape(bundle) {
-  if (!bundle || typeof bundle !== 'object') throw new Error('attestation bundle is not an object');
-  for (const f of ['domain', 'digest', 'vcek', 'enclaveCert']) {
-    if (typeof bundle[f] !== 'string' || !bundle[f]) throw new Error(`attestation bundle: missing ${f}`);
+/**
+ * SHA-256 of the SubjectPublicKeyInfo of the certificate a bundle carries, in
+ * lowercase hex: the TLS key that bundle speaks for. '' when it has none.
+ */
+export function bundleTlsKeyFingerprint(bundle) {
+  try {
+    const spki = new X509Certificate(bundle.enclaveCert).publicKey.export({ type: 'spki', format: 'der' });
+    return createHash('sha256').update(spki).digest('hex');
+  } catch {
+    return '';
   }
-  if (!bundle.enclaveAttestationReport || typeof bundle.enclaveAttestationReport.body !== 'string') {
-    throw new Error('attestation bundle: missing enclaveAttestationReport');
-  }
-  if (!bundle.sigstoreBundle || typeof bundle.sigstoreBundle !== 'object') {
-    throw new Error('attestation bundle: missing sigstoreBundle');
-  }
-  return bundle;
 }
 
+export const LEGACY_BUNDLE_WAIT_MS = 3000;
+export const LEGACY_BUNDLE_RETRY_MS = 10 * 60 * 1000;
+export const LEGACY_BUNDLE_MISMATCH_PAUSE_MS = 60 * 1000;
+
 /**
- * Verify a bundle and return the router's HPKE public key. Offline: the
- * verifier reads the VCEK from the bundle and carries its own Sigstore root.
- * `verifierImpl` is injectable so the schedule around it can be tested
- * without a real SEV-SNP report.
+ * The legacy bundle for a client that still verifies one: `(tlsKeyHex) =>
+ * Promise<bundle | undefined>`, only ever a bundle that speaks for that TLS
+ * key. A cached bundle for another key (a router restart) is dropped and
+ * fetched again, once. A caller waits at most `waitMs` per call. After a
+ * failed fetch none is asked for until `retryMs` has passed; after a refetch
+ * that still names another key, none is asked for THAT key until
+ * `mismatchPauseMs` has passed. `cache` is a createBundleCache, or null.
  */
-export async function verifyTinfoilBundle(bundle, { enclaveHost, configRepo = TINFOIL_CONFIG_REPO, verifierImpl } = {}) {
-  validateBundleShape(bundle);
-  if (enclaveHost && bundle.domain !== enclaveHost) {
-    // ATC answered for a different router than the one asked for. A key for
-    // another router is useless (every request is refused) and a bundle for
-    // another host is not the one the pin names.
-    throw new Error(`attestation bundle is for ${bundle.domain}, expected ${enclaveHost}`);
+export function createLegacyBundleSource({
+  cache,
+  log = () => {},
+  waitMs = LEGACY_BUNDLE_WAIT_MS,
+  retryMs = LEGACY_BUNDLE_RETRY_MS,
+  mismatchPauseMs = LEGACY_BUNDLE_MISMATCH_PAUSE_MS,
+  now = Date.now,
+}) {
+  let failedAt = -Infinity;
+  let mismatched = { key: '', at: -Infinity };
+  async function matching(tlsKeyHex) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const bundle = await cache.get();
+      if (bundleTlsKeyFingerprint(bundle) === tlsKeyHex) return bundle;
+      cache.invalidate();
+    }
+    mismatched = { key: tlsKeyHex, at: now() };
+    return undefined;
   }
-  // The Sigstore provenance is checked against THIS repo's releases, and the
-  // attested measurement must equal the one that release was built to.
-  const verifier = verifierImpl ? verifierImpl({ configRepo }) : new Verifier({ configRepo });
-  const att = await verifier.verifyBundle({
-    domain: bundle.domain,
-    enclaveAttestationReport: bundle.enclaveAttestationReport,
-    digest: bundle.digest,
-    sigstoreBundle: bundle.sigstoreBundle,
-    vcek: bundle.vcek,
-    enclaveCert: bundle.enclaveCert,
-  });
-  const hpkePublicKeyHex = String(att?.hpkePublicKey || '').toLowerCase();
-  if (!/^[0-9a-f]{64}$/.test(hpkePublicKeyHex)) {
-    throw new Error('verified attestation carries no 32-byte HPKE key');
-  }
-  // The attested TLS key (SHA-256 of the router certificate's
-  // SubjectPublicKeyInfo). Nothing sealed with EHBP needs it; the realtime
-  // WebSocket, which EHBP cannot seal, is pinned to it (transcribe.mjs).
-  // Empty when the verifier reports none: the caller that needs a pin refuses.
-  const tlsFp = String(att?.tlsPublicKeyFingerprint || '').toLowerCase();
-  return {
-    hpkePublicKeyHex,
-    tlsPublicKeyFingerprint: /^[0-9a-f]{64}$/.test(tlsFp) ? tlsFp : '',
-    measurement: att?.measurement?.registers?.[0] || '',
-    domain: bundle.domain,
+  return function legacyBundleFor(tlsKeyHex) {
+    if (!cache || now() - failedAt < retryMs) return Promise.resolve(undefined);
+    if (mismatched.key === tlsKeyHex && now() - mismatched.at < mismatchPauseMs) return Promise.resolve(undefined);
+    let timer;
+    const found = matching(tlsKeyHex).catch((e) => {
+      failedAt = now();
+      log(`legacy attestation bundle unavailable: ${e.message}`);
+      return undefined;
+    });
+    const waited = new Promise((resolve) => {
+      timer = setTimeout(resolve, waitMs);
+      timer.unref?.();
+    });
+    return Promise.race([found, waited]).finally(() => clearTimeout(timer));
   };
 }
 
@@ -458,13 +466,12 @@ export async function verifyTinfoilBundle(bundle, { enclaveHost, configRepo = TI
  */
 export function createTinfoilAttestor({
   enclaveHost,
-  atcPort,
-  // The tunnel `fetchBundle` reads from: ATC's, unless the caller fetches elsewhere.
-  port = atcPort,
+  // The tunnel to `enclaveHost`, which serves its own attestation document.
+  port,
   configRepo = TINFOIL_CONFIG_REPO,
   log = () => {},
-  fetchBundle = fetchTinfoilBundle,
-  verify = verifyTinfoilBundle,
+  fetchBundle = fetchTinfoilDocument,
+  verify = verifyTinfoilDocument,
   ttlMs = ATTESTATION_TTL_MS,
   now = Date.now,
 }) {
@@ -477,8 +484,8 @@ export function createTinfoilAttestor({
 
   async function refresh() {
     const gen = generation;
-    const bundle = await fetchBundle({ atcPort, port, enclaveHost, configRepo });
-    const v = await verify(bundle, { enclaveHost, configRepo });
+    const fetched = await fetchBundle({ port, enclaveHost, configRepo });
+    const v = await verify(fetched, { enclaveHost, configRepo });
     // A deadline that passed while verifying: nothing may be sealed to this key.
     if (v?.expiresAt <= now()) throw new Error('attestation freshness deadline has passed');
     if (gen !== generation) return { ...v, verifiedAt: now() };
