@@ -651,6 +651,35 @@ test('a GET that declares a body is not retried: the body cannot be replayed', a
   assert.deepEqual(events, [['passthrough_unreachable', { reason: 'ECONNRESET', reused_socket: true, attempts: 1 }]]);
 });
 
+test('a body keeps its framing on every method: horse-power reads one request, body intact', async () => {
+  const hp = await fakeHp();
+  const pt = createPassthrough({ host: 'h', port: hp.port, requestImpl: http.request });
+  const front = await enclaveFront(pt);
+  const body = 'GET /health HTTP/1.1\r\nHost: h\r\n\r\n';
+  const framings = {
+    chunked: { 'transfer-encoding': 'chunked' },
+    'connection-named length': { connection: 'content-length', 'content-length': String(body.length) },
+    length: { 'content-length': String(body.length) },
+  };
+  for (const method of ['GET', 'HEAD', 'DELETE', 'OPTIONS', 'POST']) {
+    for (const [name, headers] of Object.entries(framings)) {
+      const before = hp.seen.length;
+      const r = await request(front, { method, path: '/echo', headers, body });
+      assert.equal(r.status, 200, `${method} ${name}`);
+      // A body read as a second request would show up here.
+      await new Promise((res) => setTimeout(res, 30));
+      assert.equal(hp.seen.length, before + 1, `${method} ${name}: one request upstream`);
+      const got = hp.seen[before];
+      assert.equal(got.url, '/echo', `${method} ${name}`);
+      assert.equal(got.body.toString('utf8'), body, `${method} ${name}: body intact`);
+      const te = got.headers['transfer-encoding'];
+      const cl = got.headers['content-length'];
+      assert.ok((te === 'chunked') !== (cl === String(body.length)), `${method} ${name}: exactly one framing header`);
+    }
+  }
+  assert.equal(pt.inflight(), 0);
+});
+
 test('hasNoBody: only an absent or zero content-length with no transfer-encoding counts as bodiless', () => {
   assert.equal(hasNoBody({}), true);
   assert.equal(hasNoBody({ 'content-length': '0' }), true);
