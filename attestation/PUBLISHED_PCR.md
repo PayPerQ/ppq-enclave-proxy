@@ -8,6 +8,26 @@ Rebuild from the tagged commit with `./scripts/build-enclave.sh` and confirm you
 get the identical `PCR0`. If it matches, the running enclave is provably built
 from this source.
 
+## v0.111.0 (2026-12-23) — Tinfoil's model router is verified from the attestation document it serves; `/private/.well-known/tinfoil-attestation` relays that document to clients (#594)
+
+- `private/*` chat on `/v1/chat/completions`, private text-to-speech and the realtime speech socket now attest Tinfoil's router from the document it serves at `/.well-known/tinfoil-attestation` for a fresh 32-byte nonce, fetched through the router's own tunnel and verified in the enclave by `@tinfoilsh/verifier` 2.1.0 against the pinned config repo `tinfoilsh/confidential-model-router`. **Nothing the enclave trusts comes from `atc.tinfoil.sh` any more**, and chat and text-to-speech no longer contact it; the only thing the new request carries is the nonce. No request content is involved.
+- Bodies are sealed to the X25519 HPKE key the verified document endorses and the speech socket is pinned to the TLS key it endorses, as before. A failed fetch or verification still fails the request; there is no fallback.
+- New route `GET /private/.well-known/tinfoil-attestation?nonce=<64 hex>[&enclave=inference.tinfoil.sh]`: the pinned router's document for the caller's nonce, relayed unchanged and never cached. It is what a Tinfoil SDK 2.x client fetches (`attestationRelay`) before sealing, and the client verifies it itself. Any other `enclave` value or a malformed nonce is refused with 400 before anything is forwarded; at most 8 relays run at once per worker, and a caller that disconnects frees its slot. Unauthenticated, like `/private/attestation`: **the router receives the caller's nonce and, when the caller sent them, the SDK's `Tinfoil-SDK` and `Tinfoil-SDK-Version` headers (short tokens naming the SDK), and nothing else about the caller.**
+- `GET|POST /private/attestation` is unchanged and still relays the older bundle from `atc.tinfoil.sh` for clients that verify that format; the enclave itself no longer trusts or verifies it.
+- The speech socket's `ready` message keeps `tinfoil.tls_public_key`. `tinfoil.bundle` is now the relayed older bundle and is present only when the certificate it names carries that same TLS key; it is omitted when `atc.tinfoil.sh` does not answer within 3 seconds. That is the longest one connection attempt waits for it, and a session makes at most two attempts (the second after a router key change). The bundle is cached for 10 minutes; after a failed fetch none is requested for 10 minutes, and after a bundle for another key none is requested for that key for 1 minute. A client that does not use `bundle` verifies the router from the relay route above and compares the TLS key.
+- `@tinfoilsh/verifier` 1.1.11 is removed from the image.
+- Built on v0.110.0 (`4c62853`) with #594 alone. Backend counterpart: PayPerQ/horse-power serves the same relay route on its own `/private` mount.
+
+| | |
+|---|---|
+| PCR0 | `095ced76d3aaf2135813fc8743879827fb6c210a6658056528f4f2b1889bad81c3e950f5f2444dc7075387d374bfa4e9` |
+| PCR1 | `4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493` (unchanged) |
+| PCR2 | `e6d177b8b85ff5dca45d9b4c72da615393a5eeb1105529ec4d7d4fccc99ce7c530c03944f9e22aaf94d4a3bb838d9583` |
+| Source | `a024b16` |
+| Build | run 51341385726 |
+| Cutover | run 51384836864; fleet refresh 51385505151, Successful (16:52Z–17:14Z) |
+| Previous | `973d459e83b054b60bfdf41a49bfcaf9c5fbe5b99f6f20678c679261c27d139d1a74aa530515014890749c37c2b566a1` (v0.110.0) pruned |
+
 ## v0.110.0 (2026-12-22) — `/v1/messages` and `/v1/responses` report how the upstream ended the answer, and Anthropic's refusal category (#596)
 
 - The settle trace's `upstream_outcome` (the upstream's finish reason, its own stop reason, a block reason, an in-band error code) was reported on chat completions only. It is now reported on `/v1/messages` and `/v1/responses` too, read from the upstream's own frames in the same way.
