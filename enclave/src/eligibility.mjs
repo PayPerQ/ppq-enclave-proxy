@@ -1022,6 +1022,16 @@ const OPENROUTER_PROVIDER_PIN_REFS = {
   'fireworks-spot': ['fireworks', 'fireworks-spot'],
 };
 
+/**
+ * Pin names a row answers to only because it is a GATEWAY in front of that
+ * provider. An `order` naming the provider is a preference and the gateway
+ * serves it; an `only` is a restriction on who may see the request, and a
+ * gateway is one more party than the caller listed. So `only: ['anthropic']`
+ * is not the respan row: the anthropic row serves it. `only: ['respan']` is.
+ * Mirror of hp eligibility.ts.
+ */
+const GATEWAY_ALIASES = { respan: ['anthropic'] };
+
 /** Lowercase, drop an endpoint variant (`fireworks/fast` → `fireworks`), spaces → dashes. */
 function normalizeOrProviderRef(ref) {
   return ref.trim().toLowerCase().split('/')[0].replace(/\s+/g, '-');
@@ -1049,9 +1059,12 @@ function isProviderList(v) {
  *    enforced. This member was absorbed by hp since 2026-09-28 but not here,
  *    so every such request through the enclave still bailed (hp #1139).
  *  - `order: [...]` whose FIRST entry names the row's provider, and
- *    `only: [...]` whose EVERY entry does (hp #1139 phase 3): the caller asked
- *    OpenRouter for this provider first, or for nothing but it, and the direct
- *    row IS that provider, judged on the NARROW pin table
+ *    `only: [...]` with AN entry that does (hp #1139 phase 3, hp #1740): the
+ *    caller asked OpenRouter for this provider first, or for a set of
+ *    providers this one belongs to (an allow-list: OpenRouter may serve from
+ *    any member), and the direct row IS that provider (for `only`, the
+ *    provider itself and not a gateway in front of it: GATEWAY_ALIASES),
+ *    judged on the NARROW pin table
  *    (OPENROUTER_PROVIDER_PIN_REFS: a Foundry row counts as Fireworks, never
  *    as `azure`). `allow_fallbacks` (boolean) is absorbed only
  *    beside one of them: on the direct path a failed attempt moves to the next
@@ -1100,6 +1113,20 @@ function isAbsorbableProviderObject(p, row) {
 export const SINGLE_ROUTE_PROVIDERS = new Set(['venice', 'abliteration']);
 
 /**
+ * A pin on a Vertex REGION (`google-vertex/us-east5`) is not a pin on the
+ * Vertex row: the row is served from the global endpoint only
+ * (upstreamBinding.mjs), and `provider` is never forwarded, so the region
+ * would be dropped silently. `google-vertex` and `google-vertex/global` are
+ * this row. Other providers' suffixes are endpoint variants (`fireworks/fast`)
+ * and stay as they were. Mirror of hp eligibility.ts.
+ */
+function namesUnservedRegion(entry, row) {
+  if (row.provider !== 'vertex') return false;
+  const suffix = entry.trim().toLowerCase().split('/')[1];
+  return !!suffix && suffix !== 'global';
+}
+
+/**
  * The member of a caller's `provider` object the direct row cannot honour,
  * or undefined when the whole object is absorbed. `''` when no one member is
  * at fault (not an object, or empty). See isAbsorbableProviderObject for the
@@ -1127,13 +1154,17 @@ export function unabsorbableProviderMember(p, row) {
   const pins = new Set(OPENROUTER_PROVIDER_PIN_REFS[row.provider] ?? []);
   if (excluded.size === 0 || pins.size === 0) return '';
   const excludesRow = (entry) => excluded.has(normalizeOrProviderRef(entry));
-  const pinsRow = (entry) => pins.has(normalizeOrProviderRef(entry));
+  const pinsRow = (entry) => pins.has(normalizeOrProviderRef(entry)) && !namesUnservedRegion(entry, row);
+  // `only` is a restriction on WHO may serve the request, so a gateway's
+  // alias for the provider behind it does not satisfy it (GATEWAY_ALIASES).
+  const gatewayAliases = GATEWAY_ALIASES[row.provider] ?? [];
+  const permitsRow = (entry) => pinsRow(entry) && !gatewayAliases.includes(normalizeOrProviderRef(entry));
   if ('ignore' in p && (!isProviderList(p.ignore) || p.ignore.some(excludesRow))) return 'ignore';
   // An `order` is a preference: on a single-route row it is absorbed whoever
   // it names, as long as it is a list. Elsewhere its first entry must name
   // the row's provider, as before.
   if ('order' in p && (!isProviderList(p.order) || p.order.length === 0 || (!singleRoute && !pinsRow(p.order[0])))) return 'order';
-  if ('only' in p && (!isProviderList(p.only) || p.only.length === 0 || !p.only.every(pinsRow))) return 'only';
+  if ('only' in p && (!isProviderList(p.only) || p.only.length === 0 || !p.only.some(permitsRow))) return 'only';
   return undefined;
 }
 
