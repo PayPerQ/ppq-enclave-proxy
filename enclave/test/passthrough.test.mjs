@@ -15,11 +15,13 @@ import {
   ENCLAVE_ROUTES,
   isEnclaveRoute,
   isEnclaveRouteNearMiss,
+  isOriginForm,
   outboundHeaders,
   responseHeaders,
   rewritePath,
   routeDecision,
 } from '../src/passthrough.mjs';
+import { refusalResponse } from '../src/wsFrames.mjs';
 
 // The proxy is exercised over plain HTTP against an in-process fake
 // horse-power. Everything that matters — the per-request path decision, byte
@@ -136,10 +138,18 @@ async function enclaveFront(passthrough) {
       res.writeHead(404, { 'content-type': 'application/json', 'x-served-by': 'enclave' });
       return res.end('{"error":{"message":"Not found","code":404}}');
     }
+    if (decision === 'bad-target') {
+      res.writeHead(400, { 'content-type': 'application/json', 'x-served-by': 'enclave' });
+      return res.end('{"error":{"message":"Bad request","code":400}}');
+    }
     res.writeHead(200, { 'content-type': 'application/json', 'x-served-by': 'enclave' });
     res.end('{"enclave":true}');
   });
-  server.on('upgrade', (req, socket, head) => passthrough.upgrade(req, socket, head));
+  // As handleUpgrade with the transcription route off.
+  server.on('upgrade', (req, socket, head) => {
+    if (!isOriginForm(req.url)) return socket.end(refusalResponse(400, 'Bad Request'));
+    return passthrough.upgrade(req, socket, head);
+  });
   return listen(server);
 }
 
@@ -368,6 +378,90 @@ test('a near-miss spelling never reaches horse-power: the enclave answers 404 it
   assert.equal(hp.seen[0].url, '/v1/chat/completionsXYZ');
 });
 
+// Request-targets that are not origin-form (RFC 9112 §3.2). Node hands the
+// absolute-form ones and `*` to req.url as typed.
+const NOT_ORIGIN_FORM = [
+  'http://other-host.example/x',
+  'https://other-host.example/v1/models?limit=2',
+  'http://user:pass@other-host.example/x',
+  'http://api.ppq.ai/v1/models',
+  'HTTP://API.PPQ.AI/keys/abc',
+  'http://api.ppq.ai',
+  'ws://other-host.example/ws/voice',
+  '*',
+  'other-host.example:443',
+];
+
+test('only an origin-form request-target is proxied; any other form is the enclave\'s to answer', () => {
+  for (const url of ['/', '/v1/models', '/v1/models?limit=2', '/v1/models?x=1#frag', '/a?next=http://other-host.example/x', '//v1/models', '/*']) {
+    assert.equal(isOriginForm(url), true, url);
+  }
+  for (const url of [...NOT_ORIGIN_FORM, '', undefined, null]) {
+    assert.equal(isOriginForm(url), false, String(url));
+  }
+  for (const url of NOT_ORIGIN_FORM) {
+    for (const method of ['GET', 'POST', 'OPTIONS', 'HEAD', 'DELETE']) {
+      assert.equal(routeDecision(method, url), 'bad-target', `${method} ${url}`);
+    }
+  }
+  // Origin-form, with a query and with a fragment, is proxied as before.
+  assert.equal(routeDecision('GET', '/v1/models?limit=2'), 'proxy');
+  assert.equal(routeDecision('GET', '/v1/models?x=1#frag'), 'proxy');
+  assert.equal(routeDecision('OPTIONS', '/v1/models'), 'proxy');
+  assert.equal(routeDecision('GET', '/a?next=http://other-host.example/x'), 'proxy');
+  // A near-miss of an enclave route keeps its 404 in whichever form it is written.
+  for (const p of NEAR_MISSES) assert.equal(routeDecision('POST', p), 'refuse', p);
+  assert.equal(routeDecision('GET', 'http://api.ppq.ai/health'), 'refuse');
+});
+
+test('a request-target that is not origin-form never reaches horse-power: the enclave answers 400 itself', async () => {
+  const hp = await fakeHp();
+  const pt = createPassthrough({ host: 'api.ppq.ai', port: hp.port, requestImpl: http.request, log: () => {} });
+  const front = await enclaveFront(pt);
+  for (const [method, path] of [
+    ['GET', 'http://other-host.example/echo'],
+    ['POST', 'https://other-host.example/echo'],
+    ['GET', 'http://user:pass@other-host.example/echo'],
+    ['GET', 'http://api.ppq.ai/echo'],
+    ['OPTIONS', '*'],
+  ]) {
+    const r = await request(front, { method, path, body: method === 'POST' ? 'x' : undefined });
+    assert.equal(r.status, 400, `${method} ${path}`);
+    assert.equal(r.headers['x-served-by'], 'enclave', `${method} ${path}`);
+    assert.deepEqual(JSON.parse(r.body), { error: { message: 'Bad request', code: 400 } });
+  }
+  assert.deepEqual(hp.seen, [], 'horse-power saw none of them');
+  // A near-miss of an enclave route written in absolute-form is still a 404.
+  const nearMiss = await request(front, { method: 'POST', path: 'http://api.ppq.ai/v1/chat/completions/', body: 'x' });
+  assert.equal(nearMiss.status, 404);
+  assert.deepEqual(hp.seen, []);
+  // Origin-form is proxied as typed, query and fragment included.
+  for (const path of ['/echo', '/echo?limit=2', '/echo?x=1#frag', '/echo?next=http://other-host.example/x']) {
+    const r = await request(front, { path });
+    assert.equal(r.status, 200, path);
+    assert.equal(JSON.parse(r.body).url, path);
+  }
+  assert.deepEqual(hp.seen.map((s) => s.url), ['/echo', '/echo?limit=2', '/echo?x=1#frag', '/echo?next=http://other-host.example/x']);
+});
+
+test('an Upgrade whose request-target is not origin-form is refused with a 400 and never reaches horse-power', async () => {
+  const hp = await fakeHp();
+  const pt = createPassthrough({ host: 'h', port: hp.port, requestImpl: http.request });
+  const front = await enclaveFront(pt);
+  for (const target of ['http://other-host.example/ws/voice', 'http://user:pass@other-host.example/ws/voice', 'ws://other-host.example/ws/voice']) {
+    const sock = net.connect(front, '127.0.0.1');
+    await once(sock, 'connect');
+    sock.write(`GET ${target} HTTP/1.1\r\nHost: api.ppq.ai\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n`);
+    let buf = '';
+    sock.on('data', (d) => (buf += d.toString('utf8')));
+    await once(sock, 'close');
+    assert.ok(buf.startsWith('HTTP/1.1 400 Bad Request\r\n'), `${target}: ${buf}`);
+    assert.ok(buf.endsWith('{"error":"Bad Request"}'), `${target}: ${buf}`);
+  }
+  assert.deepEqual(hp.seen, [], 'horse-power saw none of them');
+  assert.equal(pt.inflight(), 0);
+});
+
 test('outbound headers: hop-by-hop, connection-named, IP claims and x-ppq-client-ip* are stripped; host replaced', () => {
   const out = outboundHeaders(
     {
@@ -393,7 +487,6 @@ test('outbound headers: hop-by-hop, connection-named, IP claims and x-ppq-client
     authorization: 'Bearer k',
     'content-type': 'application/json',
     'x-request-id': 'abc',
-    trailer: 'x-usage',
     host: 'backend.example',
   });
 });
@@ -832,6 +925,66 @@ test('a body that is complete when horse-power answers is delivered whole, and i
   assert.equal(pt.inflight(), 0);
   client.destroy();
   agent.destroy();
+});
+
+test('a request Trailer header is not forwarded, whatever the method or framing', async () => {
+  const hp = await fakeHp();
+  const pt = createPassthrough({ host: 'h', port: hp.port, requestImpl: http.request });
+  const front = await enclaveFront(pt);
+  // Written on a raw socket: Node's own client refuses to send this header
+  // with an unchunked body.
+  const send = async (text) => {
+    const sock = net.connect(front, '127.0.0.1');
+    await once(sock, 'connect');
+    sock.write(text);
+    let buf = '';
+    sock.on('data', (d) => (buf += d.toString('utf8')));
+    await once(sock, 'close');
+    return buf;
+  };
+  const shapes = {
+    'no body': { framing: '', wire: '', body: '' },
+    length: { framing: 'Content-Length: 2\r\n', wire: 'hi', body: 'hi' },
+    chunked: { framing: 'Transfer-Encoding: chunked\r\n', wire: '2\r\nhi\r\n0\r\n\r\n', body: 'hi' },
+  };
+  for (const method of ['GET', 'HEAD', 'DELETE', 'OPTIONS', 'POST']) {
+    for (const [name, shape] of Object.entries(shapes)) {
+      const before = hp.seen.length;
+      const answer = await send(
+        `${method} /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\nTrailer: x-checksum\r\nX-Kept: 1\r\n${shape.framing}\r\n${shape.wire}`,
+      );
+      assert.ok(answer.startsWith('HTTP/1.1 200 OK\r\n'), `${method} ${name}: ${answer.split('\r\n')[0]}`);
+      assert.equal(hp.seen.length, before + 1, `${method} ${name}: one request upstream`);
+      const got = hp.seen[before];
+      assert.equal(got.headers.trailer, undefined, `${method} ${name}`);
+      assert.equal(got.headers['x-kept'], '1', `${method} ${name}`);
+      assert.equal(got.body.toString('utf8'), shape.body, `${method} ${name}: body intact`);
+    }
+  }
+  assert.equal(pt.inflight(), 0);
+});
+
+test('an Upgrade request with a Trailer header is forwarded without it', async () => {
+  const hp = await fakeHp();
+  const pt = createPassthrough({ host: 'h', port: hp.port, requestImpl: http.request });
+  const front = await enclaveFront(pt);
+  const sock = net.connect(front, '127.0.0.1');
+  await once(sock, 'connect');
+  sock.write('GET /ws/deny-hop HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nTrailer: x-checksum\r\n\r\n');
+  let buf = '';
+  sock.on('data', (d) => (buf += d.toString('utf8')));
+  await once(sock, 'close');
+  assert.ok(buf.startsWith('HTTP/1.1 403 Forbidden\r\n'), buf.split('\r\n\r\n')[0]);
+  assert.equal(pt.inflight(), 0);
+});
+
+test('outbound headers never carry trailer, with or without the upgrade pair', () => {
+  const inbound = { trailer: 'x-checksum', connection: 'Upgrade', upgrade: 'websocket', accept: '*/*' };
+  for (const keepUpgrade of [false, true]) {
+    const out = outboundHeaders(inbound, { host: 'h', keepUpgrade });
+    assert.equal(out.trailer, undefined);
+    assert.equal(out.accept, '*/*');
+  }
 });
 
 test('hasNoBody: only an absent or zero content-length with no transfer-encoding counts as bodiless', () => {
