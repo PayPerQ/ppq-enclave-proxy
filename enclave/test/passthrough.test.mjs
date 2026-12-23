@@ -672,9 +672,9 @@ test('a body keeps its framing on every method: horse-power reads one request, b
       const got = hp.seen[before];
       assert.equal(got.url, '/echo', `${method} ${name}`);
       assert.equal(got.body.toString('utf8'), body, `${method} ${name}: body intact`);
-      const te = got.headers['transfer-encoding'];
-      const cl = got.headers['content-length'];
-      assert.ok((te === 'chunked') !== (cl === String(body.length)), `${method} ${name}: exactly one framing header`);
+      const chunked = name === 'chunked';
+      assert.equal(got.headers['transfer-encoding'], chunked ? 'chunked' : undefined, `${method} ${name}`);
+      assert.equal(got.headers['content-length'], chunked ? undefined : String(body.length), `${method} ${name}`);
     }
   }
   assert.equal(pt.inflight(), 0);
