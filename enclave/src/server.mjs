@@ -7014,6 +7014,12 @@ async function privateRelay(req, res, finalize, ctx = {}) {
     host: '127.0.0.1',
     port,
     servername: cfg.tinfoilHost,
+    // The sealed request is sent on its own connection: opened for it, used
+    // by no other request, and closed when the response ends. The body here
+    // is the client's bytes as they arrived; every other body sent to the
+    // router is one this enclave serialised, and those calls stay on the
+    // shared keep-alive agent. Costs one TLS handshake per relay request.
+    agent: false,
     method: 'POST',
     path: '/v1/chat/completions',
     headers: relayHeaders(req.headers, { host: cfg.tinfoilHost, key, bodyLength: rawBody.length }),
