@@ -514,6 +514,14 @@ export function createPassthrough({
       path: rewritePath(req.url),
       headers: outboundHeaders(req.headers, { host, ...ipHeaders(req) }),
     };
+    // The body keeps the framing it arrived with: Node adds none of its own
+    // on GET, HEAD, DELETE or OPTIONS.
+    if (req.headers['transfer-encoding'] !== undefined) {
+      delete outbound.headers['content-length'];
+      outbound.headers['transfer-encoding'] = 'chunked';
+    } else if (req.headers['content-length'] !== undefined) {
+      outbound.headers['content-length'] = req.headers['content-length'];
+    }
     const attempt = () => {
       attempts += 1;
       // A retry goes on a fresh connection, never on another pooled socket
