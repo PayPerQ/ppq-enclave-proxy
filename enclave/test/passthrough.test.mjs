@@ -393,7 +393,6 @@ test('outbound headers: hop-by-hop, connection-named, IP claims and x-ppq-client
     authorization: 'Bearer k',
     'content-type': 'application/json',
     'x-request-id': 'abc',
-    trailer: 'x-usage',
     host: 'backend.example',
   });
 });
@@ -678,6 +677,66 @@ test('a body keeps its framing on every method: horse-power reads one request, b
     }
   }
   assert.equal(pt.inflight(), 0);
+});
+
+test('a request Trailer header is not forwarded, whatever the method or framing', async () => {
+  const hp = await fakeHp();
+  const pt = createPassthrough({ host: 'h', port: hp.port, requestImpl: http.request });
+  const front = await enclaveFront(pt);
+  // Written on a raw socket: Node's own client refuses to send this header
+  // with an unchunked body.
+  const send = async (text) => {
+    const sock = net.connect(front, '127.0.0.1');
+    await once(sock, 'connect');
+    sock.write(text);
+    let buf = '';
+    sock.on('data', (d) => (buf += d.toString('utf8')));
+    await once(sock, 'close');
+    return buf;
+  };
+  const shapes = {
+    'no body': { framing: '', wire: '', body: '' },
+    length: { framing: 'Content-Length: 2\r\n', wire: 'hi', body: 'hi' },
+    chunked: { framing: 'Transfer-Encoding: chunked\r\n', wire: '2\r\nhi\r\n0\r\n\r\n', body: 'hi' },
+  };
+  for (const method of ['GET', 'HEAD', 'DELETE', 'OPTIONS', 'POST']) {
+    for (const [name, shape] of Object.entries(shapes)) {
+      const before = hp.seen.length;
+      const answer = await send(
+        `${method} /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\nTrailer: x-checksum\r\nX-Kept: 1\r\n${shape.framing}\r\n${shape.wire}`,
+      );
+      assert.ok(answer.startsWith('HTTP/1.1 200 OK\r\n'), `${method} ${name}: ${answer.split('\r\n')[0]}`);
+      assert.equal(hp.seen.length, before + 1, `${method} ${name}: one request upstream`);
+      const got = hp.seen[before];
+      assert.equal(got.headers.trailer, undefined, `${method} ${name}`);
+      assert.equal(got.headers['x-kept'], '1', `${method} ${name}`);
+      assert.equal(got.body.toString('utf8'), shape.body, `${method} ${name}: body intact`);
+    }
+  }
+  assert.equal(pt.inflight(), 0);
+});
+
+test('an Upgrade request with a Trailer header is forwarded without it', async () => {
+  const hp = await fakeHp();
+  const pt = createPassthrough({ host: 'h', port: hp.port, requestImpl: http.request });
+  const front = await enclaveFront(pt);
+  const sock = net.connect(front, '127.0.0.1');
+  await once(sock, 'connect');
+  sock.write('GET /ws/deny-hop HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nTrailer: x-checksum\r\n\r\n');
+  let buf = '';
+  sock.on('data', (d) => (buf += d.toString('utf8')));
+  await once(sock, 'close');
+  assert.ok(buf.startsWith('HTTP/1.1 403 Forbidden\r\n'), buf.split('\r\n\r\n')[0]);
+  assert.equal(pt.inflight(), 0);
+});
+
+test('outbound headers never carry trailer, with or without the upgrade pair', () => {
+  const inbound = { trailer: 'x-checksum', connection: 'Upgrade', upgrade: 'websocket', accept: '*/*' };
+  for (const keepUpgrade of [false, true]) {
+    const out = outboundHeaders(inbound, { host: 'h', keepUpgrade });
+    assert.equal(out.trailer, undefined);
+    assert.equal(out.accept, '*/*');
+  }
 });
 
 test('hasNoBody: only an absent or zero content-length with no transfer-encoding counts as bodiless', () => {
