@@ -6,6 +6,7 @@ import { createHmac } from 'node:crypto';
 import { once } from 'node:events';
 import { EventEmitter } from 'node:events';
 import {
+  canAnnounceTrailers,
   canonicalPath,
   createPassthrough,
   enclaveClientIpMac,
@@ -672,6 +673,76 @@ test('trailers survive the hop', async () => {
   assert.equal(r.headers.trailer, 'x-usage');
   assert.equal(r.body, 'body');
   assert.equal(r.trailers['x-usage'], 'prompt=1');
+});
+
+/** Send raw bytes, resolve with everything received once `until` matches or the socket closes. */
+function rawRequest(port, text, until = /\r\n\r\n/) {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect(port, '127.0.0.1', () => socket.write(text));
+    let got = '';
+    const timer = setTimeout(() => {
+      socket.destroy();
+      reject(new Error(`no answer: ${JSON.stringify(got)}`));
+    }, 3000);
+    const done = () => {
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(got);
+    };
+    socket.on('data', (d) => {
+      got += d.toString('latin1');
+      if (until.test(got)) done();
+    });
+    socket.on('error', reject);
+    socket.on('close', done);
+  });
+}
+
+test('a response announces trailers only to a client that can receive them', async () => {
+  const hp = await fakeHp();
+  const pt = createPassthrough({ host: 'h', port: hp.port, requestImpl: http.request });
+  const front = await enclaveFront(pt);
+  // Every version Node's parser accepts on the request line besides 1.1.
+  for (const version of ['0.9', '1.0', '2.0']) {
+    // Read to the close: nothing may follow the body.
+    const got = await rawRequest(front, `GET /trailers HTTP/${version}\r\nHost: x\r\n\r\n`, /$^/);
+    assert.match(got, /^HTTP\/1\.1 200 /, version);
+    assert.doesNotMatch(got, /trailer:/i, version);
+    assert.match(got, /\r\n\r\nbody$/, version);
+  }
+  assert.equal(pt.inflight(), 0);
+});
+
+test('a `Trailer` from horse-power on an answer that cannot carry one is dropped, not relayed', async () => {
+  // Raw, because Node's own server refuses to send these shapes.
+  const answers = {
+    HEAD: 'HTTP/1.1 200 OK\r\nTrailer: x-usage\r\nTransfer-Encoding: chunked\r\n\r\n',
+    GET: 'HTTP/1.1 200 OK\r\nTrailer: x-usage\r\nContent-Length: 4\r\n\r\nbody',
+    DELETE: 'HTTP/1.1 204 No Content\r\nTrailer: x-usage\r\n\r\n',
+  };
+  const port = await listen(
+    net.createServer((s) => {
+      s.on('error', () => {});
+      s.on('data', (d) => s.end(answers[d.toString('latin1').split(' ')[0]]));
+    }),
+  );
+  const pt = createPassthrough({ host: 'h', port, requestImpl: http.request });
+  const front = await enclaveFront(pt);
+  for (const [method, answer] of Object.entries(answers)) {
+    const got = await rawRequest(front, `${method} /x HTTP/1.1\r\nHost: x\r\n\r\n`);
+    assert.equal(got.split('\r\n')[0], answer.split('\r\n')[0], method);
+    assert.doesNotMatch(got, /trailer:/i, method);
+  }
+  await waitFor(() => pt.inflight() === 0, 'the slots to be released');
+});
+
+test('canAnnounceTrailers: HTTP/1.1, a response with a body, no declared length', () => {
+  const req = (over) => ({ method: 'GET', httpVersion: '1.1', ...over });
+  assert.equal(canAnnounceTrailers(req(), 200), true);
+  for (const httpVersion of ['0.9', '1.0', '2.0']) assert.equal(canAnnounceTrailers(req({ httpVersion }), 200), false, httpVersion);
+  assert.equal(canAnnounceTrailers(req({ method: 'HEAD' }), 200), false);
+  for (const status of [101, 204, 304]) assert.equal(canAnnounceTrailers(req(), status), false, String(status));
+  assert.equal(canAnnounceTrailers(req(), 200, { 'content-length': '4' }), false);
 });
 
 test('a large body streams through byte-exact', async () => {

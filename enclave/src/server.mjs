@@ -183,7 +183,7 @@ import { VertexTokenMinter } from './vertexAuth.mjs';
 import { resolveHpkeIdentity } from './hpkeIdentity.mjs';
 import { EhbpRecipient } from './ehbp-server.mjs';
 import { MSG, isMessage, workerCount } from './clusterProto.mjs';
-import { createPassthrough, enclaveClientIpMac, outboundHeaders, routeDecision } from './passthrough.mjs';
+import { canAnnounceTrailers, createPassthrough, enclaveClientIpMac, outboundHeaders, routeDecision } from './passthrough.mjs';
 import { acceptUpgrade, refusalResponse, wsConnect } from './wsFrames.mjs';
 import {
   TRANSCRIBE_PATH,
@@ -7079,6 +7079,7 @@ async function privateRelay(req, res, finalize, ctx = {}) {
   }
 
   const { headers: respHeaders, streaming } = relayResponseHeaders(upRes);
+  if (!canAnnounceTrailers(req, statusCode)) delete respHeaders.Trailer;
   traceRec.setStreaming(streaming);
   res.writeHead(statusCode, respHeaders);
   counters.streamOpened();
