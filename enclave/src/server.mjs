@@ -192,7 +192,7 @@ import {
   createTranscriptionSession,
   deepgramListenPath,
   tinfoilRealtimePath,
-  transcribeUpgradeDecision,
+  upgradeDecision,
 } from './transcribe.mjs';
 import { authorizeHeaders } from './authorizeHeaders.mjs';
 import { hasTitleIntent, rebuildTitlePayload } from './titleRequest.mjs';
@@ -1153,10 +1153,16 @@ function serveTranscription(req, socket, head) {
  * Every Upgrade on the api port. `/ws/transcribe` is served here when the
  * route is on, a near-miss spelling of it is refused (horse-power's router
  * would serve it, audio in the clear), and anything else is horse-power's.
+ *
+ * Node hands a request that carries upgrade headers to this handler instead
+ * of requestRouter, whatever its method, so the route decision requestRouter
+ * makes is made here as well (`upgradeDecision`): a target that is one of the
+ * enclave's own routes, or a near-miss spelling of one, is answered 404 here,
+ * content-free, and never forwarded.
  */
 function handleUpgrade(req, socket, head) {
   if (!socket.viaProxyProtocol) return socket.destroy();
-  const decision = transcribeUpgradeDecision(req.url, TRANSCRIBE_IN_ENCLAVE);
+  const decision = upgradeDecision(req.method, req.url, TRANSCRIBE_IN_ENCLAVE);
   if (decision === 'serve') return serveTranscription(req, socket, head);
   if (decision === 'refuse') {
     if (socket.writable) socket.end(refusalResponse(404, 'Not Found'));

@@ -366,6 +366,28 @@ function connectionNominated(headers) {
 }
 
 /**
+ * Request fields that describe a body. A handshake is sent without one, so
+ * neither the passthrough handshake (`handshakeHeaders`) nor the transcription
+ * control handshake (`controlHeaders`, transcribe.mjs) repeats the client's.
+ */
+export const BODY_FIELDS = Object.freeze(['content-length', 'expect', 'trailer']);
+
+/**
+ * Headers for the handshake `upgrade` forwards: `outboundHeaders` with the
+ * client's `Upgrade` kept, minus the body fields, and with a `Connection` the
+ * proxy writes itself in place of the client's value. `Upgrade` and every
+ * `Sec-WebSocket-*` field pass as the client sent them, so horse-power
+ * completes the same handshake the client started. Applied here and not in
+ * `outboundHeaders`, which `handle` and the control session read unchanged.
+ */
+export function handshakeHeaders(inbound, opts = {}) {
+  const out = outboundHeaders(inbound, { ...opts, keepUpgrade: true });
+  for (const name of BODY_FIELDS) delete out[name];
+  out.connection = 'Upgrade';
+  return out;
+}
+
+/**
  * Response headers back to the client: verbatim minus the hop-by-hop set and
  * minus any field the upstream's own `Connection` header nominated. `trailer`
  * stays: the ordinary path relays the trailers it announces.
@@ -588,7 +610,8 @@ export function createPassthrough({
    * WebSocket (or any Upgrade): forward the handshake, then splice the two
    * sockets. `head` is whatever the client sent optimistically after its
    * handshake; it belongs on the upstream socket AFTER the 101, not in the
-   * request body.
+   * request body. The handshake itself is sent without a body, so it carries
+   * no body fields, and its `Connection` is the proxy's own (`handshakeHeaders`).
    */
   function upgrade(req, socket, head) {
     // Same cap as ordinary requests: an upgrade holds one upstream socket for
@@ -617,7 +640,7 @@ export function createPassthrough({
       servername,
       method: req.method,
       path: rewritePath(req.url),
-      headers: outboundHeaders(req.headers, { host, keepUpgrade: true, ...ipHeaders(req) }),
+      headers: handshakeHeaders(req.headers, { host, ...ipHeaders(req) }),
       agent: false,
     });
     up.setTimeout(connectTimeoutMs, () => up.destroy(new Error('connect timeout')));
