@@ -542,6 +542,17 @@ export function createPassthrough({
           const t = upRes.trailers;
           if (t && Object.keys(t).length) res.addTrailers(t);
           res.end();
+          // horse-power has answered in full. If the request has not been
+          // sent to it in full by now, it is not completed: Node's agent
+          // takes a socket back only from a finished request, so the
+          // upstream request is released here and its socket is closed, never
+          // pooled. What is left of the client's body is read and dropped,
+          // so the inbound connection stays in step for its next request.
+          if (!up.writableFinished) {
+            req.unpipe(up);
+            up.destroy();
+            req.resume();
+          }
           finish();
         });
         upRes.on('error', () => {
