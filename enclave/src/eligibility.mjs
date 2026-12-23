@@ -1049,9 +1049,11 @@ function isProviderList(v) {
  *    enforced. This member was absorbed by hp since 2026-09-28 but not here,
  *    so every such request through the enclave still bailed (hp #1139).
  *  - `order: [...]` whose FIRST entry names the row's provider, and
- *    `only: [...]` whose EVERY entry does (hp #1139 phase 3): the caller asked
- *    OpenRouter for this provider first, or for nothing but it, and the direct
- *    row IS that provider, judged on the NARROW pin table
+ *    `only: [...]` with AN entry that does (hp #1139 phase 3, hp #1740): the
+ *    caller asked OpenRouter for this provider first, or for a set of
+ *    providers this one belongs to (an allow-list: OpenRouter may serve from
+ *    any member), and the direct row IS that provider, judged on the NARROW
+ *    pin table
  *    (OPENROUTER_PROVIDER_PIN_REFS: a Foundry row counts as Fireworks, never
  *    as `azure`). `allow_fallbacks` (boolean) is absorbed only
  *    beside one of them: on the direct path a failed attempt moves to the next
@@ -1133,7 +1135,7 @@ export function unabsorbableProviderMember(p, row) {
   // it names, as long as it is a list. Elsewhere its first entry must name
   // the row's provider, as before.
   if ('order' in p && (!isProviderList(p.order) || p.order.length === 0 || (!singleRoute && !pinsRow(p.order[0])))) return 'order';
-  if ('only' in p && (!isProviderList(p.only) || p.only.length === 0 || !p.only.every(pinsRow))) return 'only';
+  if ('only' in p && (!isProviderList(p.only) || p.only.length === 0 || !p.only.some(pinsRow))) return 'only';
   return undefined;
 }
 

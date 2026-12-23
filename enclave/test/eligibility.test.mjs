@@ -980,9 +980,11 @@ test('provider.order / provider.only naming the row provider are absorbed (hp #1
   assert.deepEqual(evalE(p({ order: ['Fireworks', 'together'] })), { eligible: true });
   assert.deepEqual(evalE(p({ order: ['fireworks'], allow_fallbacks: false })), { eligible: true });
   assert.deepEqual(evalE(p({ order: ['fireworks/fast'], allow_fallbacks: true })), { eligible: true });
-  // only: every permitted provider is this one.
+  // only: this provider is on the allow-list (alone or among others, hp #1740).
   assert.deepEqual(evalE(p({ only: ['fireworks'] })), { eligible: true });
   assert.deepEqual(evalE(p({ only: ['fireworks'], zdr: true })), { eligible: true });
+  assert.deepEqual(evalE(p({ only: ['fireworks', 'together'] })), { eligible: true });
+  assert.deepEqual(evalE(p({ only: ['together', 'Fireworks'] })), { eligible: true });
   // A Foundry row is Fireworks' stack: a Fireworks pin is served by it.
   const foundry = row({ provider: 'foundry', upstreamModelId: 'FW-Kimi-K3' });
   assert.deepEqual(evalE(p({ order: ['fireworks'] }), { row: foundry }), { eligible: true });
@@ -991,11 +993,12 @@ test('provider.order / provider.only naming the row provider are absorbed (hp #1
   const pinned = p({ order: ['fireworks'], allow_fallbacks: false });
   assert.equal('provider' in projectAllowedFields(pinned, row()), false);
   assert.deepEqual(pinned.provider, { order: ['fireworks'], allow_fallbacks: false });
-  // Still bail: another provider first / among the only set, empty lists,
+  // Still bail: another provider first, an only set without this one, empty lists,
   // allow_fallbacks on its own, sort or any other directive alongside.
   for (const [label, provider] of [
     ['order naming another provider first', { order: ['together', 'fireworks'] }],
-    ['only including another provider', { only: ['fireworks', 'together'] }],
+    ['only naming other providers', { only: ['together', 'deepinfra'] }],
+    ['only including this provider, order naming another first', { only: ['fireworks', 'together'], order: ['together', 'fireworks'] }],
     ['empty order', { order: [] }],
     ['empty only', { only: [] }],
     ['non-string order entry', { order: [1] }],
@@ -1020,6 +1023,13 @@ test('provider.order / provider.only naming the row provider are absorbed (hp #1
   assert.equal(evalE(p({ order: ['google'] }), { row: vertex }).eligible, false);
   assert.deepEqual(evalE(p({ order: ['google-vertex'] }), { row: vertex }), { eligible: true });
   assert.equal(evalE(p({ ignore: ['google'] }), { row: vertex }).eligible, false);
+  // An Anthropic-or-Vertex allow-list: the respan (Anthropic first-party) and
+  // anthropic rows are on it, a bedrock row is not (hp #1740).
+  const claudePin = { only: ['anthropic', 'google-vertex'], order: ['anthropic', 'google-vertex'], allow_fallbacks: true };
+  for (const name of ['respan', 'anthropic']) {
+    assert.deepEqual(evalE(p(claudePin), { row: row({ provider: name }) }), { eligible: true }, name);
+  }
+  assert.equal(evalE(p(claudePin), { row: row({ provider: 'bedrock' }) }).eligible, false);
   // A pin on a row of another provider bails (OpenRouter enforces it).
   assert.equal(evalE(p({ order: ['fireworks'] }), { row: row({ provider: 'anthropic' }) }).eligible, false);
   assert.equal(evalE(p({ only: ['anthropic'] })).eligible, false);
