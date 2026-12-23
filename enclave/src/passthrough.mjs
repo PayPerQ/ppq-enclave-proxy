@@ -325,7 +325,7 @@ const CLIENT_IP_HEADERS = new Set([
 
 /**
  * Headers to send upstream: everything inbound minus hop-by-hop, minus
- * connection-named, minus IP claims, minus `host` (replaced), plus the MAC'd
+ * connection-named, minus IP claims, minus `trailer`, minus `host` (replaced), plus the MAC'd
  * client address when the enclave knows it. `keepUpgrade` retains
  * `connection`/`upgrade` for a WebSocket handshake, where they are the point.
  */
@@ -341,6 +341,9 @@ export function outboundHeaders(inbound, { host, clientIp, mac, keepUpgrade = fa
     // A PII redaction count is never the client's to state (an older hp
     // billed on it): dropped on every passed-through request.
     if (key.startsWith('x-ppq-pii-calls')) continue;
+    // Request trailers are not relayed, so none are announced. (The response
+    // direction keeps `trailer`: see responseHeaders.)
+    if (key === 'trailer') continue;
     if (HOP_BY_HOP.has(key)) {
       if (!(keepUpgrade && (key === 'connection' || key === 'upgrade'))) continue;
     } else if (named.includes(key)) {
