@@ -36,15 +36,19 @@ import {
 const FLASH = 'abliterated-model-large-flash';
 const FLASH_V2 = 'abliterated-model-large-flash-v2';
 const V2 = 'abliterated-model-large-v2';
-// All four are published under the lab's namespace. Venice also hosts three.
+const ARLEN = 'arlen-1';
+// All five are published under the lab's namespace. Venice also hosts four.
 const M = `abliteration/${FLASH}`;
 const M_FLASH_V2 = `abliteration/${FLASH_V2}`;
 const M_V2 = `abliteration/${V2}`;
-// The ids those three were FIRST published under: hp still accepts them as
-// aliases, so a client may still send one.
+const M_ARLEN = `abliteration/${ARLEN}`;
+// The ids those four were FIRST published under: hp still accepts them as
+// aliases, so a client may still send one. Venice lists arlen-1 under the
+// lab's own id, so its old id has no `abliteration-` prefix.
 const LEGACY = `venice/abliteration-${FLASH}`;
 const LEGACY_FLASH_V2 = `venice/abliteration-${FLASH_V2}`;
 const LEGACY_V2 = `venice/abliteration-${V2}`;
+const LEGACY_ARLEN = `venice/${ARLEN}`;
 // The one Venice never hosted: a single upstream.
 const OWN = 'abliteration/abliterated-model';
 
@@ -114,11 +118,15 @@ test('a sampling value outside the model range is refused, naming the field', ()
   assert.equal(build({ top_p: 0.01 }, v2).skip, undefined);
   assert.equal(build({ top_p: 0.001 }).skip, undefined);
   // Every seeded model has limits, and an unknown wire id is not judged.
-  assert.deepEqual(Object.keys(ABLITERATION_SAMPLING_LIMITS).sort(), ['abliterated-model', FLASH, FLASH_V2, V2]);
+  assert.deepEqual(Object.keys(ABLITERATION_SAMPLING_LIMITS).sort(), ['abliterated-model', FLASH, FLASH_V2, V2, ARLEN]);
   const flashV2 = candidate({ upstream_model: FLASH_V2, or_slug: M_FLASH_V2 });
   assert.deepEqual(build({ temperature: 2.1 }, flashV2), { skip: 'unmappable_field', offendingField: 'temperature' });
   assert.deepEqual(build({ top_p: 0 }, flashV2), { skip: 'unmappable_field', offendingField: 'top_p' });
   assert.equal(build({ temperature: 2, top_p: 0.001 }, flashV2).skip, undefined);
+  const arlen = candidate({ upstream_model: ARLEN, or_slug: M_ARLEN });
+  assert.deepEqual(build({ temperature: 2.1 }, arlen), { skip: 'unmappable_field', offendingField: 'temperature' });
+  assert.deepEqual(build({ top_p: 0 }, arlen), { skip: 'unmappable_field', offendingField: 'top_p' });
+  assert.equal(build({ temperature: 2, top_p: 0.001 }, arlen).skip, undefined);
   assert.equal(build({ temperature: 9 }, candidate({ upstream_model: '__proto__' })).skip, undefined);
 });
 
@@ -213,8 +221,8 @@ test('web search is asked for in the provider\'s own form, never as a tool or a 
   assert.equal(build({ tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 2 }] }).skip, 'web_search_requires_openrouter');
 });
 
-test('family bindings: the three models Venice hosts reach Abliteration AI or Venice, under either id', () => {
-  for (const id of [M, M_FLASH_V2, M_V2, LEGACY, LEGACY_FLASH_V2, LEGACY_V2]) {
+test('family bindings: the four models Venice hosts reach Abliteration AI or Venice, under either id', () => {
+  for (const id of [M, M_FLASH_V2, M_V2, M_ARLEN, LEGACY, LEGACY_FLASH_V2, LEGACY_V2, LEGACY_ARLEN]) {
     assert.equal(checkBinding(id, 'api.abliteration.ai').allowed, true, id);
     assert.equal(checkBinding(id, 'api.venice.ai').allowed, true, id);
     assert.equal(checkBinding(id, 'api.fireworks.ai').allowed, false, id);
@@ -232,22 +240,23 @@ test('family bindings: the three models Venice hosts reach Abliteration AI or Ve
   assert.equal(checkBinding('~Abliteration/x', 'api.fireworks.ai').allowed, false);
   // Exact ids, not prefixes: an id that merely STARTS like a widened one
   // keeps its family's single host.
-  for (const near of [`${LEGACY}-other`, `${LEGACY_V2}x`, 'venice/abliteration-abliterated-model-large-other', `${LEGACY}:nitro`]) {
+  for (const near of [`${LEGACY}-other`, `${LEGACY_V2}x`, 'venice/abliteration-abliterated-model-large-other', `${LEGACY}:nitro`, `${LEGACY_ARLEN}0`, 'venice/arlen-2', 'venice/arlen']) {
     assert.equal(checkBinding(near, 'api.abliteration.ai').allowed, false, near);
     assert.equal(checkBinding(near, 'api.venice.ai').allowed, true, near);
   }
-  for (const near of [`${M}-other`, `${M_V2}x`, 'abliteration/abliterated-model-large-other', `${M}:nitro`]) {
+  for (const near of [`${M}-other`, `${M_V2}x`, 'abliteration/abliterated-model-large-other', `${M}:nitro`, `${M_ARLEN}0`, 'abliteration/arlen-2', 'abliteration/arlen']) {
     assert.equal(checkBinding(near, 'api.venice.ai').allowed, false, near);
     assert.equal(checkBinding(near, 'api.abliteration.ai').allowed, true, near);
   }
-  // The two tables that widen those ids name the same six, and nothing else.
-  assert.deepEqual(Object.keys(MODEL_BINDINGS).sort(), [M, M_FLASH_V2, M_V2, LEGACY, LEGACY_FLASH_V2, LEGACY_V2].sort());
+  // The two tables that widen those ids name the same eight, and nothing else.
+  assert.deepEqual(Object.keys(MODEL_BINDINGS).sort(), [M, M_FLASH_V2, M_V2, M_ARLEN, LEGACY, LEGACY_FLASH_V2, LEGACY_V2, LEGACY_ARLEN].sort());
   assert.deepEqual(Object.keys(DIRECT_ONLY_MODELS).sort(), Object.keys(MODEL_BINDINGS).sort());
   // A stale client sends the old id and hp resolves it to the new one: both
   // are judged, and both permit either upstream.
   for (const host of ['api.abliteration.ai', 'api.venice.ai']) {
     assert.equal(checkBindings([LEGACY, M], host).allowed, true, host);
     assert.equal(checkBindings([LEGACY_FLASH_V2, M_FLASH_V2], host).allowed, true, host);
+    assert.equal(checkBindings([LEGACY_ARLEN, M_ARLEN], host).allowed, true, host);
   }
   // hp cannot resolve the client's id away from the family.
   assert.equal(checkBindings([M, 'vendor/x'], 'api.fireworks.ai').allowed, false);
@@ -264,8 +273,8 @@ test('the provider is bound to its one host, key and dialect', () => {
   assert.equal(checkProviderBinding({ provider: 'fireworks', host: 'api.fireworks.ai', key_ref: 'abliteration' }).reason, 'provider_key_mismatch');
 });
 
-test('direct-only: the three models Venice hosts have two upstreams in order under either id, every other id one', () => {
-  for (const id of [M, M_FLASH_V2, M_V2, LEGACY, LEGACY_FLASH_V2, LEGACY_V2, `~${M}`, M.toUpperCase(), LEGACY.toUpperCase()]) {
+test('direct-only: the four models Venice hosts have two upstreams in order under either id, every other id one', () => {
+  for (const id of [M, M_FLASH_V2, M_V2, M_ARLEN, LEGACY, LEGACY_FLASH_V2, LEGACY_V2, LEGACY_ARLEN, `~${M}`, M.toUpperCase(), LEGACY.toUpperCase()]) {
     assert.equal(isDirectOnlyModel(id), true, id);
     assert.deepEqual(directOnlyProviders(directOnlyNamespaceFor(id)), ['abliteration', 'venice'], id);
   }
@@ -278,10 +287,10 @@ test('direct-only: the three models Venice hosts have two upstreams in order und
   assert.deepEqual(directOnlyProviders(directOnlyNamespaceFor(OWN)), ['abliteration']);
   assert.deepEqual(directOnlyProviders(directOnlyFor(OWN, { provider: 'venice' })), ['abliteration']);
   // Exact ids, not prefixes.
-  for (const near of [`${LEGACY}-other`, `${LEGACY_V2}x`, `${LEGACY}:nitro`]) {
+  for (const near of [`${LEGACY}-other`, `${LEGACY_V2}x`, `${LEGACY}:nitro`, `${LEGACY_ARLEN}0`, 'venice/arlen-2']) {
     assert.deepEqual(directOnlyProviders(directOnlyNamespaceFor(near)), ['venice'], near);
   }
-  for (const near of [`${M}-other`, `${M_V2}x`, `${M}:nitro`]) {
+  for (const near of [`${M}-other`, `${M_V2}x`, `${M}:nitro`, `${M_ARLEN}0`, 'abliteration/arlen-2']) {
     assert.deepEqual(directOnlyProviders(directOnlyNamespaceFor(near)), ['abliteration'], near);
   }
   // A tier hp declared has its one provider; nothing has none.
@@ -446,6 +455,7 @@ test('Venice passes these models on, so the model rules apply on its route too',
     [`abliteration-${FLASH}`]: FLASH,
     [`abliteration-${FLASH_V2}`]: FLASH_V2,
     [`abliteration-${V2}`]: V2,
+    [ARLEN]: ARLEN,
   });
   const refused = (field) => ({ skip: 'unmappable_field', offendingField: field });
   // Fields the model rejects.
@@ -457,6 +467,12 @@ test('Venice passes these models on, so the model rules apply on its route too',
   assert.equal(veniceBuild({ temperature: 1 }, v2).skip, undefined);
   assert.equal(veniceBuild({ temperature: 1.5 }).skip, undefined);
   assert.deepEqual(veniceBuild({ top_p: 0 }), refused('top_p'));
+  // arlen-1 is `arlen-1` on Venice too, and is judged the same way there.
+  const arlenOnVenice = veniceCandidate({ upstream_model: ARLEN, or_slug: M_ARLEN });
+  assert.deepEqual(veniceBuild({ min_p: 0.05 }, arlenOnVenice), refused('min_p'));
+  assert.deepEqual(veniceBuild({ temperature: 2.1 }, arlenOnVenice), refused('temperature'));
+  assert.deepEqual(veniceBuild({ top_p: 0 }, arlenOnVenice), refused('top_p'));
+  assert.equal(JSON.parse(veniceBuild({ temperature: 2 }, arlenOnVenice).bodyStr).model, ARLEN);
   // A tool_choice that demands a call with no tools.
   assert.deepEqual(veniceBuild({ tool_choice: 'required' }), refused('tool_choice'));
   // The request-wide image cap: 3 + 3 passes Venice's per-message 4 and is
@@ -499,6 +515,8 @@ test('every other Venice model is untouched by those rules', () => {
   // A near-miss id is not one of the two.
   const near = veniceCandidate({ upstream_model: `abliteration-${FLASH}-x` });
   assert.equal(JSON.parse(veniceBuild({ min_p: 0.05 }, near).bodyStr).min_p, 0.05);
+  const nearArlen = veniceCandidate({ upstream_model: 'arlen-10', or_slug: 'venice/arlen-10' });
+  assert.equal(JSON.parse(veniceBuild({ min_p: 0.05 }, nearArlen).bodyStr).min_p, 0.05);
 });
 
 test('why a refusal was given, for the error report: a closed token, and the field name when one was named', () => {

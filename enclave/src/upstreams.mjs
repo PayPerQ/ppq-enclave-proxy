@@ -509,6 +509,8 @@ export const ABLITERATION_SAMPLING_LIMITS = Object.freeze({
   'abliterated-model-large-flash': Object.freeze({ temperatureMax: 2, topPMin: 0, topPMinExclusive: true }),
   'abliterated-model-large-flash-v2': Object.freeze({ temperatureMax: 2, topPMin: 0, topPMinExclusive: true }),
   'abliterated-model-large-v2': Object.freeze({ temperatureMax: 1, topPMin: 0.01, topPMinExclusive: false }),
+  // Probed 2026-12-23: temperature 2.1 and top_p 0 answer 400, on both routes.
+  'arlen-1': Object.freeze({ temperatureMax: 2, topPMin: 0, topPMinExclusive: true }),
 });
 
 /**
@@ -683,12 +685,14 @@ export function abliterationRequestRules(body, modelId) {
  * Venice's ids for the Abliteration AI models it hosts, with Abliteration
  * AI's own id for each. A request for one of these is subject to
  * abliterationRequestRules on the Venice route as well. Exact ids. Mirror of
- * hp abliterationAdapter.ts VENICE_HOSTED_ABLITERATION_MODELS.
+ * hp abliterationAdapter.ts VENICE_HOSTED_ABLITERATION_MODELS. Venice lists
+ * arlen-1 under the lab's own id, with no `abliteration-` prefix.
  */
 export const VENICE_HOSTED_ABLITERATION_MODELS = Object.freeze({
   'abliteration-abliterated-model-large-flash': 'abliterated-model-large-flash',
   'abliteration-abliterated-model-large-flash-v2': 'abliterated-model-large-flash-v2',
   'abliteration-abliterated-model-large-v2': 'abliterated-model-large-v2',
+  'arlen-1': 'arlen-1',
 });
 
 /**
