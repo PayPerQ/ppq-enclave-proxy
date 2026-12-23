@@ -61,7 +61,7 @@ before(async () => {
   const hp = { upgrades: [], sessions: [], mode: 'metered' };
   const hpServer = https.createServer(creds, (req, res) => { res.writeHead(404); res.end(); });
   hpServer.on('upgrade', (req, socket, head) => {
-    hp.upgrades.push({ url: req.url, headers: req.headers });
+    hp.upgrades.push({ method: req.method, url: req.url, headers: req.headers });
     const conn = acceptUpgrade(req, socket, head);
     if (!conn) return;
     const session = { messages: [], binary: 0, closed: false, conn };
@@ -440,4 +440,81 @@ test('an Upgrade that does not arrive through the api port is dropped', { skip: 
   const before = env.hp.upgrades.length;
   await assert.rejects(wsConnect({ port: env.inboundPort, servername: 'localhost', path: '/ws/transcribe', tlsOptions: { rejectUnauthorized: false } }));
   assert.equal(env.hp.upgrades.length, before);
+});
+
+// ─── every other Upgrade on the api port ────────────────────────────────────
+
+/** One raw request over TLS on the api port; resolves with the whole answer once the server closes. */
+async function apiExchange(text) {
+  const raw = await apiSocket();
+  const sock = tls.connect({ socket: raw, servername: 'localhost', rejectUnauthorized: false, ALPNProtocols: ['http/1.1'] });
+  let buf = '';
+  sock.on('data', (d) => { buf += d.toString('utf8'); });
+  const closed = new Promise((resolve) => { sock.on('close', resolve); sock.on('error', resolve); });
+  sock.on('secureConnect', () => sock.write(text));
+  await Promise.race([closed, sleep(5_000)]);
+  sock.destroy();
+  return buf;
+}
+
+const UPGRADE_HEADERS = 'Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n';
+
+test('an Upgrade whose target is one of the enclave\'s own routes, or a near-miss spelling of one, is answered 404 in the enclave and never reaches horse-power', { skip: SKIP }, async () => {
+  const before = env.hp.upgrades.length;
+  const body = '{"model":"m","messages":[]}';
+  for (const [method, target] of [
+    ['POST', '/v1/chat/completions'],
+    ['POST', '/v1/messages'],
+    ['GET', '/health'],
+    ['POST', '/V1/chat/completions'],
+    ['POST', '/v1/chat/completions/'],
+    ['GET', '//v1/chat/completions'],
+  ]) {
+    const framing = method === 'POST' ? `Content-Type: application/json\r\nContent-Length: ${body.length}\r\n` : '';
+    const answer = await apiExchange(`${method} ${target} HTTP/1.1\r\nHost: localhost\r\n${UPGRADE_HEADERS}${framing}\r\n${method === 'POST' ? body : ''}`);
+    assert.ok(answer.startsWith('HTTP/1.1 404 Not Found\r\n'), `${method} ${target}: ${answer}`);
+    assert.ok(answer.endsWith('{"error":"Not Found"}'), `${method} ${target}: ${answer}`);
+  }
+  assert.equal(env.hp.upgrades.length, before);
+});
+
+test('an Upgrade to a horse-power route is still proxied end to end, on a handshake without body fields', { skip: SKIP }, async () => {
+  const { hp } = env;
+  const before = hp.upgrades.length;
+  const client = await connectClient('/ws/voice?model=x', { 'x-ppq-client': 'web', 'content-length': '5', expect: '100-continue', trailer: 'x-usage' });
+  // A real WebSocket through the proxy: horse-power completed the client's own handshake, and frames flow both ways.
+  client.send({ type: 'auth', api_key: 'sk-voice-test', provider: 'deepgram' });
+  assert.equal((await client.waitForType('auth_result')).success, true);
+  assert.equal(hp.upgrades.length, before + 1);
+  const up = hp.upgrades.at(-1);
+  assert.deepEqual([up.method, up.url], ['GET', '/ws/voice?model=x']);
+  assert.equal(up.headers.connection, 'Upgrade');
+  assert.equal(up.headers.upgrade, 'websocket');
+  assert.equal(up.headers['sec-websocket-version'], '13');
+  assert.match(up.headers['sec-websocket-key'], /^[A-Za-z0-9+/]{22}==$/);
+  assert.equal(up.headers['x-ppq-client'], 'web');
+  assert.equal(up.headers['x-ppq-client-ip'], CLIENT_IP);
+  // Not the enclave's control session: the pair that marks one is absent.
+  assert.equal(up.headers['x-ppq-enclave-metered'], undefined);
+  for (const name of ['content-length', 'expect', 'trailer', 'transfer-encoding']) assert.equal(up.headers[name], undefined, name);
+  const session = hp.sessions.at(-1);
+  assert.equal(session.messages[0].api_key, 'sk-voice-test');
+  client.conn.close();
+  await waitFor(() => session.closed, 'the proxied session to close');
+});
+
+test('the control handshake to horse-power carries no body fields', { skip: SKIP }, async () => {
+  const { hp } = env;
+  const before = hp.upgrades.length;
+  const client = await connectClient('/ws/transcribe', { 'x-ppq-client': 'mobile-ios/0.0.9', 'content-length': '5', expect: '100-continue', trailer: 'x-usage' });
+  client.send({ type: 'auth', api_key: 'sk-route-test', provider: 'deepgram' });
+  await client.waitForType('ready');
+  client.send({ type: 'close' });
+  await waitFor(() => client.closed, 'the client socket to close');
+  assert.equal(hp.upgrades.length, before + 1);
+  const up = hp.upgrades.at(-1);
+  assert.equal(up.url, '/ws/transcribe');
+  assert.equal(up.headers['x-ppq-enclave-metered'], '1');
+  assert.equal(up.headers['x-ppq-client'], 'mobile-ios/0.0.9');
+  for (const name of ['content-length', 'expect', 'trailer', 'transfer-encoding']) assert.equal(up.headers[name], undefined, name);
 });

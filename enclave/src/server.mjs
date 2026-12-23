@@ -183,7 +183,7 @@ import { VertexTokenMinter } from './vertexAuth.mjs';
 import { resolveHpkeIdentity } from './hpkeIdentity.mjs';
 import { EhbpRecipient } from './ehbp-server.mjs';
 import { MSG, isMessage, workerCount } from './clusterProto.mjs';
-import { createPassthrough, enclaveClientIpMac, isOriginForm, outboundHeaders, routeDecision } from './passthrough.mjs';
+import { createPassthrough, enclaveClientIpMac, outboundHeaders, routeDecision } from './passthrough.mjs';
 import { acceptUpgrade, refusalResponse, wsConnect } from './wsFrames.mjs';
 import {
   TRANSCRIBE_PATH,
@@ -192,7 +192,7 @@ import {
   createTranscriptionSession,
   deepgramListenPath,
   tinfoilRealtimePath,
-  transcribeUpgradeDecision,
+  upgradeDecision,
 } from './transcribe.mjs';
 import { authorizeHeaders } from './authorizeHeaders.mjs';
 import { hasTitleIntent, rebuildTitlePayload } from './titleRequest.mjs';
@@ -1153,20 +1153,22 @@ function serveTranscription(req, socket, head) {
  * Every Upgrade on the api port. `/ws/transcribe` is served here when the
  * route is on, a near-miss spelling of it is refused (horse-power's router
  * would serve it, audio in the clear), and anything else is horse-power's.
+ *
+ * Node hands a request that carries upgrade headers to this handler instead
+ * of requestRouter, whatever its method, so the route decision requestRouter
+ * makes is made here as well (`upgradeDecision`): a target that is one of the
+ * enclave's own routes, or a near-miss spelling of one, is answered 404 here,
+ * and one that is not origin-form 400; content-free, and never forwarded.
  */
 function handleUpgrade(req, socket, head) {
   if (!socket.viaProxyProtocol) return socket.destroy();
-  const decision = transcribeUpgradeDecision(req.url, TRANSCRIBE_IN_ENCLAVE);
-  // As requestRouter: a request-target that is not origin-form is answered
-  // 400 here instead of being proxied (see isOriginForm).
-  if (decision === 'proxy' && !isOriginForm(req.url)) {
-    if (socket.writable) socket.end(refusalResponse(400, 'Bad Request'));
-    else socket.destroy();
-    return undefined;
-  }
+  const decision = upgradeDecision(req.method, req.url, TRANSCRIBE_IN_ENCLAVE);
   if (decision === 'serve') return serveTranscription(req, socket, head);
-  if (decision === 'refuse') {
-    if (socket.writable) socket.end(refusalResponse(404, 'Not Found'));
+  // Forwarded only on 'proxy'. As requestRouter: a request-target that is not
+  // origin-form is answered 400 (see isOriginForm), every other refusal 404.
+  if (decision !== 'proxy') {
+    const [status, reason] = decision === 'bad-target' ? [400, 'Bad Request'] : [404, 'Not Found'];
+    if (socket.writable) socket.end(refusalResponse(status, reason));
     else socket.destroy();
     return undefined;
   }

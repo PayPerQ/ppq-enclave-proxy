@@ -10,6 +10,7 @@ import {
   createPassthrough,
   enclaveClientIpMac,
   failureReason,
+  handshakeHeaders,
   hasNoBody,
   CONNECT_TIMEOUT_MS,
   ENCLAVE_ROUTES,
@@ -21,6 +22,7 @@ import {
   rewritePath,
   routeDecision,
 } from '../src/passthrough.mjs';
+import { upgradeDecision } from '../src/transcribe.mjs';
 import { refusalResponse } from '../src/wsFrames.mjs';
 
 // The proxy is exercised over plain HTTP against an in-process fake
@@ -145,9 +147,11 @@ async function enclaveFront(passthrough) {
     res.writeHead(200, { 'content-type': 'application/json', 'x-served-by': 'enclave' });
     res.end('{"enclave":true}');
   });
-  // As handleUpgrade with the transcription route off.
+  // server.mjs's handleUpgrade, with `/ws/transcribe` off (its own suite has it on).
   server.on('upgrade', (req, socket, head) => {
-    if (!isOriginForm(req.url)) return socket.end(refusalResponse(400, 'Bad Request'));
+    const decision = upgradeDecision(req.method, req.url, false);
+    if (decision === 'bad-target') return socket.end(refusalResponse(400, 'Bad Request'));
+    if (decision !== 'proxy') return socket.end(refusalResponse(404, 'Not Found'));
     return passthrough.upgrade(req, socket, head);
   });
   return listen(server);
@@ -505,6 +509,41 @@ test('outbound headers: the MAC pair is added only when the enclave knows the ad
     'x-ppq-client-ip-mac': 'abc',
   });
   assert.equal(outboundHeaders({}, { host: 'h', clientIp: '203.0.113.9' })['x-ppq-client-ip'], undefined);
+});
+
+test('handshake headers: no body fields, a Connection the proxy sets, the client\'s Upgrade and Sec-WebSocket-* as sent', () => {
+  const inbound = {
+    host: 'api.ppq.ai',
+    connection: 'keep-alive, Upgrade, x-hop',
+    upgrade: 'websocket',
+    'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==',
+    'sec-websocket-version': '13',
+    'sec-websocket-protocol': 'voice.v1',
+    'sec-websocket-extensions': 'permessage-deflate',
+    'content-length': '34',
+    expect: '100-continue',
+    trailer: 'x-usage',
+    'x-hop': '1',
+    'x-ppq-client': 'web',
+  };
+  assert.deepEqual(handshakeHeaders(inbound, { host: 'h', clientIp: '203.0.113.9', mac: 'abc' }), {
+    connection: 'Upgrade',
+    upgrade: 'websocket',
+    'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==',
+    'sec-websocket-version': '13',
+    'sec-websocket-protocol': 'voice.v1',
+    'sec-websocket-extensions': 'permessage-deflate',
+    'x-ppq-client': 'web',
+    host: 'h',
+    'x-ppq-client-ip': '203.0.113.9',
+    'x-ppq-client-ip-mac': 'abc',
+  });
+  // `outboundHeaders` itself is as it was, for `handle` and with `keepUpgrade`
+  // (it never returns `trailer`, on any path).
+  const plain = outboundHeaders(inbound, { host: 'h' });
+  assert.deepEqual([plain['content-length'], plain.expect, plain.trailer], ['34', '100-continue', undefined]);
+  const kept = outboundHeaders(inbound, { host: 'h', keepUpgrade: true });
+  assert.deepEqual([kept.connection, kept['content-length'], kept.expect, kept.trailer], ['keep-alive, Upgrade, x-hop', '34', '100-continue', undefined]);
 });
 
 test('enclaveClientIpMac is HMAC-SHA256 hex over "ip|minute" (mirrored in horse-power)', () => {
@@ -1098,4 +1137,99 @@ test('a slow declined-upgrade body is not cut by the connect timeout, and no 502
   assert.ok(!buf.includes('502'), buf);
   assert.deepEqual(events, []);
   assert.equal(pt.inflight(), 0);
+});
+
+/** One raw request on a fresh socket to `port`; resolves with everything received once `done(buf)` or the close. */
+async function rawExchange(port, text, done = () => false) {
+  const sock = net.connect(port, '127.0.0.1');
+  await once(sock, 'connect');
+  sock.write(text);
+  let buf = '';
+  await new Promise((resolve) => {
+    sock.on('data', (d) => {
+      buf += d.toString('utf8');
+      if (done(buf)) resolve();
+    });
+    sock.on('close', resolve);
+    sock.on('error', resolve);
+  });
+  sock.destroy();
+  return buf;
+}
+
+const UPGRADE_HEADERS = 'Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n';
+
+test('an Upgrade whose target is an enclave route, or a near-miss spelling of one, is answered 404 here and never forwarded', async () => {
+  const hp = await fakeHp();
+  const pt = createPassthrough({ host: 'h', port: hp.port, requestImpl: http.request });
+  const front = await enclaveFront(pt);
+  const body = '{"model":"m","messages":[]}';
+  const targets = [
+    ['POST', '/v1/chat/completions'],
+    ['POST', '/v1/messages'],
+    ['POST', '/v1/responses?x=1'],
+    ['OPTIONS', '/v1/chat/completions'],
+    ['GET', '/health'],
+    ['GET', '/attestation'],
+    ['POST', '/V1/chat/completions'],
+    ['POST', '/v1/chat/completions/'],
+    ['POST', '//v1/chat/completions'],
+    ['POST', '/%76%31/chat/completions'],
+    ['GET', '/V1/Chat/Completions'],
+    ['POST', 'http://api.ppq.ai/v1/chat/completions'],
+  ];
+  for (const [method, target] of targets) {
+    const framing = method === 'POST' ? `Content-Type: application/json\r\nContent-Length: ${body.length}\r\n` : '';
+    const answer = await rawExchange(front, `${method} ${target} HTTP/1.1\r\nHost: api.ppq.ai\r\n${UPGRADE_HEADERS}${framing}\r\n${method === 'POST' ? body : ''}`);
+    assert.ok(answer.startsWith('HTTP/1.1 404 Not Found\r\n'), `${method} ${target}: ${answer}`);
+    assert.ok(answer.endsWith('{"error":"Not Found"}'), `${method} ${target}: ${answer}`);
+    assert.equal(pt.inflight(), 0);
+  }
+  assert.equal(hp.seen.length, 0);
+});
+
+test('an Upgrade to any other path is still horse-power\'s, whatever its method', async () => {
+  const hp = await fakeHp();
+  const pt = createPassthrough({ host: 'h', port: hp.port, requestImpl: http.request });
+  const front = await enclaveFront(pt);
+  for (const [method, target] of [['GET', '/ws/voice'], ['GET', '/v1/models'], ['POST', '/ws/voice']]) {
+    const answer = await rawExchange(front, `${method} ${target} HTTP/1.1\r\nHost: api.ppq.ai\r\n${UPGRADE_HEADERS}\r\n`, (b) => b.includes('\r\n\r\n'));
+    assert.ok(answer.startsWith('HTTP/1.1 101 Switching Protocols\r\n'), `${method} ${target}: ${answer}`);
+    const seen = hp.seen.at(-1);
+    assert.deepEqual([seen.upgrade, seen.method, seen.url], [true, method, target]);
+  }
+  assert.equal(hp.seen.length, 3);
+});
+
+test('the forwarded handshake carries no body fields and a Connection the proxy sets; the WebSocket fields pass as sent', async () => {
+  const hp = await fakeHp();
+  const pt = createPassthrough({ host: 'h', port: hp.port, requestImpl: http.request });
+  const front = await enclaveFront(pt);
+  const clientFields =
+    'Connection: keep-alive, Upgrade, X-Hop\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n' +
+    'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: voice.v1\r\nX-Hop: 1\r\nX-Ppq-Client: web\r\n';
+  for (const method of ['GET', 'POST']) {
+    const answer = await rawExchange(
+      front,
+      `${method} /ws/voice HTTP/1.1\r\nHost: api.ppq.ai\r\n${clientFields}Content-Length: 5\r\nExpect: 100-continue\r\nTrailer: x-usage\r\n\r\nearly`,
+      (b) => b.includes('echo:early'),
+    );
+    // Still a working upgrade: the 101 is relayed and the early bytes follow it.
+    assert.ok(answer.startsWith('HTTP/1.1 101 Switching Protocols\r\n'), `${method}: ${answer}`);
+    assert.ok(answer.includes('echo:early'), `${method}: ${answer}`);
+    const seen = hp.seen.at(-1);
+    assert.deepEqual([seen.upgrade, seen.method, seen.url], [true, method, '/ws/voice']);
+    assert.equal(seen.headers.connection, 'Upgrade');
+    assert.equal(seen.headers.upgrade, 'websocket');
+    assert.equal(seen.headers['sec-websocket-version'], '13');
+    assert.equal(seen.headers['sec-websocket-key'], 'dGhlIHNhbXBsZSBub25jZQ==');
+    assert.equal(seen.headers['sec-websocket-protocol'], 'voice.v1');
+    assert.equal(seen.headers['x-ppq-client'], 'web');
+    assert.equal(seen.headers['x-hop'], undefined);
+    assert.equal(seen.headers.expect, undefined);
+    assert.equal(seen.headers.trailer, undefined);
+    assert.equal(seen.headers['transfer-encoding'], undefined);
+    // Never the client's length. Node frames a bodiless POST as zero-length itself.
+    assert.equal(seen.headers['content-length'], method === 'POST' ? '0' : undefined);
+  }
 });

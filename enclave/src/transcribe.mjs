@@ -55,7 +55,7 @@
  * connection injected. server.mjs owns the wiring (tunnels, keys, attestor).
  */
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
-import { canonicalPath } from './passthrough.mjs';
+import { BODY_FIELDS, canonicalPath, routeDecision } from './passthrough.mjs';
 
 export const TRANSCRIBE_PATH = '/ws/transcribe';
 /** Header pair that marks the enclave's control session to horse-power. */
@@ -122,6 +122,31 @@ export function transcribeUpgradeDecision(url, enabled) {
   return literal === TRANSCRIBE_PATH ? 'serve' : 'refuse';
 }
 
+/**
+ * The one decision server.mjs's handleUpgrade makes for an Upgrade on the api
+ * port, whatever its method:
+ *  - `serve`: `/ws/transcribe` as typed, with the feature on.
+ *  - `refuse`: a near-miss spelling of it, or a target `routeDecision` reads
+ *    as one of the enclave's own routes or a near-miss spelling of one. None
+ *    of those routes is upgradable; the enclave answers 404 itself and
+ *    horse-power never sees the handshake.
+ *  - `bad-target`: a request-target that is not origin-form and is none of
+ *    the above; the enclave answers 400 itself, as it does for an ordinary
+ *    request (`routeDecision`).
+ *  - `proxy`: anything else, horse-power's. Any other verdict `routeDecision`
+ *    may return is read as `refuse`, so only `proxy` is ever forwarded.
+ * The transcription verdict comes first and is `transcribeUpgradeDecision`'s,
+ * unchanged. Exported as one function so the test suite exercises exactly the
+ * check the server runs.
+ */
+export function upgradeDecision(method, url, transcribeEnabled) {
+  const transcribe = transcribeUpgradeDecision(url, transcribeEnabled);
+  if (transcribe !== 'proxy') return transcribe;
+  const route = routeDecision(method, url);
+  if (route === 'proxy' || route === 'bad-target') return route;
+  return 'refuse';
+}
+
 /** As horse-power's `parseProvider`: anything but `tinfoil` is Deepgram. */
 export function parseProvider(value) {
   return value === 'tinfoil' ? 'tinfoil' : 'deepgram';
@@ -161,14 +186,17 @@ export function tinfoilRealtimePath() {
 /**
  * Headers for the enclave's control session to horse-power: the client's own
  * (attribution, user agent), cleaned as the passthrough cleans them, minus
- * everything that belongs to the CLIENT's handshake, plus the pair that marks
- * the session as metered. `base` is `outboundHeaders(...)` from passthrough.mjs.
+ * everything that belongs to the CLIENT's handshake or describes a request
+ * body, plus the pair that marks the session as metered. `base` is
+ * `outboundHeaders(...)` from passthrough.mjs.
  */
 export function controlHeaders(base, secret) {
   const out = {};
   for (const [k, v] of Object.entries(base || {})) {
     const key = k.toLowerCase();
     if (key.startsWith('sec-websocket-') || key === 'connection' || key === 'upgrade') continue;
+    // The control handshake is sent without a body.
+    if (BODY_FIELDS.includes(key)) continue;
     // Never the client's to state.
     if (key === METERED_HEADER || key === ENCLAVE_SECRET_HEADER) continue;
     out[key] = v;

@@ -20,7 +20,9 @@ import {
   parseProvider,
   tinfoilRealtimePath,
   transcribeUpgradeDecision,
+  upgradeDecision,
 } from '../src/transcribe.mjs';
+import { ENCLAVE_ROUTES, routeDecision } from '../src/passthrough.mjs';
 
 // The session is a state machine over three connections. Each is replaced by
 // an in-memory fake with the wsFrames connection's surface, so every test
@@ -139,6 +141,62 @@ test('with the route off every Upgrade is proxied, exactly as before', () => {
   }
 });
 
+test('an Upgrade gets the route decision an ordinary request gets: the enclave\'s routes and their near-misses are refused', () => {
+  for (const on of [true, false]) {
+    // Every route the enclave serves, on each method it serves it on.
+    for (const [path, methods] of Object.entries(ENCLAVE_ROUTES)) {
+      for (const method of [...methods, 'OPTIONS']) {
+        assert.equal(routeDecision(method, path), 'enclave');
+        assert.equal(upgradeDecision(method, path, on), 'refuse', `${method} ${path}`);
+        assert.equal(upgradeDecision(method, `${path}?stream=1`, on), 'refuse', `${method} ${path}?`);
+      }
+      // A near-miss spelling, on any method.
+      for (const spelling of [path.toUpperCase(), `${path}/`, `/${path}`, `http://api.ppq.ai${path}`]) {
+        for (const method of ['GET', 'POST', 'PUT']) {
+          assert.equal(upgradeDecision(method, spelling, on), 'refuse', `${method} ${spelling}`);
+        }
+      }
+    }
+    assert.equal(upgradeDecision('POST', '/%76%31/chat/completions', on), 'refuse');
+    assert.equal(upgradeDecision('POST', '/v1/chat/./completions', on), 'refuse');
+    // Everything else is horse-power's, as it was.
+    for (const [method, url] of [['GET', '/ws/voice'], ['GET', '/ws/voice?model=x'], ['GET', '/'], ['GET', '/v1/models'], ['POST', '/ws/voice'], ['GET', '/v1/messages/batches']]) {
+      assert.equal(upgradeDecision(method, url, on), 'proxy', `${method} ${url}`);
+    }
+    // A method the route is not served on is proxied by requestRouter, and so here.
+    assert.equal(routeDecision('GET', '/v1/chat/completions'), 'proxy');
+    assert.equal(upgradeDecision('GET', '/v1/chat/completions', on), 'proxy');
+  }
+});
+
+test('the transcription verdict comes first and is unchanged by the route decision', () => {
+  const urls = [
+    '/ws/transcribe', '/ws/transcribe?x=1', '/WS/Transcribe', '/ws/transcribe/', '//ws/transcribe', '/ws/%74ranscribe',
+    '/a/../ws/transcribe', '/ws/voice', '/',
+  ];
+  for (const on of [true, false]) {
+    for (const url of urls) {
+      for (const method of ['GET', 'POST']) {
+        assert.equal(upgradeDecision(method, url, on), transcribeUpgradeDecision(url, on), `${method} ${url} ${on}`);
+      }
+    }
+  }
+  assert.equal(upgradeDecision('GET', '/ws/transcribe', true), 'serve');
+  assert.equal(upgradeDecision('GET', '/WS/Transcribe', true), 'refuse');
+  assert.equal(upgradeDecision('GET', '/ws/transcribe', false), 'proxy');
+  // A request-target that is not origin-form keeps routeDecision's own verdict,
+  // unless it spells a route that is refused first.
+  for (const on of [true, false]) {
+    assert.equal(upgradeDecision('GET', 'http://other.example/ws/voice', on), 'bad-target');
+    assert.equal(upgradeDecision('OPTIONS', '*', on), 'bad-target');
+    assert.equal(upgradeDecision('POST', 'http://api.ppq.ai/v1/chat/completions', on), 'refuse');
+  }
+  assert.equal(upgradeDecision('GET', 'http://api.ppq.ai/ws/transcribe', true), 'refuse');
+  // With the route off that spelling is no route of ours, only a target that is not origin-form.
+  assert.equal(upgradeDecision('GET', 'http://api.ppq.ai/ws/transcribe', false), 'bad-target');
+  assert.equal(upgradeDecision('GET', '/WS/Transcribe', false), 'proxy');
+});
+
 // ─── pure helpers ───────────────────────────────────────────────────────────
 
 test('the Deepgram URL always opts out of training and never carries an unshaped model', () => {
@@ -176,6 +234,10 @@ test('control headers mark the session as metered and drop the client\'s handsha
       'sec-websocket-version': '13',
       connection: 'Upgrade',
       upgrade: 'websocket',
+      // The control handshake has no body: nothing that describes one.
+      'content-length': '34',
+      expect: '100-continue',
+      trailer: 'x-usage',
       [METERED_HEADER]: '0',
       [ENCLAVE_SECRET_HEADER]: 'forged',
     },
