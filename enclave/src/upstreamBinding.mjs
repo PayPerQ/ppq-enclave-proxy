@@ -95,13 +95,15 @@ export const FAMILY_BINDINGS = Object.freeze({
  * family map, and by equality, never by prefix: a rule that widens a family
  * must name the ids it widens it for and nothing that merely starts like them.
  *
- * Three Abliteration AI models are also hosted by Venice, which is their
+ * Four Abliteration AI models are also hosted by Venice, which is their
  * fallback (horse-power #1371, #1693, abliterationSeed.ts): they are sourced from
  * api.abliteration.ai and may fall back to api.venice.ai. Each has two ids:
  *
- *  - `abliteration/abliterated-model-large-*`, the id they are published
- *    under. The `abliteration/` family alone would keep them off Venice.
- *  - `venice/abliteration-abliterated-model-large-*`, the id they were FIRST
+ *  - `abliteration/abliterated-model-large-*` and `abliteration/arlen-1`,
+ *    the id they are published under. The `abliteration/` family alone would
+ *    keep them off Venice.
+ *  - `venice/abliteration-abliterated-model-large-*` and `venice/arlen-1`,
+ *    the id they were FIRST
  *    published under, which hp still accepts as an alias. The client's literal
  *    is judged as well as hp's resolution (checkBindings), so without these
  *    entries the `venice/` family would refuse api.abliteration.ai for every
@@ -115,9 +117,11 @@ export const MODEL_BINDINGS = Object.freeze({
   'abliteration/abliterated-model-large-flash': ABLITERATION_THEN_VENICE,
   'abliteration/abliterated-model-large-flash-v2': ABLITERATION_THEN_VENICE,
   'abliteration/abliterated-model-large-v2': ABLITERATION_THEN_VENICE,
+  'abliteration/arlen-1': ABLITERATION_THEN_VENICE,
   'venice/abliteration-abliterated-model-large-flash': ABLITERATION_THEN_VENICE,
   'venice/abliteration-abliterated-model-large-flash-v2': ABLITERATION_THEN_VENICE,
   'venice/abliteration-abliterated-model-large-v2': ABLITERATION_THEN_VENICE,
+  'venice/arlen-1': ABLITERATION_THEN_VENICE,
 });
 
 /**

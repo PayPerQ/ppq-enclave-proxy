@@ -608,12 +608,13 @@ Bedrock endpoints, `api.openai.com` and `ppq-foundry.services.ai.azure.com`
 (Azure OpenAI), `google/*` only `aiplatform.googleapis.com`, `venice/*`
 only `api.venice.ai`, `abliteration/*` only `api.abliteration.ai` and
 `private/*` only `inference.tinfoil.sh`, with one exception judged first and
-by exact id, never by prefix: the three Abliteration AI models Venice also hosts,
+by exact id, never by prefix: the four Abliteration AI models Venice also hosts,
 `abliteration/abliterated-model-large-flash`,
-`abliteration/abliterated-model-large-flash-v2` and
-`abliteration/abliterated-model-large-v2`, may reach `api.abliteration.ai`
-(their source) or `api.venice.ai` (their fallback). The same holds for the ids
-they were first published under, `venice/abliteration-abliterated-model-large-*`,
+`abliteration/abliterated-model-large-flash-v2`,
+`abliteration/abliterated-model-large-v2` and `abliteration/arlen-1`, may reach
+`api.abliteration.ai` (their source) or `api.venice.ai` (their fallback). The
+same holds for the ids they were first published under,
+`venice/abliteration-abliterated-model-large-*` and `venice/arlen-1`,
 which horse-power still accepts as aliases, with
 `openrouter.ai` permitted for every family as the terminal fallback. The
 enclave skips a candidate that violates it (recorded in the receipt's
