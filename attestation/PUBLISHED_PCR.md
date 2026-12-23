@@ -8,6 +8,21 @@ Rebuild from the tagged commit with `./scripts/build-enclave.sh` and confirm you
 get the identical `PCR0`. If it matches, the running enclave is provably built
 from this source.
 
+## v0.112.0 (2026-12-23) — A proxied request body keeps its framing on every method (#597)
+
+- On the routes the enclave proxies to horse-power, a request body is now forwarded with the framing it arrived with on every method: a chunked body is sent `transfer-encoding: chunked`, and a body with a `content-length` keeps that header even when the request's `Connection` header names it. Before, a body on `GET`, `HEAD`, `DELETE` or `OPTIONS` could be forwarded without either. Routes served in the enclave are not involved.
+- Built on v0.111.0 (`a024b16`) with #597 alone. No backend prerequisite.
+
+| | |
+|---|---|
+| PCR0 | `f4a116b3b4bbe50240eb92e887c8e43407862a6bff9bb13f082a61b8e39ce58e71ebc19cc4820eb04a5be1e7d40e94c3` |
+| PCR1 | `4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493` (unchanged) |
+| PCR2 | `97b1184beea2d8d473cbfa97a7fd8e84f751c30da733049b736ddd4a2d0da10aa07888de0034ca1503b615f081c2b2b6` |
+| Source | `34330a3` |
+| Build | run 51393198803 |
+| Cutover | run 51394492205; fleet refresh 51396423145, Successful (17:44Z–18:06Z) |
+| Previous | `095ced76d3aaf2135813fc8743879827fb6c210a6658056528f4f2b1889bad81c3e950f5f2444dc7075387d374bfa4e9` (v0.111.0) pruned |
+
 ## v0.111.0 (2026-12-23) — Tinfoil's model router is verified from the attestation document it serves; `/private/.well-known/tinfoil-attestation` relays that document to clients (#594)
 
 - `private/*` chat on `/v1/chat/completions`, private text-to-speech and the realtime speech socket now attest Tinfoil's router from the document it serves at `/.well-known/tinfoil-attestation` for a fresh 32-byte nonce, fetched through the router's own tunnel and verified in the enclave by `@tinfoilsh/verifier` 2.1.0 against the pinned config repo `tinfoilsh/confidential-model-router`. **Nothing the enclave trusts comes from `atc.tinfoil.sh` any more**, and chat and text-to-speech no longer contact it; the only thing the new request carries is the nonce. No request content is involved.
