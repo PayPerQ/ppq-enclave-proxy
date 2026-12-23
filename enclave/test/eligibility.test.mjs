@@ -1029,13 +1029,22 @@ test('provider.order / provider.only naming the row provider are absorbed (hp #1
   }
   assert.deepEqual(evalE(p({ only: ['google-vertex/us-east5', 'google-vertex'] }), { row: vertex }), { eligible: true });
   assert.equal(evalE(p({ ignore: ['google'] }), { row: vertex }).eligible, false);
-  // An Anthropic-or-Vertex allow-list: the respan (Anthropic first-party) and
-  // anthropic rows are on it, a bedrock row is not (hp #1740).
+  // An Anthropic-or-Vertex allow-list (hp #1740): the anthropic row is on it.
+  // The respan row is a gateway in front of Anthropic, one more party than
+  // the list names, and a bedrock row is another provider: both are skipped.
   const claudePin = { only: ['anthropic', 'google-vertex'], order: ['anthropic', 'google-vertex'], allow_fallbacks: true };
-  for (const name of ['respan', 'anthropic']) {
-    assert.deepEqual(evalE(p(claudePin), { row: row({ provider: name }) }), { eligible: true }, name);
+  assert.deepEqual(evalE(p(claudePin), { row: row({ provider: 'anthropic' }) }), { eligible: true });
+  for (const name of ['respan', 'bedrock']) {
+    const r = evalE(p(claudePin), { row: row({ provider: name }) });
+    assert.equal(r.eligible, false, name);
+    assert.equal(r.offendingField, 'provider', name);
   }
-  assert.equal(evalE(p(claudePin), { row: row({ provider: 'bedrock' }) }).eligible, false);
+  // The gateway alias satisfies a preference, never a restriction.
+  const respan = row({ provider: 'respan' });
+  assert.deepEqual(evalE(p({ order: ['anthropic', 'google-vertex'] }), { row: respan }), { eligible: true });
+  assert.equal(evalE(p({ only: ['anthropic'] }), { row: respan }).eligible, false);
+  assert.deepEqual(evalE(p({ only: ['respan'] }), { row: respan }), { eligible: true });
+  assert.deepEqual(evalE(p({ only: ['anthropic', 'respan'], order: ['anthropic'] }), { row: respan }), { eligible: true });
   // A pin on a row of another provider bails (OpenRouter enforces it).
   assert.equal(evalE(p({ order: ['fireworks'] }), { row: row({ provider: 'anthropic' }) }).eligible, false);
   assert.equal(evalE(p({ only: ['anthropic'] })).eligible, false);
