@@ -8,6 +8,24 @@ Rebuild from the tagged commit with `./scripts/build-enclave.sh` and confirm you
 get the identical `PCR0`. If it matches, the running enclave is provably built
 from this source.
 
+## v0.114.0 (2026-12-23) — Response trailers are announced only to a client that can receive them (#603); arlen-1 may be served by Abliteration AI, with Venice as its fallback (#604)
+
+- On the routes the enclave proxies to horse-power, a response's `Trailer` header is relayed only to an HTTP/1.1 client, and not on `HEAD` or on a response with no body or a declared `content-length`. Every other client receives the same response without that header.
+- `/private/v1/chat/completions` and `/private/chat/completions` announce the `X-Tinfoil-Usage-Metrics` trailer to HTTP/1.1 clients only. Any other client receives the sealed stream without it, and the request settles as usual.
+- `abliteration/arlen-1` and the id it was first listed under, `venice/arlen-1`, may reach `api.abliteration.ai` or `api.venice.ai`, like the three Abliteration AI models Venice already hosts. Until now the `venice/` id could reach Venice only. **This adds a recipient for those requests**: Abliteration AI now receives them directly, where before they reached it through Venice.
+- The model's sampling limits are checked before the request leaves on both routes: `temperature` above 2 or `top_p` of 0 is refused by name, as are `min_p` and `logit_bias`.
+- Built on v0.113.0 (`6584ee0`) with #603 and #604. Backend counterpart of #604: PayPerQ/horse-power#1738.
+
+| | |
+|---|---|
+| PCR0 | `64f0fc0f3d4f23805714ed5055a73cc87e34321fe328f13184656508c0ebf207a10151124945f8e6c0901d246aa97308` |
+| PCR1 | `4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493` (unchanged) |
+| PCR2 | `5366a64a006fe2762c19f00a7ac07a9b779a86aa35849cbd4cc5dd317c2ed2185ceb0ec9fc35792f13e9dd13b7dbcc0d` |
+| Source | `029a374` |
+| Build | run 51443108873 |
+| Cutover | run 51452856789; fleet refresh 51454536962, Successful (22:44Z–23:07Z) |
+| Previous | `e80e68ef56cfa30db73326c52585c757996aaba6d361e1d678e1e8f30e995997705b122953c14010844803ea9d8a5058` (v0.113.0) pruned |
+
 ## v0.113.0 (2026-12-23) — A proxied request no longer carries a `Trailer` header (#602); a sealed relay request is sent to the private router on its own connection (#599); only an origin-form request-target is proxied to horse-power (#598); an Upgrade request gets the route decision an ordinary request gets, and a forwarded handshake carries no body headers (#600); a proxied request is released when horse-power answers before its body is complete (#601)
 
 - On the routes the enclave proxies to horse-power, a request's `Trailer` header is no longer forwarded, on ordinary requests, on Upgrade requests and on the transcription control handshake. One header fewer leaves the enclave and nothing new does. The proxy never relayed request trailers, so the header announced fields that did not follow; a request that sent it without a chunked body was not answered. Response trailers are relayed as before. Routes served in the enclave are not involved.
