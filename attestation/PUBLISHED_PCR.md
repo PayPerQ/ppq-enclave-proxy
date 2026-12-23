@@ -8,6 +8,31 @@ Rebuild from the tagged commit with `./scripts/build-enclave.sh` and confirm you
 get the identical `PCR0`. If it matches, the running enclave is provably built
 from this source.
 
+## v0.113.0 (2026-12-23) — A proxied request no longer carries a `Trailer` header (#602); a sealed relay request is sent to the private router on its own connection (#599); only an origin-form request-target is proxied to horse-power (#598); an Upgrade request gets the route decision an ordinary request gets, and a forwarded handshake carries no body headers (#600); a proxied request is released when horse-power answers before its body is complete (#601)
+
+- On the routes the enclave proxies to horse-power, a request's `Trailer` header is no longer forwarded, on ordinary requests, on Upgrade requests and on the transcription control handshake. One header fewer leaves the enclave and nothing new does. The proxy never relayed request trailers, so the header announced fields that did not follow; a request that sent it without a chunked body was not answered. Response trailers are relayed as before. Routes served in the enclave are not involved.
+- `POST /private/v1/chat/completions` (and `/private/chat/completions`): the sealed request is now sent to the private router on a connection opened for that request, used by no other request and closed when the response ends. Before, it travelled on the kept-alive connection the enclave's other calls to the router use. The request now carries `Connection: close`; its body, its other headers and its recipient are unchanged, and each relay request pays one TLS handshake to the router.
+- The enclave's own calls to the router (`private/*` models on `/v1/chat/completions`, speech, the attestation document and `/private/.well-known/hpke-keys`) keep their shared keep-alive connections.
+- On the routes the enclave proxies to horse-power, a request or an Upgrade whose request-target is not origin-form (a path starting with `/`) is now answered `400` by the enclave and is not proxied. That covers absolute-form (`GET http://host/path`) and asterisk-form (`OPTIONS *`). Before, such a target was forwarded as typed. This narrows what leaves the enclave: such a request is no longer forwarded, and nothing is sent anywhere new.
+- HTTP clients send absolute-form only to a forward proxy, which `api.ppq.ai` is not; origin-form requests, with or without a query, are proxied as before.
+- Routes served in the enclave are not involved, and an absolute-form spelling of one keeps its `404`.
+- A request that carries upgrade headers now gets the same route decision as one that does not: when its target is one of the routes the enclave serves, or a near-miss spelling of one, the enclave answers `404` itself and the request is not forwarded to horse-power. Before, every Upgrade other than `/ws/transcribe` was forwarded. None of the enclave's routes is upgradable. Nothing new leaves the enclave: horse-power receives fewer requests than before.
+- An Upgrade to any other path (`/ws/voice`, …) is proxied as before. The handshake the enclave forwards for it is sent without a body and no longer repeats the client's `content-length`, `expect` or `trailer`; its `Connection` header is `Upgrade`, written by the enclave, instead of the client's value. `Upgrade` and the `Sec-WebSocket-*` headers pass as the client sent them.
+- `/ws/transcribe` is served, refused or proxied exactly as before. The control session the enclave opens to horse-power for it no longer repeats the client's `content-length`, `expect` or `trailer` either.
+- On the routes the enclave proxies to horse-power, when horse-power's response ends before the request body has reached it in full, the enclave now closes that upstream request and its connection instead of keeping them open for the rest of the body. Before, they stayed open until the body completed or horse-power closed the connection.
+- The client still receives horse-power's whole response, trailers included. What is left of its request body is read and discarded in the enclave rather than forwarded, so less of that body leaves the enclave than before and nothing new does; the client's connection stays open for its next request. A request whose body is complete when the response ends is forwarded as before, and routes served in the enclave are not involved.
+- Built on v0.112.0 (`34330a3`) with #602, #599, #598, #600 and #601. No backend prerequisite.
+
+| | |
+|---|---|
+| PCR0 | `e80e68ef56cfa30db73326c52585c757996aaba6d361e1d678e1e8f30e995997705b122953c14010844803ea9d8a5058` |
+| PCR1 | `4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493` (unchanged) |
+| PCR2 | `1934b06ca49df2b51d51e38cae63b97b2433d84a3f06ec8a0fa718e8a2df4f9803d9b9f7ec7c87931c28874c0861e1a0` |
+| Source | `6584ee0` |
+| Build | run 51431479549 |
+| Cutover | run 51433587095; fleet refresh 51435421176, Successful (21:04Z–21:21Z) |
+| Previous | `f4a116b3b4bbe50240eb92e887c8e43407862a6bff9bb13f082a61b8e39ce58e71ebc19cc4820eb04a5be1e7d40e94c3` (v0.112.0) pruned |
+
 ## v0.112.0 (2026-12-23) — A proxied request body keeps its framing on every method (#597)
 
 - On the routes the enclave proxies to horse-power, a request body is now forwarded with the framing it arrived with on every method: a chunked body is sent `transfer-encoding: chunked`, and a body with a `content-length` keeps that header even when the request's `Connection` header names it. Before, a body on `GET`, `HEAD`, `DELETE` or `OPTIONS` could be forwarded without either. Routes served in the enclave are not involved.
