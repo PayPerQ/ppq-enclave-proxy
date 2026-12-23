@@ -30,8 +30,9 @@
  * provider's word survives: `stop_reason` and `incomplete_details.reason` are
  * read alongside the chat-completions fields. A non-streaming JSON body is
  * one line. Lines longer than MAX_LINE_CHARS are inspected only on their
- * tail, where the terminal fields of a JSON body sit; a content delta that
- * long carries no outcome.
+ * tail, where the terminal fields of a JSON body sit, and on their head for
+ * the one terminal field that sits there (`incomplete_details` on a Responses
+ * object, ahead of `output`); a content delta that long carries no outcome.
  */
 
 import { isLabRefusalCode } from './labRefusal.mjs';
@@ -87,6 +88,70 @@ const REFUSAL_RE = /(?<!\\)"refusal"\s*:\s*"[^"]/;
  * `delta`, with no `refusal` member. The event type is matched exactly, so an
  * ordinary `response.output_text.delta` is not read as one.
  */
+/**
+ * Anthropic says why it refused in `stop_details` beside `stop_reason:
+ * "refusal"`: `{"type":"refusal","category":"cyber","explanation":"…"}`, on
+ * the Message object and in a stream's `message_delta`. Only `category` is
+ * read, and only to match it against REFUSAL_CATEGORIES: a value not on the
+ * list is reported as `other` (Anthropic adds categories), a null as nothing.
+ * The explanation is prose and is never read.
+ */
+export const REFUSAL_CATEGORIES = Object.freeze(['cyber', 'bio', 'frontier_llm', 'reasoning_extraction', 'general_harms', 'cryptanalysis']);
+export const REFUSAL_CATEGORY_OTHER = 'other';
+const REFUSAL_CATEGORY_SET = new Set(REFUSAL_CATEGORIES);
+const STOP_DETAILS_RE = /(?<!\\)"stop_details"\s*:\s*\{/g;
+/** The whole string value, escapes included; it is decoded before the list is consulted. */
+const CATEGORY_RE = /(?<!\\)"category"\s*:\s*"((?:[^"\\]|\\.)*)"/;
+/** A category string that opens and does not close inside the span: longer than the bound. */
+const CATEGORY_OPEN_RE = /(?<!\\)"category"\s*:\s*"/;
+
+/** A stop_details category as the trace carries it: a listed word, `other`, or undefined. */
+export function refusalCategory(value) {
+  if (typeof value !== 'string' || value.length === 0) return undefined;
+  return REFUSAL_CATEGORY_SET.has(value) ? value : REFUSAL_CATEGORY_OTHER;
+}
+
+/**
+ * The category inside one `stop_details` object's text. A string the list
+ * does not hold is `other`, whatever its length or spelling; a JSON-escaped
+ * spelling of a listed word (`"\u0063yber"`) is that word. Null or absent: undefined.
+ */
+function categoryOf(span) {
+  const raw = span.match(CATEGORY_RE)?.[1];
+  if (raw === undefined) return CATEGORY_OPEN_RE.test(span) ? REFUSAL_CATEGORY_OTHER : undefined;
+  if (!raw.includes('\\')) return refusalCategory(raw);
+  try {
+    return refusalCategory(JSON.parse(`"${raw}"`));
+  } catch {
+    return REFUSAL_CATEGORY_OTHER;
+  }
+}
+
+/** Where the LAST `stop_details` object opens on the line and whether it closes on it. */
+function openStopDetails(text) {
+  let m;
+  let start = -1;
+  STOP_DETAILS_RE.lastIndex = 0;
+  while ((m = STOP_DETAILS_RE.exec(text)) !== null) start = m.index + m[0].length - 1;
+  if (start === -1) return null;
+  return { start, ...objectSpan(text, start) };
+}
+
+/** The category of the LAST `stop_details` object on the line, or undefined. */
+function readStopDetails(text) {
+  const open = openStopDetails(text);
+  return open ? categoryOf(open.span) : undefined;
+}
+
+/**
+ * What the HEAD of an oversized line says. A Responses object puts
+ * `incomplete_details` ahead of `output`, so on a long answer the provider's
+ * filter verdict is at the front of the line and the tail never shows it.
+ */
+function readLineHead(head) {
+  return lastMatch(INCOMPLETE_RE, head) === 'content_filter' ? { finish_reason: 'content_filter' } : {};
+}
+
 const REFUSAL_DELTA_TYPE_RE = /(?<!\\)"type"\s*:\s*"response\.refusal\.delta"/;
 const NONEMPTY_DELTA_RE = /(?<!\\)"delta"\s*:\s*"[^"]/;
 
@@ -138,8 +203,9 @@ export function providerSlug(name) {
  * found (last occurrence wins within the line), nothing for a content delta.
  */
 export function readOutcomeLine(line) {
-  const text = line.length > MAX_LINE_CHARS ? line.slice(-TAIL_CHARS) : line;
-  const out = {};
+  const long = line.length > MAX_LINE_CHARS;
+  const text = long ? line.slice(-TAIL_CHARS) : line;
+  const out = long ? readLineHead(line.slice(0, TAIL_CHARS)) : {};
   const finish = lastMatch(FINISH_RE, text);
   if (finish !== undefined && FINISH_REASON_SET.has(finish)) out.finish_reason = finish;
   const native = lastMatch(NATIVE_FINISH_RE, text) ?? lastMatch(STOP_REASON_RE, text);
@@ -149,6 +215,8 @@ export function readOutcomeLine(line) {
   const incomplete = lastMatch(INCOMPLETE_RE, text);
   if (incomplete === 'content_filter') out.finish_reason = 'content_filter';
   if (REFUSAL_RE.test(text) || (REFUSAL_DELTA_TYPE_RE.test(text) && NONEMPTY_DELTA_RE.test(text))) out.refusal = true;
+  const category = readStopDetails(text);
+  if (category !== undefined) out.refusal_category = category;
   const block = lastMatch(BLOCK_REASON_RE, text);
   if (block !== undefined && OUTCOME_TOKEN_RE.test(block)) out.block_reason = block;
   const errAt = text.search(ERROR_OBJECT_RE);
@@ -195,6 +263,10 @@ export class UpstreamOutcomeDetector {
     // the code on the next: the object's text is carried across lines until
     // it closes or the bound is reached, then read once.
     this.errorCarry = null;
+    // The same for a pretty-printed `"stop_details": {` and its category.
+    this.detailsCarry = null;
+    // The pending line was already cut to its tail once: its head has been read.
+    this.headRead = false;
   }
 
   _line(line) {
@@ -211,9 +283,33 @@ export class UpstreamOutcomeDetector {
       }
       return;
     }
+    // A line that continues a `stop_details` object is still read for the
+    // other members: `"category":"cyber"}, "stop_reason":"refusal"}` closes
+    // the object and names the stop reason on the same line.
+    let closed;
+    if (this.detailsCarry !== null) {
+      const joined = this.detailsCarry + '\n' + line;
+      const { span, complete } = objectSpan(joined, 0);
+      if (complete || joined.length >= ERROR_SPAN_CHARS) {
+        closed = span;
+        this.detailsCarry = null;
+      } else {
+        this.detailsCarry = joined;
+      }
+    }
     Object.assign(this.state, readOutcomeLine(line));
+    if (closed !== undefined) this._category(closed);
     const open = openError(line);
     if (open && !open.complete) this.errorCarry = line.slice(open.start);
+    if (this.detailsCarry === null && closed === undefined && line.length <= MAX_LINE_CHARS) {
+      const details = openStopDetails(line);
+      if (details && !details.complete) this.detailsCarry = line.slice(details.start);
+    }
+  }
+
+  _category(span) {
+    const category = categoryOf(span);
+    if (category !== undefined) this.state.refusal_category = category;
   }
 
   /** @param {Uint8Array|string} chunk */
@@ -225,12 +321,18 @@ export class UpstreamOutcomeDetector {
     while ((nl = text.indexOf('\n', start)) !== -1) {
       this._line(this.pending + text.slice(start, nl));
       this.pending = '';
+      this.headRead = false;
       start = nl + 1;
     }
     this.pending += text.slice(start);
     if (this.pending.length > MAX_PENDING_CHARS) {
       // A single line past the bound is a content delta or a JSON body we
-      // will read on its tail at finish; keep only that tail.
+      // will read on its tail at finish; keep only that tail. Its head is
+      // read here, once, before it is let go.
+      if (!this.headRead) {
+        Object.assign(this.state, readLineHead(this.pending.slice(0, TAIL_CHARS)));
+        this.headRead = true;
+      }
       this.pending = this.pending.slice(-TAIL_CHARS);
     }
   }
@@ -244,6 +346,10 @@ export class UpstreamOutcomeDetector {
     if (this.errorCarry !== null) {
       Object.assign(this.state, readErrorObject(this.errorCarry));
       this.errorCarry = null;
+    }
+    if (this.detailsCarry !== null) {
+      this._category(this.detailsCarry);
+      this.detailsCarry = null;
     }
     this.gaveUp = true;
     return Object.keys(this.state).length > 0 ? { ...this.state } : undefined;

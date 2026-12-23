@@ -406,3 +406,20 @@ test('exactCost: a :free slug at cost 0 reports 0, not the nominal line', () => 
   nominal.feed(chunk(frame));
   assert.ok(nominal.finish().totalCost > 0);
 });
+
+test('the one-hour share of a cache write is read from either wire', () => {
+  const frame = (usage) => Buffer.from('data: ' + JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', model: 'm', choices: [], usage }) + '\n\n');
+  // Anthropic's additive usage, as the Messages-to-chat translator synthesizes it.
+  const a = new CostExtractor();
+  a.feed(frame({ input_tokens: 3, output_tokens: 5, cache_read_input_tokens: 10, cache_creation_input_tokens: 12, cache_creation: { ephemeral_5m_input_tokens: 4, ephemeral_1h_input_tokens: 8 } }));
+  assert.equal(a.finish().cacheWriteTokens, 12);
+  assert.equal(a.finish().cacheWrite1hTokens, 8);
+  // The chat wire's field.
+  const v = new CostExtractor();
+  v.feed(frame({ prompt_tokens: 120, completion_tokens: 30, prompt_tokens_details: { cached_tokens: 40, cache_write_tokens: 60, cache_creation_1h_input_tokens: 60 } }));
+  assert.equal(v.finish().cacheWrite1hTokens, 60);
+  // No split, or a malformed one: nothing reported.
+  const n = new CostExtractor();
+  n.feed(frame({ prompt_tokens: 120, completion_tokens: 30, prompt_tokens_details: { cached_tokens: 40, cache_write_tokens: 60, cache_creation_1h_input_tokens: -1 } }));
+  assert.equal(n.finish().cacheWrite1hTokens, undefined);
+});

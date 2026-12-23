@@ -3329,6 +3329,8 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
       // counts above, cache tier included). Absent when the line carried none.
       tinfoil_cost_usd: tinfoilUsage?.costUsd,
       cache_write_tokens: usage.cacheWriteTokens,
+      // The one-hour share of cache_write_tokens; absent when the upstream reports no split.
+      cache_write_1h_tokens: usage.cacheWrite1hTokens,
       // Verbatim reasoning count; hp folds it into billed output ONLY for
       // providers whose descriptor marks reasoning additive (Vertex).
       reasoning_tokens: usage.reasoningTokens,
@@ -6187,7 +6189,15 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
   // dialect (the translation's own tail).
   const translateIn = (raw) => (chosenTranslator ? chosenTranslator.feed(raw) : raw);
   const translateTail = () => (chosenTranslator ? chosenTranslator.finish() : Buffer.alloc(0));
+  // How the upstream ended the answer (#468), as on the chat path: read from
+  // the structure of the upstream's OWN frames, ahead of any translation,
+  // never from their text. A Messages or Responses answer the provider
+  // refused (`stop_reason: refusal`, a content-filter ending, an in-band
+  // error frame) settled here with no outcome on its trace, so horse-power
+  // never saw it. Lands on the trace at settle.
+  const outcome = new UpstreamOutcomeDetector();
   const readUpstream = (raw) => {
+    outcome.feed(raw);
     const bytes = translateIn(raw);
     if (bytes.length > 0) consume(bytes);
     return bytes;
@@ -6227,6 +6237,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
     settled = true;
     ctx.settleSent = true;
     traceRec.mark('end');
+    traceRec.setUpstreamOutcome(outcome.finish());
     counters.streamClosed();
     finalize(traceRec.streamEnd());
     // A JSON answer: its usage block is the authority, read once whole.
@@ -6316,6 +6327,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
         query_source: querySource,
         cache_read_tokens: usage.cacheReadTokens,
         cache_write_tokens: usage.cacheWriteTokens,
+        cache_write_1h_tokens: usage.cacheWrite1hTokens,
         // Verbatim reasoning count where the dialect reports one (Responses:
         // output_tokens_details); hp folds it in only where it is additive.
         reasoning_tokens: usage.reasoningTokens,

@@ -108,6 +108,9 @@ export const FIRST_TOKEN_KINDS = Object.freeze(['content', 'reasoning', 'tool_ca
 export const OUTCOME_FINISH_REASONS = Object.freeze(['stop', 'length', 'content_filter', 'tool_calls', 'function_call', 'error']);
 const OUTCOME_FINISH_SET = new Set(OUTCOME_FINISH_REASONS);
 const OUTCOME_TOKEN_RE = /^[A-Za-z_]{1,40}$/;
+/** Anthropic's refusal categories, identical to upstreamOutcome.REFUSAL_CATEGORIES plus `other`. */
+export const OUTCOME_REFUSAL_CATEGORIES = Object.freeze(['cyber', 'bio', 'frontier_llm', 'reasoning_extraction', 'general_harms', 'cryptanalysis', 'other']);
+const OUTCOME_REFUSAL_CATEGORY_SET = new Set(OUTCOME_REFUSAL_CATEGORIES);
 /** The provider slug shape, identical to upstreamOutcome.providerSlug and hp's mirror. */
 const OUTCOME_PROVIDER_RE = /^[a-z0-9._-]{1,40}$/;
 
@@ -541,6 +544,10 @@ export function sanitizeUpstreamOutcome(o) {
   if (isLabRefusalCode(o.error_type)) out.error_type = o.error_type;
   // The model's structured refusal: a literal true, or absent.
   if (o.refusal === true) out.refusal = true;
+  // Why Anthropic refused (`stop_details.category`): a listed word or `other`.
+  if (typeof o.refusal_category === 'string' && OUTCOME_REFUSAL_CATEGORY_SET.has(o.refusal_category)) {
+    out.refusal_category = o.refusal_category;
+  }
   return Object.keys(out).length > 0 ? out : undefined;
 }
 

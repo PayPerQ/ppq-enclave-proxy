@@ -949,3 +949,20 @@ test('temperature, top_p and top_k are dropped for a model that rejects them, ke
   assert.deepEqual(dropRejectedSamplingParams({ model: 'claude-opus-5-5', max_tokens: 5, ...knobs }), { model: 'claude-opus-5-5', max_tokens: 5 });
   assert.deepEqual(dropRejectedSamplingParams({ model: 'claude-sonnet-4-6', ...knobs }), { model: 'claude-sonnet-4-6', ...knobs });
 });
+
+test('the synthesized usage frame keeps the cache-write split by lifetime', () => {
+  const translator = new MessagesToChatSse({ upstreamModel: 'claude-opus-5-6' });
+  const extractor = new CostExtractor();
+  const stream = [
+    sse({ type: 'message_start', message: { id: 'msg_1h', type: 'message', role: 'assistant', model: 'claude-opus-5-6', usage: { input_tokens: 3, cache_read_input_tokens: 10, cache_creation_input_tokens: 12, cache_creation: { ephemeral_5m_input_tokens: 4, ephemeral_1h_input_tokens: 8 }, output_tokens: 1 } } }),
+    sse({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
+    sse({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'ok' } }),
+    sse({ type: 'content_block_stop', index: 0 }),
+    sse({ type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 5 } }),
+    sse({ type: 'message_stop' }),
+  ].join('');
+  extractor.feed(translator.feed(Buffer.from(stream)));
+  const r = extractor.finish();
+  assert.equal(r.cacheWriteTokens, 12);
+  assert.equal(r.cacheWrite1hTokens, 8);
+});

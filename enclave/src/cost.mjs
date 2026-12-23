@@ -135,6 +135,11 @@ function parseCostingChunk(line, exactCost = false) {
         usage.prompt_tokens_details?.cache_write_tokens ??
         usage.input_tokens_details?.cache_write_tokens ??
         usage.cache_creation_input_tokens;
+      // The one-hour share of the write count: Anthropic's field, or the chat
+      // wire's (Venice, for Claude).
+      const cacheWrite1hTokens =
+        usage.cache_creation?.ephemeral_1h_input_tokens ??
+        usage.prompt_tokens_details?.cache_creation_1h_input_tokens;
       // Reported VERBATIM for hp's settle to interpret per provider: on the
       // Vertex compat surface reasoning is ADDITIVE to completion_tokens and
       // billed at the output rate (hp folds it, descriptor-gated); on the
@@ -169,6 +174,8 @@ function parseCostingChunk(line, exactCost = false) {
           typeof cacheReadTokens === 'number' ? cacheReadTokens : undefined,
         cacheWriteTokens:
           typeof cacheWriteTokens === 'number' ? cacheWriteTokens : undefined,
+        cacheWrite1hTokens:
+          Number.isFinite(cacheWrite1hTokens) && cacheWrite1hTokens >= 0 ? cacheWrite1hTokens : undefined,
         reasoningTokens:
           typeof reasoningTokens === 'number' ? reasoningTokens : undefined,
         webSearchRequests,
@@ -272,6 +279,7 @@ export class CostExtractor {
       generationId: undefined,
       cacheReadTokens: undefined,
       cacheWriteTokens: undefined,
+      cacheWrite1hTokens: undefined,
       reasoningTokens: undefined,
       webSearchRequests: undefined,
       serverToolCalls: undefined,
@@ -368,6 +376,8 @@ export class CostExtractor {
       r.cacheReadTokens = parsed.cacheReadTokens;
     if (parsed.cacheWriteTokens !== undefined)
       r.cacheWriteTokens = parsed.cacheWriteTokens;
+    if (parsed.cacheWrite1hTokens !== undefined)
+      r.cacheWrite1hTokens = parsed.cacheWrite1hTokens;
     if (parsed.reasoningTokens !== undefined)
       r.reasoningTokens = parsed.reasoningTokens;
     if (parsed.webSearchRequests !== undefined)

@@ -275,6 +275,9 @@ function usageFields(usage) {
   const write = optNum(usage.cache_creation_input_tokens);
   if (read !== undefined) out.cacheReadTokens = read;
   if (write !== undefined) out.cacheWriteTokens = write;
+  // The one-hour share of the write count, priced apart from the five-minute one.
+  const write1h = optNum(usage.cache_creation?.ephemeral_1h_input_tokens);
+  if (write1h !== undefined) out.cacheWrite1hTokens = write1h;
   // BYOK bills the provider's inference cost only when the frame carries
   // one; a BYOK-flagged frame without it is billed from OpenRouter's `cost`,
   // Exa charge included, and must not report itself as BYOK (horse-power
