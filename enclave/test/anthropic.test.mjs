@@ -5,6 +5,8 @@ import {
   toMessagesRequest,
   buildAnthropicRequest,
   MessagesToChatSse,
+  addAnthropicBeta,
+  withThinkingBlockDrop,
 } from '../src/anthropic.mjs';
 import { CostExtractor } from '../src/cost.mjs';
 import { directResponseRewriter } from '../src/rebrand.mjs';
@@ -965,4 +967,56 @@ test('the synthesized usage frame keeps the cache-write split by lifetime', () =
   const r = extractor.finish();
   assert.equal(r.cacheWriteTokens, 12);
   assert.equal(r.cacheWrite1hTokens, 8);
+});
+
+// ---------------------------------------------------------------------------
+// withThinkingBlockDrop (horse-power #1746)
+// ---------------------------------------------------------------------------
+
+const REPLAYED = [
+  { role: 'user', content: 'q' },
+  { role: 'assistant', content: [{ type: 'thinking', thinking: '', signature: 'sig' }, { type: 'text', text: 'a' }] },
+  { role: 'user', content: 'next' },
+];
+const DROP = { prefix_mismatch_behavior: 'drop_block' };
+
+test('withThinkingBlockDrop: a replayed thinking block on the anthropic provider gets drop_block and the beta', () => {
+  for (const type of ['adaptive', 'enabled']) {
+    const body = { model: 'claude-opus-5-6', thinking: { type, display: 'summarized' }, messages: REPLAYED };
+    const out = withThinkingBlockDrop(body, 'anthropic');
+    assert.equal(out.beta, true);
+    assert.deepEqual(out.body.thinking, { type, display: 'summarized', block_binding: DROP });
+    assert.equal(body.thinking.block_binding, undefined, 'the body it was given is not mutated');
+    assert.equal(out.body.messages, REPLAYED);
+  }
+  const redacted = [{ role: 'assistant', content: [{ type: 'redacted_thinking', data: 'x' }] }];
+  assert.equal(withThinkingBlockDrop({ thinking: { type: 'adaptive' }, messages: redacted }, 'anthropic').beta, true);
+});
+
+test('withThinkingBlockDrop: left alone everywhere else', () => {
+  const same = (body, provider = 'anthropic') => {
+    const out = withThinkingBlockDrop(body, provider);
+    assert.equal(out.beta, false);
+    assert.equal(out.body, body);
+  };
+  const thinking = { type: 'adaptive' };
+  same({ thinking, messages: REPLAYED }, 'respan');
+  same({ thinking, messages: [{ role: 'user', content: 'q' }] });
+  same({ thinking, messages: [{ role: 'user', content: [{ type: 'thinking', thinking: 'x' }] }] });
+  same({ messages: REPLAYED });
+  same({ thinking: null, messages: REPLAYED });
+  same({ thinking: { block_binding: DROP }, messages: REPLAYED });
+  same({ thinking: { type: 'disabled' }, messages: REPLAYED });
+  same({ thinking: { type: 'between_tools' }, messages: REPLAYED });
+  same({ thinking: { type: 'adaptive', block_binding: { prefix_mismatch_behavior: 'error' } }, messages: REPLAYED });
+  same({ thinking, messages: 'nope' });
+  same(undefined);
+});
+
+test('addAnthropicBeta: appended once, the caller’s values kept', () => {
+  assert.equal(addAnthropicBeta(undefined, 'b'), 'b');
+  assert.equal(addAnthropicBeta('', 'b'), 'b');
+  assert.equal(addAnthropicBeta('a', 'b'), 'a,b');
+  assert.equal(addAnthropicBeta('a, b', 'b'), 'a,b');
+  assert.equal(addAnthropicBeta(['a'], 'b'), 'b');
 });

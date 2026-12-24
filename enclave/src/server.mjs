@@ -177,7 +177,15 @@ import * as piiChatDialect from './pii/dialects/chat.mjs';
 import * as piiMessagesDialect from './pii/dialects/messages.mjs';
 import * as piiResponsesDialect from './pii/dialects/responses.mjs';
 import { buildBedrockRequest, buildOpenAIResponsesRequest, ResponsesToChatSse, ResponsesJsonToChat } from './bedrock.mjs';
-import { ANTHROPIC_VERSION, buildAnthropicRequest, claudeThinkingDisplayFor, MessagesToChatSse } from './anthropic.mjs';
+import {
+  ANTHROPIC_VERSION,
+  THINKING_BINDING_BETA,
+  addAnthropicBeta,
+  buildAnthropicRequest,
+  claudeThinkingDisplayFor,
+  MessagesToChatSse,
+  withThinkingBlockDrop,
+} from './anthropic.mjs';
 import { BedrockCredsHolder } from './bedrockCreds.mjs';
 import { VertexTokenMinter } from './vertexAuth.mjs';
 import { resolveHpkeIdentity } from './hpkeIdentity.mjs';
@@ -5647,6 +5655,10 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
         if (typeof req.headers[h] === 'string') directHeaders[h] = req.headers[h];
       }
     }
+    // A beta the projection's own addition needs (messages.mjs directProject).
+    for (const beta of projected.addBetas ?? []) {
+      directHeaders['anthropic-beta'] = addAnthropicBeta(directHeaders['anthropic-beta'], beta);
+    }
     // Anthropic requires the version header; a caller that sent none gets
     // the one the chat path pins.
     if (cand.api_style === 'anthropic' && typeof directHeaders['anthropic-version'] !== 'string') {
@@ -6747,7 +6759,9 @@ async function handleCountTokens(req, res) {
       'not_found_error',
     );
   }
-  const bodyStr = JSON.stringify(projectCountTokensBody(body, firstPartyId));
+  // count_tokens runs the same check on replayed thinking as /v1/messages.
+  const counted = withThinkingBlockDrop(projectCountTokensBody(body, firstPartyId), 'anthropic');
+  const bodyStr = JSON.stringify(counted.body);
   const headers = {
     host: cfg.anthropicHost,
     'content-type': 'application/json',
@@ -6756,6 +6770,7 @@ async function handleCountTokens(req, res) {
     'anthropic-version': typeof req.headers['anthropic-version'] === 'string' ? req.headers['anthropic-version'] : '2023-06-01',
   };
   if (typeof req.headers['anthropic-beta'] === 'string') headers['anthropic-beta'] = req.headers['anthropic-beta'];
+  if (counted.beta) headers['anthropic-beta'] = addAnthropicBeta(headers['anthropic-beta'], THINKING_BINDING_BETA);
   const attempt = await attemptUpstream(
     { host: '127.0.0.1', port, servername: cfg.anthropicHost, method: 'POST', path: COUNT_TOKENS_UPSTREAM_PATH, headers },
     bodyStr,

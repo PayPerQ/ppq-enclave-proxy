@@ -22,7 +22,13 @@
 import { loadTokenizer, measureInput, TOKENIZE_SLICE_CHARS } from './inputEstimate.mjs';
 import { ERROR_CODES } from './errorReport.mjs';
 import { ANTHROPIC_WIRE_PROVIDERS, hasMessageOutputConfig, hasToolAdditionBlock, projectAllowedFields } from './eligibility.mjs';
-import { applyAnthropicWireParameters, dropRejectedSamplingParams, hasRejectedSamplingParams } from './anthropic.mjs';
+import {
+  THINKING_BINDING_BETA,
+  applyAnthropicWireParameters,
+  dropRejectedSamplingParams,
+  hasRejectedSamplingParams,
+  withThinkingBlockDrop,
+} from './anthropic.mjs';
 import { messagesToResponsesRequest, ResponsesToMessagesSse, ResponsesJsonToMessages } from './responsesMessages.mjs';
 import { messagesToChatRequest, ChatToMessagesSse, ChatJsonToMessages } from './chatMessages.mjs';
 import { buildMessagesChatBody, MESSAGES_CHAT_TRANSLATED_PROVIDERS, VENICE_CLAUDE_PROVIDER } from './upstreams.mjs';
@@ -810,11 +816,16 @@ export const MESSAGES_DIALECT = Object.freeze({
       // on Anthropic's wire (anthropic.mjs rejectsSamplingParams): sent as
       // is, they are answered 400 by both, and OpenRouter served the request.
       const dropSampling = ANTHROPIC_WIRE_PROVIDERS.has(row.provider) && hasRejectedSamplingParams(projected);
-      if (!safeguards && !dropSampling && row.provider !== 'respan') return { body: projected };
+      // A replayed thinking block Anthropic would refuse is dropped by it
+      // instead (anthropic.mjs withThinkingBlockDrop); `addBetas` carries the
+      // beta that enables the field to the relay's header.
+      const bound = withThinkingBlockDrop(projected, row.provider);
+      const binding = bound.beta ? { addBetas: [THINKING_BINDING_BETA] } : null;
+      if (!safeguards && !dropSampling && row.provider !== 'respan') return { body: bound.body, ...binding };
       // A copy when a field is added or removed: `projected` may share the caller's body.
-      const out = { ...projected, ...safeguards };
+      const out = { ...bound.body, ...safeguards };
       if (dropSampling) dropRejectedSamplingParams(out);
-      return { body: applyAnthropicWireParameters(out, row.provider) };
+      return { body: applyAnthropicWireParameters(out, row.provider), ...binding };
     }
     const translated = messagesToResponsesRequest(projected);
     if (translated.skip) return translated;

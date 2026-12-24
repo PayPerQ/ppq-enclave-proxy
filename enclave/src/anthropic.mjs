@@ -667,6 +667,62 @@ export function applyAnthropicWireParameters(body, provider) {
   return body;
 }
 
+/** The beta that enables `thinking.block_binding`. */
+export const THINKING_BINDING_BETA = 'thinking-binding-controls-2026-08-01';
+
+// `block_binding` is refused under any other `thinking.type`, and without one
+// on some models (probed 2026-12-24).
+const BLOCK_BINDING_THINKING_TYPES = new Set(['adaptive', 'enabled']);
+
+function replaysThinking(messages) {
+  return (
+    Array.isArray(messages) &&
+    messages.some(
+      (m) =>
+        m?.role === 'assistant' &&
+        Array.isArray(m.content) &&
+        m.content.some((b) => b?.type === 'thinking' || b?.type === 'redacted_thinking'),
+    )
+  );
+}
+
+/**
+ * Anthropic's own API answers 400 to a replayed thinking block it did not
+ * produce for this exact conversation, which is every block a turn served by
+ * another upstream left in the history (horse-power #1746). `drop_block` has
+ * it leave the block out and answer. Set for the `anthropic` provider only
+ * (Respan serves such a history as is), only when the history replays
+ * thinking, and never over a caller's own `block_binding`. The prompt cache
+ * is unaffected by the field. The chat path needs none of this: its
+ * translation never replays thinking to this provider. Returns the body to
+ * send (a copy when changed) and whether THINKING_BINDING_BETA must ride
+ * with it.
+ */
+export function withThinkingBlockDrop(body, provider) {
+  const thinking = body?.thinking;
+  if (
+    provider !== 'anthropic' ||
+    thinking === null ||
+    typeof thinking !== 'object' ||
+    Array.isArray(thinking) ||
+    !BLOCK_BINDING_THINKING_TYPES.has(thinking.type) ||
+    thinking.block_binding !== undefined ||
+    !replaysThinking(body.messages)
+  ) {
+    return { body, beta: false };
+  }
+  return {
+    body: { ...body, thinking: { ...thinking, block_binding: { prefix_mismatch_behavior: 'drop_block' } } },
+    beta: true,
+  };
+}
+
+/** An `anthropic-beta` header value with `beta` added, once. */
+export function addAnthropicBeta(headerValue, beta) {
+  const current = typeof headerValue === 'string' ? headerValue.split(',').map((v) => v.trim()).filter(Boolean) : [];
+  return current.includes(beta) ? current.join(',') : [...current, beta].join(',');
+}
+
 /**
  * Build the outbound /v1/messages request for an anthropic candidate, or a
  * skip reason — the anthropic twin of buildDirectRequest/buildBedrockRequest.

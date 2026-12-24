@@ -255,6 +255,25 @@ test('/v1/messages: an Anthropic first-party candidate serves the dialect direct
     assert.equal(sentNoVersion.headers['anthropic-version'], '2023-06-01', 'the default version when the caller sent none');
     assert.equal(or.seen.length, 0);
     await waitFor(() => hp.settles.find((s) => s.request_id === 'req-noversion'), `the no-version settle\n${logs}`);
+    // horse-power #1746: a history that replays a thinking block goes out
+    // with drop_block and the beta that enables it, beside the caller's own.
+    const replayed = [
+      { role: 'user', content: 'q' },
+      { role: 'assistant', content: [{ type: 'thinking', thinking: '', signature: 'sig' }, { type: 'text', text: 'a' }] },
+      { role: 'user', content: 'next' },
+    ];
+    const bound = await post(inboundPort, '/v1/messages', REQ({ messages: replayed, thinking: { type: 'adaptive' } }), { 'x-request-id': 'req-bound', 'anthropic-beta': 'interleaved-thinking-2025-05-14' });
+    assert.equal(bound.status, 200, bound.body);
+    const sentBound = an.seen.at(-1);
+    assert.deepEqual(sentBound.body.thinking, { type: 'adaptive', block_binding: { prefix_mismatch_behavior: 'drop_block' } });
+    assert.equal(sentBound.headers['anthropic-beta'], 'interleaved-thinking-2025-05-14,thinking-binding-controls-2026-08-01');
+    assert.equal(or.seen.length, 0);
+    await waitFor(() => hp.settles.find((s) => s.request_id === 'req-bound'), `the bound settle\n${logs}`);
+    const unbound = await post(inboundPort, '/v1/messages', REQ({ thinking: { type: 'adaptive' } }), { 'x-request-id': 'req-unbound' });
+    assert.equal(unbound.status, 200, unbound.body);
+    assert.deepEqual(an.seen.at(-1).body.thinking, { type: 'adaptive' }, 'no replayed thinking, the body as the caller sent it');
+    assert.equal(an.seen.at(-1).headers['anthropic-beta'], undefined);
+    await waitFor(() => hp.settles.find((s) => s.request_id === 'req-unbound'), `the unbound settle\n${logs}`);
     // …and a caller's own, non-default version is preserved, never replaced
     // by the pinned one.
     const ownVersion = await post(inboundPort, '/v1/messages', REQ(), { 'x-request-id': 'req-ownversion', 'anthropic-version': '2024-10-22' });
