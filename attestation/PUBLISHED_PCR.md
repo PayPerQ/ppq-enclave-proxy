@@ -8,6 +8,23 @@ Rebuild from the tagged commit with `./scripts/build-enclave.sh` and confirm you
 get the identical `PCR0`. If it matches, the running enclave is provably built
 from this source.
 
+## v0.115.0 (2026-12-24) — A provider.only list is an allow-list of who may serve the request (#605)
+
+- A request's `provider.only` list is honoured by a direct route when that route's provider is one of the entries. Before, every entry had to name it, so a list such as `["anthropic", "google-vertex"]` was served through OpenRouter. `provider.order` is unchanged: its first entry must still name the route's provider.
+- A `provider.only` entry naming `anthropic` is served by Anthropic's own API and no longer by the Respan gateway in front of it: the list restricts who may serve the request, and a gateway is one more party than it names. `only: ["respan"]` selects the gateway. A `provider.order` naming `anthropic` is a preference and is served as before.
+- A `provider.only` or `provider.order` entry naming a Vertex region (`google-vertex/us-east5`) no longer counts as the direct Vertex route, which is served from the global endpoint only. Such a request goes to OpenRouter, where the region is applied. `google-vertex` and `google-vertex/global` still do.
+- Built on v0.114.0 (`029a374`) with #605 alone. Backend counterpart: PayPerQ/horse-power#1742.
+
+| | |
+|---|---|
+| PCR0 | `7ce93feb0652d6452a386ebf15ea7fc1b5619ea0cb68be3525066cb1f409ee0b940367aa95519f0b0d487e142dbcf158` |
+| PCR1 | `4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493` (unchanged) |
+| PCR2 | `3d471412a17a18249f0f9e395c655bdfb80826ca2224761a498e8e84e6994c09ede6ddd15fd99f7910daf8d3cfa21433` |
+| Source | `8208047` |
+| Build | run 51468682262 |
+| Cutover | run 51473505921; fleet refresh 51475013734, Successful (00:45Z–01:07Z) |
+| Previous | `64f0fc0f3d4f23805714ed5055a73cc87e34321fe328f13184656508c0ebf207a10151124945f8e6c0901d246aa97308` (v0.114.0) pruned |
+
 ## v0.114.0 (2026-12-23) — Response trailers are announced only to a client that can receive them (#603); arlen-1 may be served by Abliteration AI, with Venice as its fallback (#604)
 
 - On the routes the enclave proxies to horse-power, a response's `Trailer` header is relayed only to an HTTP/1.1 client, and not on `HEAD` or on a response with no body or a declared `content-length`. Every other client receives the same response without that header.
