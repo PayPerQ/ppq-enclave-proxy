@@ -501,6 +501,13 @@ test('/v1/messages is served in-enclave: verbatim frames, a settle hp can price,
     await new Promise((r) => setTimeout(r, 300));
     assert.equal(hp.settles.some((s) => s.request_id === 'req-count'), false, 'count_tokens never settles');
 
+    // …and a history that replays thinking is counted with drop_block, as it is served (horse-power #1746).
+    const countedReplay = await post(inboundPort, '/v1/messages/count_tokens', { model: 'anthropic/claude-sonnet-4.6', thinking: { type: 'adaptive' }, messages: [{ role: 'user', content: 'q' }, { role: 'assistant', content: [{ type: 'thinking', thinking: '', signature: 'sig' }, { type: 'text', text: 'a' }] }, { role: 'user', content: 'next' }] }, { 'x-request-id': 'req-count-replay', 'anthropic-beta': 'token-efficient-tools-2025-02-19' });
+    assert.equal(countedReplay.status, 200, countedReplay.body);
+    const countReplaySent = up.seen.filter((s) => s.path === '/v1/messages/count_tokens').at(-1);
+    assert.deepEqual(countReplaySent.body.thinking, { type: 'adaptive', block_binding: { prefix_mismatch_behavior: 'drop_block' } });
+    assert.equal(countReplaySent.headers['anthropic-beta'], 'token-efficient-tools-2025-02-19,thinking-binding-controls-2026-08-01');
+
     // 8. A caller id outside the correlation-id shape never reaches hp: the
     // settle (and everything else) carries an enclave-minted id instead.
     // Node's parser accepts tabs and Latin-1 at any length below its 16 KB
