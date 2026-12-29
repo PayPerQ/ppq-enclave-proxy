@@ -22,7 +22,8 @@
 import { loadTokenizer, measureInput, TOKENIZE_SLICE_CHARS } from './inputEstimate.mjs';
 import { ERROR_CODES } from './errorReport.mjs';
 import { ANTHROPIC_WIRE_PROVIDERS, hasMessageOutputConfig, hasToolAdditionBlock, projectAllowedFields } from './eligibility.mjs';
-import { applyAnthropicWireParameters, dropRejectedSamplingParams, hasRejectedSamplingParams } from './anthropic.mjs';
+import { applyAnthropicWireParameters, dropRejectedSamplingParams, hasAnthropicWireParameters, hasRejectedSamplingParams } from './anthropic.mjs';
+import { unsupportedVertexBeta, vertexClaudePath, VERTEX_CLAUDE_PROVIDER } from './vertexClaude.mjs';
 import { messagesToResponsesRequest, ResponsesToMessagesSse, ResponsesJsonToMessages } from './responsesMessages.mjs';
 import { messagesToChatRequest, ChatToMessagesSse, ChatJsonToMessages } from './chatMessages.mjs';
 import { buildMessagesChatBody, MESSAGES_CHAT_TRANSLATED_PROVIDERS, VENICE_CLAUDE_PROVIDER } from './upstreams.mjs';
@@ -767,7 +768,9 @@ export const MESSAGES_DIALECT = Object.freeze({
   // translation in its Claude mode.
   // Fireworks Spot (fireworksSpot.mjs) speaks this dialect natively on the
   // same path as Fireworks (probed 2026-12-15, router id and `service_tier`).
-  directProviders: new Set(['fireworks', FIREWORKS_SPOT_PROVIDER, 'openai', 'azure', 'anthropic', 'respan', 'venice', 'abliteration', VENICE_CLAUDE_PROVIDER]),
+  // Claude on Vertex (horse-power #1758) speaks this dialect natively, on the
+  // model's own path and with the body vertexClaude.mjs describes.
+  directProviders: new Set(['fireworks', FIREWORKS_SPOT_PROVIDER, 'openai', 'azure', 'anthropic', 'respan', VERTEX_CLAUDE_PROVIDER, 'venice', 'abliteration', VENICE_CLAUDE_PROVIDER]),
   // The gate and projection this dialect's direct attempt uses (the relay is
   // dialect-generic since horse-power #1156): the shared chat/messages gate
   // under its /messages rules, then the Messages allowlist projection — sent
@@ -796,6 +799,11 @@ export const MESSAGES_DIALECT = Object.freeze({
         const missing = missingBetaSkip(body, headers?.['anthropic-beta']);
         if (missing) return missing;
       }
+      // Vertex answers 400 to a beta it does not know, whatever the body.
+      if (row.provider === VERTEX_CLAUDE_PROVIDER) {
+        const beta = unsupportedVertexBeta(headers?.['anthropic-beta'], candidate);
+        if (beta) return { skip: 'unsupported_beta', offendingField: beta };
+      }
       // Anthropic `safeguards`: forwarded only to a provider on Anthropic's
       // own wire, and only with the beta that enables it (without it the
       // field is answered 400, by Anthropic and through Respan alike; probed
@@ -810,7 +818,7 @@ export const MESSAGES_DIALECT = Object.freeze({
       // on Anthropic's wire (anthropic.mjs rejectsSamplingParams): sent as
       // is, they are answered 400 by both, and OpenRouter served the request.
       const dropSampling = ANTHROPIC_WIRE_PROVIDERS.has(row.provider) && hasRejectedSamplingParams(projected);
-      if (!safeguards && !dropSampling && row.provider !== 'respan') return { body: projected };
+      if (!safeguards && !dropSampling && !hasAnthropicWireParameters(row.provider)) return { body: projected };
       // A copy when a field is added or removed: `projected` may share the caller's body.
       const out = { ...projected, ...safeguards };
       if (dropSampling) dropRejectedSamplingParams(out);
@@ -836,10 +844,14 @@ export const MESSAGES_DIALECT = Object.freeze({
   // any other shape yields null and the candidate is skipped by name. An
   // OpenAI candidate's path IS the Responses surface the translation posts to,
   // and an Anthropic candidate's path IS /v1/messages (hp names it so on
-  // both dialects).
-  directPathFor: (chatPath, provider) => {
+  // both dialects). A Vertex Claude candidate's path names its model.
+  directPathFor: (chatPath, provider, { stream = true, upstreamModel } = {}) => {
     if (provider === 'openai' || provider === 'azure') {
       return typeof chatPath === 'string' && /\/responses$/.test(chatPath) ? chatPath : null;
+    }
+    // Vertex: the model's own path, the verb chosen by the caller's mode.
+    if (provider === VERTEX_CLAUDE_PROVIDER) {
+      return vertexClaudePath({ path: chatPath, upstream_model: upstreamModel }, stream);
     }
     if (ANTHROPIC_WIRE_PROVIDERS.has(provider)) {
       return typeof chatPath === 'string' && /\/v1\/messages$/.test(chatPath) ? chatPath : null;

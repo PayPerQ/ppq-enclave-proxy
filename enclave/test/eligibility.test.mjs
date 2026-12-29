@@ -915,12 +915,12 @@ test('venice: a malformed tools value does not throw (CodeRabbit, #263)', () => 
 
 test('provider sets match horse-power (services/directProviders/types.ts)', () => {
   assert.deepEqual([...WEB_SEARCH_DIRECT_PROVIDERS].sort(), ['abliteration', 'venice']);
-  assert.deepEqual([...IMAGE_DIRECT_PROVIDERS].sort(), ['abliteration', 'anthropic', 'azure', 'bedrock', 'fireworks', 'fireworks-spot', 'foundry', 'openai', 'respan', 'venice', 'venice-claude', 'vertex']);
+  assert.deepEqual([...IMAGE_DIRECT_PROVIDERS].sort(), ['abliteration', 'anthropic', 'azure', 'bedrock', 'fireworks', 'fireworks-spot', 'foundry', 'openai', 'respan', 'venice', 'venice-claude', 'vertex', 'vertex-claude']);
   assert.deepEqual([...DATA_COLLECTION_DENY_PROVIDERS].sort(), ['anthropic', 'azure', 'bedrock', 'fireworks', 'openai', 'vertex']);
   assert.deepEqual([...VERBOSITY_DIRECT_PROVIDERS].sort(), ['azure', 'bedrock', 'openai']);
   assert.deepEqual([...RESPONSES_DIRECT_PROVIDERS].sort(), ['azure', 'bedrock', 'openai']);
   assert.deepEqual([...FIREWORKS_WIRE_PROVIDERS].sort(), ['fireworks', 'fireworks-spot', 'foundry']);
-  assert.deepEqual([...ANTHROPIC_WIRE_PROVIDERS].sort(), ['anthropic', 'respan']);
+  assert.deepEqual([...ANTHROPIC_WIRE_PROVIDERS].sort(), ['anthropic', 'respan', 'vertex-claude']);
   assert.deepEqual([...TOOL_RESULT_IMAGE_PROVIDERS].sort(), ['fireworks', 'fireworks-spot']);
   assert.deepEqual([...CLAUDE_CHAT_WIRE_PROVIDERS].sort(), ['venice-claude']);
 });

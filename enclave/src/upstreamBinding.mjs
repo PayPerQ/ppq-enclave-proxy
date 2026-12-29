@@ -57,7 +57,9 @@ export const FAMILY_BINDINGS = Object.freeze({
   // it to model ids that name Anthropic as the upstream.
   // `api.venice.ai` serves Claude on its chat wire (horse-power #1571), as
   // provider `venice-claude` only (FAMILY_HOST_PROVIDERS).
-  'anthropic/': ['api.anthropic.com', 'gateway.respan.ai', 'api.venice.ai'],
+  // `aiplatform.googleapis.com` is Vertex's Anthropic publisher endpoint
+  // (horse-power #1758), as provider `vertex-claude` only.
+  'anthropic/': ['api.anthropic.com', 'gateway.respan.ai', 'api.venice.ai', 'aiplatform.googleapis.com'],
   // OpenAI frontier models are served from Bedrock's OpenAI-Responses surface
   // (bedrock-mantle), the only endpoint that carries them. Two regions are
   // provisioned, so both are legitimate.
@@ -134,7 +136,11 @@ export const FAMILY_HOST_PROVIDERS = Object.freeze({
   'anthropic/': Object.freeze({
     'gateway.respan.ai': Object.freeze(['respan']),
     'api.venice.ai': Object.freeze(['venice-claude']),
+    'aiplatform.googleapis.com': Object.freeze(['vertex-claude']),
   }),
+  // The Vertex host also carries the Claude models; a Google model is served
+  // there by `vertex` only.
+  'google/': Object.freeze({ 'aiplatform.googleapis.com': Object.freeze(['vertex']) }),
 });
 
 /**
@@ -347,6 +353,15 @@ export const PROVIDER_BINDINGS = Object.freeze({
   // global host has a tunnel; a regional `<loc>-aiplatform.googleapis.com`
   // candidate would be skipped for want of a port before reaching here.
   vertex: Object.freeze({ hosts: Object.freeze(['aiplatform.googleapis.com']), key_ref: 'vertex', api_style: 'openai' }),
+  // Claude on Vertex's Anthropic publisher endpoint (horse-power #1758): the
+  // same host and minted token on the Messages wire, Claude ids only. The
+  // request path is held to the candidate's model by vertexClaude.mjs.
+  'vertex-claude': Object.freeze({
+    hosts: Object.freeze(['aiplatform.googleapis.com']),
+    key_ref: 'vertex',
+    api_style: 'anthropic',
+    upstream_model: /^claude-[a-z0-9-]+$/,
+  }),
   // Must equal TINFOIL_HOST in tinfoil.mjs (and the 'private/' family above).
   // Also the router Voxtral TTS is sealed to (#397), under the speech dialect.
   tinfoil: Object.freeze({

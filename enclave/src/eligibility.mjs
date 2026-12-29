@@ -787,9 +787,11 @@ export const FIREWORKS_WIRE_PROVIDERS = new Set(['fireworks', 'foundry', 'firewo
  * message-level `cache_control` and assistant reasoning parts are kept for
  * the translator, and /v1/messages is sent as is. `respan` is Respan's
  * gateway serving the same Claude models on the same wire (horse-power
- * #1462). Mirror of hp types.ts ANTHROPIC_WIRE_PROVIDERS.
+ * #1462). `vertex-claude` is Vertex's Anthropic publisher endpoint
+ * (horse-power #1758, vertexClaude.mjs). Mirror of hp types.ts
+ * ANTHROPIC_WIRE_PROVIDERS.
  */
-export const ANTHROPIC_WIRE_PROVIDERS = new Set(['anthropic', 'respan']);
+export const ANTHROPIC_WIRE_PROVIDERS = new Set(['anthropic', 'respan', 'vertex-claude']);
 
 /**
  * Direct providers whose /v1/messages takes an image block inside a
@@ -878,6 +880,9 @@ export const IMAGE_DIRECT_PROVIDERS = new Set([
   // Respan (horse-power #1462): the same Messages wire and image blocks as
   // the row above. Row-gated. Mirror of hp.
   'respan',
+  // Claude on Vertex (horse-power #1758): the same wire and image blocks
+  // (probed 2026-12-29). Row-gated. Mirror of hp.
+  'vertex-claude',
   'bedrock',
   'venice',
   // Claude on Venice's chat wire (horse-power #1571). Row-gated; upstreams.mjs
@@ -980,6 +985,9 @@ const OPENROUTER_PROVIDER_REFS = {
   'venice-claude': ['venice-claude', 'venice', 'anthropic'],
   // Fireworks at its Spot tier: a caller ignoring `fireworks` is kept off it.
   'fireworks-spot': ['fireworks-spot', 'fireworks'],
+  // Claude on Vertex (horse-power #1758): the `vertex` row's names. Not
+  // `anthropic`: OpenRouter serves a caller ignoring Anthropic from Vertex.
+  'vertex-claude': ['vertex-claude', 'google-vertex', 'google', 'vertex'],
 };
 
 /**
@@ -1020,6 +1028,9 @@ const OPENROUTER_PROVIDER_PIN_REFS = {
   'venice-claude': ['venice-claude'],
   // Fireworks at its Spot tier is the inference a pin on `fireworks` asks for.
   'fireworks-spot': ['fireworks', 'fireworks-spot'],
+  // Claude on Vertex (horse-power #1758) is what OpenRouter's `google-vertex`
+  // serves for a Claude model. Not an alias for `anthropic`.
+  'vertex-claude': ['google-vertex', 'vertex', 'vertex-claude'],
 };
 
 /**
@@ -1031,6 +1042,26 @@ const OPENROUTER_PROVIDER_PIN_REFS = {
  * Mirror of hp eligibility.ts.
  */
 const GATEWAY_ALIASES = { respan: ['anthropic'] };
+
+/**
+ * Providers an `order` may name AHEAD of the row's own and still be this
+ * row's: the ones whose rows are tried before it for the same model. The
+ * caller's `order: ['anthropic', 'google-vertex']` asks for Anthropic first
+ * and Vertex second, and the Vertex Claude row sits behind the Anthropic row,
+ * so by the time it is judged the first choice has had its turn. For every
+ * other row the first entry must name the row. Mirror of hp eligibility.ts.
+ */
+const ORDER_PREDECESSORS = { 'vertex-claude': ['anthropic'] };
+
+/** True when `order` reaches an entry naming the row past nothing but its predecessors. */
+function orderNamesRow(order, row, pinsRow) {
+  const ahead = ORDER_PREDECESSORS[row.provider] ?? [];
+  for (const entry of order) {
+    if (pinsRow(entry)) return true;
+    if (!ahead.includes(normalizeOrProviderRef(entry))) return false;
+  }
+  return false;
+}
 
 /** Lowercase, drop an endpoint variant (`fireworks/fast` → `fireworks`), spaces → dashes. */
 function normalizeOrProviderRef(ref) {
@@ -1117,11 +1148,12 @@ export const SINGLE_ROUTE_PROVIDERS = new Set(['venice', 'abliteration']);
  * Vertex row: the row is served from the global endpoint only
  * (upstreamBinding.mjs), and `provider` is never forwarded, so the region
  * would be dropped silently. `google-vertex` and `google-vertex/global` are
- * this row. Other providers' suffixes are endpoint variants (`fireworks/fast`)
- * and stay as they were. Mirror of hp eligibility.ts.
+ * this row. The same holds for the Claude row on Vertex. Other providers'
+ * suffixes are endpoint variants (`fireworks/fast`) and stay as they were.
+ * Mirror of hp eligibility.ts.
  */
 function namesUnservedRegion(entry, row) {
-  if (row.provider !== 'vertex') return false;
+  if (row.provider !== 'vertex' && row.provider !== 'vertex-claude') return false;
   const suffix = entry.trim().toLowerCase().split('/')[1];
   return !!suffix && suffix !== 'global';
 }
@@ -1162,8 +1194,9 @@ export function unabsorbableProviderMember(p, row) {
   if ('ignore' in p && (!isProviderList(p.ignore) || p.ignore.some(excludesRow))) return 'ignore';
   // An `order` is a preference: on a single-route row it is absorbed whoever
   // it names, as long as it is a list. Elsewhere its first entry must name
-  // the row's provider, as before.
-  if ('order' in p && (!isProviderList(p.order) || p.order.length === 0 || (!singleRoute && !pinsRow(p.order[0])))) return 'order';
+  // the row's provider, or follow only providers tried ahead of the row
+  // (ORDER_PREDECESSORS).
+  if ('order' in p && (!isProviderList(p.order) || p.order.length === 0 || (!singleRoute && !orderNamesRow(p.order, row, pinsRow)))) return 'order';
   if ('only' in p && (!isProviderList(p.only) || p.only.length === 0 || !p.only.some(permitsRow))) return 'only';
   return undefined;
 }
