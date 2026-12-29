@@ -39,9 +39,13 @@ export function vertexClaudePath(candidate, stream) {
   return `${m[1]}${m[2]}:${stream ? 'streamRawPredict' : 'rawPredict'}`;
 }
 
-/** A Messages body in the endpoint's form. Returns a new object. */
+/**
+ * A Messages body in the endpoint's form: no `model`, and the enclave's
+ * `anthropic_version`, whatever the body carried under that name. Returns a
+ * new object.
+ */
 export function toVertexClaudeBody(body) {
-  const { model: _model, ...rest } = body;
+  const { model: _model, anthropic_version: _version, ...rest } = body;
   return { anthropic_version: VERTEX_ANTHROPIC_VERSION, ...rest };
 }
 

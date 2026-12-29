@@ -467,7 +467,7 @@ test('toVertexClaudeBody: no model, the body version, the caller’s object unto
   assert.deepEqual(out, { anthropic_version: 'vertex-2023-10-16', max_tokens: 5, messages: body.messages, stream: true });
   assert.equal(body.model, MODEL_ID);
   // A caller cannot name another version: the enclave's value is the only one.
-  assert.equal(toVertexClaudeBody({ anthropic_version: 'x' }).anthropic_version, 'x', 'the projection drops the caller’s field before this runs');
+  assert.deepEqual(toVertexClaudeBody({ anthropic_version: 'x', model: MODEL_ID }), { anthropic_version: 'vertex-2023-10-16' });
 });
 
 test('unsupportedVertexBeta: the probed list, or hp’s when it sends a well-formed one', () => {
