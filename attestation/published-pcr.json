@@ -20,16 +20,15 @@
   ],
   "updated": "2026-12-30",
   "current": {
-    "version": "v0.116.0",
+    "version": "v0.117.0",
     "date": "2026-12-30",
-    "source_commit": "f416bf9",
-    "pcr0": "2880d29b193e25dac0f933f093aebe5afdc283909085115dc0965553095ed6502135429f4f0b3bd319cae0d7fdd50a66",
+    "source_commit": "36dad1a",
+    "pcr0": "7afddf743fa753f4170119add47a29ecfbcfaa3bff8221fce1e485155464bc4724472039bfcef8f16fa03acef3b5564f",
     "pcr1": "4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493",
-    "pcr2": "3fcee93d4154ab50fb69b5f6f96dd5a011652b6d6fc25f3c2473bf25a9beb270a86c250ae4d207d65ac460ac30ce5576"
+    "pcr2": "7b4bb99bbc73cef393cdcfb98ea9925cf5b83e90b80503dfcd1b6a5f15bf04b8d7dbd41da05772f38b886e9966851452"
   },
   "accepted_pcr0": [
-    "7afddf743fa753f4170119add47a29ecfbcfaa3bff8221fce1e485155464bc4724472039bfcef8f16fa03acef3b5564f",
-    "2880d29b193e25dac0f933f093aebe5afdc283909085115dc0965553095ed6502135429f4f0b3bd319cae0d7fdd50a66"
+    "7afddf743fa753f4170119add47a29ecfbcfaa3bff8221fce1e485155464bc4724472039bfcef8f16fa03acef3b5564f"
   ],
   "provenance": {
     "repo": "PayPerQ/ppq-enclave-proxy",

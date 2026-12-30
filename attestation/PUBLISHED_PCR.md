@@ -8,6 +8,26 @@ Rebuild from the tagged commit with `./scripts/build-enclave.sh` and confirm you
 get the identical `PCR0`. If it matches, the running enclave is provably built
 from this source.
 
+## v0.117.0 (2026-12-30) — A failed provider attempt records the kind of error, the provider's request id and the rate limit spent, and the request shape counts content blocks by type (#608)
+
+- When a provider answers 4xx or 5xx (other than 401 and 429; a 5xx body was not read before), **its error message is now tested against a fixed list of wordings** (Anthropic's, Fireworks' and Gemini's), and the name of the first that matches is recorded: `category`, one of a closed set such as `thinking_signature`, `tool_use_unanswered`, `prompt_too_long`. Until now the message was not read at all. The message is still never copied, logged or sent anywhere; what leaves is one name from the list, or nothing.
+- The request path a provider writes in front of its message (`messages.1.content.0: …`) is now read as the field the error is about, rebuilt from the same closed list of request-field names as an envelope's own `param`. An envelope's own `param` is used when it has one.
+- Every wording is matched only at the start of the message, after that path, so text the message quotes from the request cannot select a name.
+- The category rides each `failed` candidate in the trace and the error report (`upstream_category`), re-checked against the closed set at both boundaries. Tinfoil's errors stay status-only.
+- A failed attempt's response headers are read for three more things, recorded on the same `failed` candidate and so **sent to PayPerQ's backend in the trace, where none of them was before**: the provider's own id for the request (`request_id`), so a provider's support can be asked about one failure, and on a 429 the wait it asked for (`retry_after`, seconds) and which rate limit was spent (`limit`: `requests`, `input_tokens`, `output_tokens`, `tokens`). Not read for Tinfoil.
+- The request shape in the trace gains **how many content blocks of each type the messages hold** (`blocks`: counts under a closed list of type names; any other type is counted as `_other`; image blocks that are not a base64 jpeg/png/webp of at most 5 MB are counted separately) and **the names in the caller's `anthropic-beta` header** (`betas`, each shaped like a beta name, at most 24). Counts and header names only; no block's content is read.
+- Built on v0.116.0 (`f416bf9`) with #608 alone. Backend counterpart: PayPerQ/horse-power#1765.
+
+| | |
+|---|---|
+| PCR0 | `7afddf743fa753f4170119add47a29ecfbcfaa3bff8221fce1e485155464bc4724472039bfcef8f16fa03acef3b5564f` |
+| PCR1 | `4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493` (unchanged) |
+| PCR2 | `7b4bb99bbc73cef393cdcfb98ea9925cf5b83e90b80503dfcd1b6a5f15bf04b8d7dbd41da05772f38b886e9966851452` |
+| Source | `36dad1a` |
+| Build | run 52814244082 |
+| Cutover | run 52816340608; fleet refresh 52817948345, Successful (19:03Z–19:24Z) |
+| Previous | `2880d29b193e25dac0f933f093aebe5afdc283909085115dc0965553095ed6502135429f4f0b3bd319cae0d7fdd50a66` (v0.116.0) pruned |
+
 ## v0.116.0 (2026-12-30) — Claude models may be served by Google Vertex AI directly, behind Anthropic (#607)
 
 - A new provider, `vertex-claude`: `anthropic/*` models on Vertex AI's Anthropic publisher endpoint (`aiplatform.googleapis.com`, the global location), with the Google token the enclave already mints for `google/*` models. It is tried where horse-power lists it, on `/v1/chat/completions` and `/v1/messages`, streamed or not. **Google becomes a direct recipient of those requests**; until now a Claude request reached Vertex only through OpenRouter.
