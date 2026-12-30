@@ -8,6 +8,25 @@ Rebuild from the tagged commit with `./scripts/build-enclave.sh` and confirm you
 get the identical `PCR0`. If it matches, the running enclave is provably built
 from this source.
 
+## v0.116.0 (2026-12-30) — Claude models may be served by Google Vertex AI directly, behind Anthropic (#607)
+
+- A new provider, `vertex-claude`: `anthropic/*` models on Vertex AI's Anthropic publisher endpoint (`aiplatform.googleapis.com`, the global location), with the Google token the enclave already mints for `google/*` models. It is tried where horse-power lists it, on `/v1/chat/completions` and `/v1/messages`, streamed or not. **Google becomes a direct recipient of those requests**; until now a Claude request reached Vertex only through OpenRouter.
+- The request is Anthropic's Messages body with the model named in the path instead of the body and `anthropic_version` set by the enclave. On `/v1/messages` the caller's `anthropic-beta` header is forwarded; a request naming a beta the endpoint does not take is not sent there and the next provider serves it (`unsupported_beta` in the trace, with the beta's name). On `/v1/chat/completions` no `anthropic-beta` header is sent, as for Anthropic.
+- An `anthropic/*` model may reach the Vertex host only as `vertex-claude`, and a `google/*` model only as `vertex`. The candidate's path must name the candidate's own model on the global location.
+- A caller's `provider.order` or `provider.only` naming `google-vertex` counts as this provider for a Claude model; a pin on a Vertex region does not. An `order` of `anthropic` then `google-vertex` counts too: the Anthropic candidate is tried ahead of this one. For every other provider the first entry of an `order` must still name it.
+- Token counting (`/v1/messages/count_tokens`) is unchanged and stays on Anthropic.
+- Built on v0.115.0 (`8208047`) with #607 alone. Backend counterpart: PayPerQ/horse-power#1758.
+
+| | |
+|---|---|
+| PCR0 | `2880d29b193e25dac0f933f093aebe5afdc283909085115dc0965553095ed6502135429f4f0b3bd319cae0d7fdd50a66` |
+| PCR1 | `4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493` (unchanged) |
+| PCR2 | `3fcee93d4154ab50fb69b5f6f96dd5a011652b6d6fc25f3c2473bf25a9beb270a86c250ae4d207d65ac460ac30ce5576` |
+| Source | `f416bf9` |
+| Build | run 52766911953 |
+| Cutover | run 52771202022; fleet refresh 52772836952, Successful (14:50Z–15:12Z) |
+| Previous | `7ce93feb0652d6452a386ebf15ea7fc1b5619ea0cb68be3525066cb1f409ee0b940367aa95519f0b0d487e142dbcf158` (v0.115.0) pruned |
+
 ## v0.115.0 (2026-12-24) — A provider.only list is an allow-list of who may serve the request (#605)
 
 - A request's `provider.only` list is honoured by a direct route when that route's provider is one of the entries. Before, every entry had to name it, so a list such as `["anthropic", "google-vertex"]` was served through OpenRouter. `provider.order` is unchanged: its first entry must still name the route's provider.
