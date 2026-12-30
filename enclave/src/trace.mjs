@@ -86,6 +86,8 @@ export const ROUTE_PROVIDERS = Object.freeze([
   // Fireworks Spot (fireworksSpot.mjs): its own name, so a trace says which
   // tier served and which one was passed over.
   'fireworks-spot',
+  // Claude on Vertex's Anthropic publisher endpoint (horse-power #1758).
+  'vertex-claude',
 ]);
 
 /** How a response ended, from the enclave's point of view. */

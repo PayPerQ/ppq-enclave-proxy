@@ -32,6 +32,7 @@ import { randomBytes } from 'node:crypto';
 import { evaluateDirectEligibility, isEphemeralCacheControl, projectAllowedFields } from './eligibility.mjs';
 import { addCachePromptMarks } from './routing.mjs';
 import { candidateToRow } from './upstreams.mjs';
+import { toVertexClaudeBody, vertexClaudePath, VERTEX_CLAUDE_PROVIDER } from './vertexClaude.mjs';
 
 // Also the Messages relay's default when a native caller sent no version
 // header of its own (server.mjs, #450).
@@ -660,11 +661,20 @@ export function dropRejectedSamplingParams(body) {
  * the enclave and never by the caller (the projection has already dropped
  * anything the caller sent under these names). Respan: `disable_log`, its
  * per-request switch for storing the request and the answer (probed
- * 2026-12-03, horse-power #1462). Returns the body it was given.
+ * 2026-12-03, horse-power #1462). Vertex (vertexClaude.mjs): no `model`, and
+ * `anthropic_version`. Returns the body to send, which is a new object for
+ * Vertex and the one it was given otherwise.
  */
 export function applyAnthropicWireParameters(body, provider) {
   if (provider === 'respan') body.disable_log = true;
+  // Vertex names the model in the URL and the API version in the body.
+  if (provider === VERTEX_CLAUDE_PROVIDER) return toVertexClaudeBody(body);
   return body;
+}
+
+/** True when a provider on the Messages wire is sent a body other than Anthropic's own. */
+export function hasAnthropicWireParameters(provider) {
+  return provider === 'respan' || provider === VERTEX_CLAUDE_PROVIDER;
 }
 
 /**
@@ -695,6 +705,11 @@ export function buildAnthropicRequest({ candidate, basePayload, ports, keys }) {
   const translated = toMessagesRequest(projected, { thinkingDisplay });
   if (translated.skip) return translated;
 
+  // Vertex: the model's own streaming path (the translation always streams).
+  const vertex = candidate.provider === VERTEX_CLAUDE_PROVIDER;
+  const path = vertex ? vertexClaudePath(candidate, true) : candidate.path;
+  if (!path) return skip('direct_path_unknown', candidate.path);
+
   const bodyStr = JSON.stringify(applyAnthropicWireParameters(translated.body, candidate.provider));
   // No anthropic-beta header: per Anthropic's context-windows doc, 1M
   // context is the DEFAULT on every model that has it ("you don't need a
@@ -705,8 +720,8 @@ export function buildAnthropicRequest({ candidate, basePayload, ports, keys }) {
     accept: 'text/event-stream',
     'content-length': Buffer.byteLength(bodyStr),
     // Anthropic auth is x-api-key + a pinned API version — never Bearer.
-    'x-api-key': key,
-    'anthropic-version': ANTHROPIC_VERSION,
+    // Vertex takes the minted token as a Bearer, and the version in the body.
+    ...(vertex ? { authorization: `Bearer ${key}` } : { 'x-api-key': key, 'anthropic-version': ANTHROPIC_VERSION }),
   };
 
   return {
@@ -723,7 +738,7 @@ export function buildAnthropicRequest({ candidate, basePayload, ports, keys }) {
       port,
       servername: candidate.host,
       method: 'POST',
-      path: candidate.path,
+      path,
       headers,
     },
   };

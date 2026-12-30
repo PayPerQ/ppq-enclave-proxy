@@ -265,8 +265,9 @@ check first: is this `method + path` one the enclave serves itself?
   and the rest is forwarded verbatim to OpenRouter's `/api/v1/messages`; the
   frames come back untouched (the wire model id rewritten to the public
   slug) and only the usage is read, for the settle. Anthropic's
-  `safeguards` field goes direct only to Anthropic or to Respan's gateway to
-  it, and only with its `dangerous-tool-use-*` beta; without the beta the
+  `safeguards` field goes direct only to Anthropic, to Respan's gateway to
+  it or to Vertex AI's Anthropic endpoint, and only with its
+  `dangerous-tool-use-*` beta; without the beta the
   request still goes direct, with the field removed, and other direct
   providers always get the body without it. The same holds for a message-level
   `output_config` (beta `per-turn-control-*`) and `tool_addition` content
@@ -602,10 +603,13 @@ Prevention, as opposed to evidence, is the family binding in
 `enclave/src/upstreamBinding.mjs`: a coarse map measured into PCR0 under which
 `anthropic/*` may only reach `api.anthropic.com`, `gateway.respan.ai` (only
 under a wire id that names Anthropic as the upstream, so the gateway cannot
-choose another) or `api.venice.ai` (only as provider `venice-claude`, under a
-`claude-*` wire id), `openai/*` only the three
+choose another), `api.venice.ai` (only as provider `venice-claude`, under a
+`claude-*` wire id) or `aiplatform.googleapis.com` (only as provider
+`vertex-claude`, on the path of the `claude-*` wire id the candidate names,
+at the global location), `openai/*` only the three
 Bedrock endpoints, `api.openai.com` and `ppq-foundry.services.ai.azure.com`
-(Azure OpenAI), `google/*` only `aiplatform.googleapis.com`, `venice/*`
+(Azure OpenAI), `google/*` only `aiplatform.googleapis.com` (as provider
+`vertex`), `venice/*`
 only `api.venice.ai`, `abliteration/*` only `api.abliteration.ai` and
 `private/*` only `inference.tinfoil.sh`, with one exception judged first and
 by exact id, never by prefix: the four Abliteration AI models Venice also hosts,
@@ -954,7 +958,7 @@ makes Claude's steps read like the others' (`enclave/src/reasoningTitles.mjs`).
 **Which requests.** Only a streamed chat completion for a Claude model whose
 caller sent `x-ppq-reasoning-titles: 1` and did not opt out of reasoning
 (`include_reasoning: false`, `reasoning.exclude`), served either by a direct
-Anthropic-wire candidate (Anthropic or Respan) or by OpenRouter
+Anthropic-wire candidate (Anthropic, Respan or Vertex AI) or by OpenRouter
 (`anthropic/claude-*`). OpenRouter serves every Claude request with a web
 search, because a direct candidate would drop the search tool. On OpenRouter
 the model that served each frame is checked too: OpenRouter may fall back to

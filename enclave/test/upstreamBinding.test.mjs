@@ -37,7 +37,11 @@ test('refuses the substitution this exists to stop', () => {
 
 test('permits each family its canonical direct provider', () => {
   assert.equal(checkBinding('anthropic/claude-haiku-4.5', 'api.anthropic.com').allowed, true);
-  assert.equal(checkBinding('google/gemini-3-flash', 'aiplatform.googleapis.com').allowed, true);
+  assert.equal(checkBinding('google/gemini-3-flash', 'aiplatform.googleapis.com', 'vertex').allowed, true);
+  // The Vertex host carries two families, each through its own provider.
+  assert.equal(checkBinding('google/gemini-3-flash', 'aiplatform.googleapis.com', 'vertex-claude').allowed, false);
+  assert.equal(checkBinding('anthropic/claude-haiku-4.5', 'aiplatform.googleapis.com', 'vertex-claude').allowed, true);
+  assert.equal(checkBinding('anthropic/claude-haiku-4.5', 'aiplatform.googleapis.com', 'vertex').allowed, false);
   // Both Bedrock regions are provisioned, so both are legitimate.
   assert.equal(checkBinding('openai/gpt-5.5', 'bedrock-mantle.us-east-1.api.aws').allowed, true);
   assert.equal(checkBinding('openai/gpt-5.5', 'bedrock-mantle.us-east-2.api.aws').allowed, true);

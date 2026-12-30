@@ -180,6 +180,7 @@ import { buildBedrockRequest, buildOpenAIResponsesRequest, ResponsesToChatSse, R
 import { ANTHROPIC_VERSION, buildAnthropicRequest, claudeThinkingDisplayFor, MessagesToChatSse } from './anthropic.mjs';
 import { BedrockCredsHolder } from './bedrockCreds.mjs';
 import { VertexTokenMinter } from './vertexAuth.mjs';
+import { VERTEX_CLAUDE_PROVIDER } from './vertexClaude.mjs';
 import { resolveHpkeIdentity } from './hpkeIdentity.mjs';
 import { EhbpRecipient } from './ehbp-server.mjs';
 import { MSG, isMessage, workerCount } from './clusterProto.mjs';
@@ -474,6 +475,17 @@ const bedrockCreds = new BedrockCredsHolder({
 // vertexAuth.mjs mints short-lived access tokens through the oauth tunnel.
 // Inert (candidates skip to OpenRouter) until boot.sh provisions the key AND
 // the host runs both Google tunnels.
+/**
+ * The key map a builder reads for one candidate: the provisioned keys, with
+ * the minted token under `vertex` for a candidate that names that ref. A
+ * token that cannot be minted leaves the ref absent and the builder skips
+ * (`no_tunnel_or_key`).
+ */
+async function upstreamKeysFor(cand) {
+  if (cand?.key_ref !== 'vertex') return UPSTREAM_KEYS;
+  return { ...UPSTREAM_KEYS, vertex: (await vertexMinter.getToken()) || undefined };
+}
+
 const vertexMinter = new VertexTokenMinter({
   saKeyJson: process.env.VERTEX_SA_KEY_JSON || '',
   oauthPort: Number(process.env.GOOGLE_OAUTH_PORT || 0),
@@ -2294,7 +2306,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
                 candidate: cand,
                 basePayload,
                 ports: UPSTREAM_PORTS,
-                keys: UPSTREAM_KEYS,
+                keys: await upstreamKeysFor(cand),
               })
             : buildDirectRequest({
                 candidate: cand,
@@ -2312,10 +2324,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
                 // static key. A null token (no SA key, tunnel down, endpoint
                 // error) simply leaves 'vertex' absent from the map and the
                 // builder skips with no_tunnel_or_key — OpenRouter serves.
-                keys:
-                  cand.key_ref === 'vertex'
-                    ? { ...UPSTREAM_KEYS, vertex: (await vertexMinter.getToken()) || undefined }
-                    : UPSTREAM_KEYS,
+                keys: await upstreamKeysFor(cand),
                 // Vertex's per-end-user safety label (hp #1376).
                 creditId: billedCreditId,
                 safetySecret: cfg.safetySecret,
@@ -5587,7 +5596,9 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
       continue;
     }
     const port = UPSTREAM_PORTS[cand.host] ?? UPSTREAM_PORTS[cand.provider];
-    const key = UPSTREAM_KEYS[cand.key_ref];
+    // Own-property lookup: `key_ref` is hp's string.
+    const relayKeys = await upstreamKeysFor(cand);
+    const key = typeof cand.key_ref === 'string' && Object.hasOwn(relayKeys, cand.key_ref) ? relayKeys[cand.key_ref] : undefined;
     if (!port || !key) {
       skippedCandidates.push({ provider: cand.provider, reason: 'no_tunnel_or_key' });
       continue;
@@ -5627,6 +5638,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
     // Messages, horse-power #1156) answers in ITS wire grammar; the dialect
     // names the translation that turns the answer back into the client's.
     const directTranslator = d.directTranslator ? d.directTranslator(cand, { stream }) : null;
+    const vertexClaude = cand.provider === VERTEX_CLAUDE_PROVIDER;
     const directHeaders = {
       host: cand.host,
       'content-type': 'application/json',
@@ -5636,8 +5648,9 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
       'content-length': Buffer.byteLength(directStr),
       // The credential in the shape the upstream's API style takes: Anthropic
       // authenticates with `x-api-key` and a pinned version, never Bearer
-      // (buildAnthropicRequest does the same on the chat path, #450).
-      ...(cand.api_style === 'anthropic' ? { 'x-api-key': key } : { authorization: `Bearer ${key}` }),
+      // (buildAnthropicRequest does the same on the chat path, #450). Vertex
+      // speaks the same style with the minted token as a Bearer.
+      ...(cand.api_style === 'anthropic' && !vertexClaude ? { 'x-api-key': key } : { authorization: `Bearer ${key}` }),
     };
     if (piiMapping) directHeaders['accept-encoding'] = 'identity';
     // The dialect's own version/beta headers mean nothing to a translated
@@ -5648,8 +5661,11 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
       }
     }
     // Anthropic requires the version header; a caller that sent none gets
-    // the one the chat path pins.
-    if (cand.api_style === 'anthropic' && typeof directHeaders['anthropic-version'] !== 'string') {
+    // the one the chat path pins. Vertex takes its version in the body
+    // (vertexClaude.mjs), so the caller's header is not forwarded there.
+    if (vertexClaude) {
+      delete directHeaders['anthropic-version'];
+    } else if (cand.api_style === 'anthropic' && typeof directHeaders['anthropic-version'] !== 'string') {
       directHeaders['anthropic-version'] = ANTHROPIC_VERSION;
     }
     // #286: keep a conversation on the replica that holds its prompt cache.
@@ -5662,7 +5678,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
     // whose path has no known shape is skipped by name rather than sent to
     // a guessed one (a wrong path is a 404 and a silent OpenRouter fallback,
     // which is what v0.58.0 did on every Messages request).
-    const directPath = d.directPathFor(cand.path, cand.provider);
+    const directPath = d.directPathFor(cand.path, cand.provider, { stream, upstreamModel: cand.upstream_model });
     if (!directPath) {
       log(`${d.name} direct ${cand.provider} REFUSED: direct_path_unknown ${cand.path}`);
       skippedCandidates.push({ provider: cand.provider, reason: 'direct_path_unknown', field: cand.path });
