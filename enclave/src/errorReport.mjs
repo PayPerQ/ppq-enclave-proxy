@@ -30,7 +30,7 @@
 
 import { sanitizeTrace } from './trace.mjs';
 import { moderationReport } from './moderation/run.mjs';
-import { reasonLabel, reasonParam } from './upstreamErrorReason.mjs';
+import { reasonCategory, reasonLabel, reasonParam } from './upstreamErrorReason.mjs';
 
 export const ERROR_CODES = Object.freeze({
   /** Sealed request could not be opened or parsed (EHBP header with no body). */
@@ -255,6 +255,8 @@ export function buildErrorReport(code, fields = {}) {
   if (upstreamType) body.upstream_type = upstreamType;
   const upstreamParam = reasonParam(fields.upstream_param);
   if (upstreamParam) body.upstream_param = upstreamParam;
+  const upstreamCategory = reasonCategory(fields.upstream_category);
+  if (upstreamCategory) body.upstream_category = upstreamCategory;
   if (typeof fields.reused_socket === 'boolean') body.reused_socket = fields.reused_socket;
   if (Number.isInteger(fields.attempts) && fields.attempts >= 1 && fields.attempts <= 9) body.attempts = fields.attempts;
   // Detector calls this request spent with no settle to bill them:

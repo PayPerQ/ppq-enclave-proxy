@@ -718,7 +718,7 @@ a shape (`trace.mjs`, `sanitizeTrace`):
   carry the upstream's real status, and the error report carries
   `reason: PROVIDER_ACCOUNT`.
 - **What an upstream's 4xx was about** (`upstreamErrorReason.mjs`): when an
-  upstream answers 4xx (other than 401 and 429), three machine fields of its
+  upstream answers 4xx or 5xx (other than 401 and 429), three machine fields of its
   error envelope are read: the provider's own error `code` and `type`
   (`unsupported_parameter`, `invalid_request_error`), kept only when the whole
   value is identifier-shaped (letters, digits, `_ . -`, at most 64 characters,
@@ -730,9 +730,26 @@ a shape (`trace.mjs`, `sanitizeTrace`):
   (`tools[0].function.parameters.properties.ssn` leaves as
   `tools.function.parameters.properties._other`). They ride each `failed`
   candidate in the trace and the error report (`upstream_code`,
-  `upstream_type`, `upstream_param`). The envelope's `message` is never read:
-  it can quote the request. What PayPerQ learns is which kind of error a
-  provider raised and about which field of the request, not any value in it.
+  `upstream_type`, `upstream_param`). The envelope's `message` can quote the
+  request, so it is never copied, logged or forwarded. It is tested against a
+  fixed list of wordings (Anthropic, Fireworks and Gemini answer most request
+  errors with one generic `type` or status and say what was wrong only in
+  prose), and the NAME of the first that matches is kept: `category`, from a
+  closed set (`thinking_signature`, `tool_use_unanswered`, `prompt_too_long`,
+  …; `ERROR_CATEGORIES`), sent as `upstream_category` in the report. A
+  message no wording matches is named `unrecognised`, so the share of errors
+  the list does not cover is visible. The request path in front of the message
+  (`messages.1.content.0: …`) is split off and rebuilt as a `param` by the
+  rule above; each wording is matched only at the start of what remains, so
+  text quoted from the request cannot choose the name. What PayPerQ learns is
+  which kind of error a provider raised and about which field of the request,
+  not any value in it. From the failed response's *headers*
+  (`upstreamFailureHeaders.mjs`) a `failed` candidate also carries the
+  provider's own id for the request (`request_id`, an opaque token of 8 to 96
+  characters) and, on a 429, the wait it asked for (`retry_after`, whole
+  seconds up to a day) and which of its rate limits was spent (`limit`:
+  `requests`, `input_tokens`, `output_tokens` or `tokens`). Tinfoil's stay
+  status-only.
   The limit of the `param` rule: every word of it comes from the fixed list,
   but a name the caller chose could still appear if it is itself one of the
   listed field names and sits somewhere the enclave does not know to be
@@ -757,7 +774,14 @@ a shape (`trace.mjs`, `sanitizeTrace`):
   `^[A-Za-z_][A-Za-z0-9_.-]{0,47}$`; others are only counted, in
   `fields_dropped`), the model id the caller sent (horse-power already
   receives it at authorization), the number of messages and tools, whether any
-  message carries an image, and the values of routing directives only: the
+  message carries an image, how many content blocks of each *type* the
+  messages hold (`blocks`: counts under a closed list of type names such as
+  `text`, `tool_use`, `document`, `server_tool_use`, with any other type
+  counted as `_other`, blocks inside a tool result under `tool_result_*`, and
+  how many image blocks are not a base64 jpeg/png/webp of at most 5 MB), the
+  names in the caller's `anthropic-beta` header (`betas`, at most 24, each
+  matching `^[a-z0-9][a-z0-9-]{0,63}$`; others are only counted, in
+  `betas_dropped`), and the values of routing directives only: the
   `provider` preference object as the client sent it (`provider_in`: provider
   slugs, `order`/`only`/`ignore`/`quantizations` up to 16 each, `sort`,
   `allow_fallbacks`, `require_parameters`, `zdr`, `data_collection`, or

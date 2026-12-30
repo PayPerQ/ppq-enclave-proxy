@@ -48,6 +48,7 @@ import { randomBytes } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { isLabRefusalCode } from './labRefusal.mjs';
 import { reasonFields } from './upstreamErrorReason.mjs';
+import { failureHeaderMembers } from './upstreamFailureHeaders.mjs';
 
 /** Same shape errorReport.mjs accepts: catalog identifiers, never sentences. */
 const LABEL_RE = /^[a-zA-Z0-9._:/@-]{1,96}$/;
@@ -241,6 +242,11 @@ function failedCandidate(f) {
   if (reason.code) out.code = reason.code;
   if (reason.type) out.type = reason.type;
   if (reason.param) out.param = reason.param;
+  if (reason.category) out.category = reason.category;
+  // From the failed response's headers (upstreamFailureHeaders.mjs): the
+  // provider's id for the request, and on a 429 the wait it asked for and
+  // which limit was spent.
+  Object.assign(out, failureHeaderMembers(f));
   return out;
 }
 
@@ -292,6 +298,12 @@ function enclave(e) {
 //   - top-level field NAMES (slug-shaped, bounded) — never values;
 //   - the model id the caller sent (hp already receives it at /authorize);
 //   - counts (messages, tools) and one boolean (any image part);
+//   - how many content blocks of each TYPE the messages hold, by a closed
+//     list of type names (BLOCK_KEYS), and how many image blocks are not a
+//     base64 jpeg/png/webp of at most 5 MB: what tells a request a direct
+//     provider's content rules turn away from one they take;
+//   - the names in the caller's `anthropic-beta` header, each shaped like a
+//     beta name (a header value, not body content);
 //   - values of ROUTING directives only, each shape-checked: the `provider`
 //     preference object (slugs, enums, booleans), the reasoning knobs,
 //     response_format.type, tool_choice mode, cache-retention / service-tier
@@ -313,6 +325,37 @@ const SMALL_LABEL_RE = /^[A-Za-z0-9._-]{1,32}$/;
 const MAX_FIELDS = 40;
 const MAX_PROVIDER_LIST = 16;
 const TOOL_CHOICE_MODES = new Set(['auto', 'none', 'required']);
+/** A beta name: `context-management-2025-06-27`. */
+const BETA_NAME_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const MAX_BETAS = 24;
+/** Header entries looked at; any beyond are only counted. */
+const MAX_BETA_ENTRIES = 256;
+const MAX_BLOCK_COUNT = 1_000_000;
+/**
+ * Content block types counted by name. Anything else is counted as `_other`.
+ * A block inside a `tool_result` is counted under `tool_result_<type>` (text
+ * is not counted there). The last three are Anthropic `image` blocks (the
+ * Messages dialect's own type, in a message or a tool result) a direct
+ * provider's rules turn away: not base64, not jpeg/png/webp, over 5 MB
+ * decoded. A chat-dialect `image_url` part is counted by type only.
+ */
+const BLOCK_TYPES = Object.freeze([
+  'text', 'image', 'image_url', 'input_image', 'input_audio', 'document', 'file', 'thinking', 'redacted_thinking',
+  'reasoning', 'tool_use', 'tool_result', 'tool_reference', 'tool_addition', 'server_tool_use',
+  'web_search_tool_result', 'web_fetch_tool_result', 'code_execution_tool_result', 'advisor_tool_result',
+  'mcp_tool_use', 'mcp_tool_result', 'container_upload', 'search_result', 'compaction',
+]);
+const BLOCK_TYPE_SET = new Set(BLOCK_TYPES);
+const NESTED_BLOCK_KEYS = Object.freeze(['tool_result_image', 'tool_result_document', 'tool_result_tool_reference', 'tool_result_other']);
+const IMAGE_DETAIL_KEYS = Object.freeze(['image_not_base64', 'image_media_other', 'image_over_5mb']);
+export const BLOCK_KEYS = Object.freeze([...BLOCK_TYPES, '_other', ...NESTED_BLOCK_KEYS, ...IMAGE_DETAIL_KEYS]);
+const DIRECT_IMAGE_MEDIA = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const DIRECT_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
+/** Decoded size of a base64 string from its length and padding, as eligibility.mjs counts it. */
+function decodedBytes(data) {
+  const padding = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0;
+  return (data.length * 3) / 4 - padding;
+}
 const PROVIDER_LISTS = ['order', 'only', 'ignore', 'quantizations'];
 const PROVIDER_BOOLS = ['allow_fallbacks', 'require_parameters', 'zdr'];
 /** Gemini `safety_settings` vocabulary — the same fixed sets eligibility.mjs validates. */
@@ -448,6 +491,12 @@ export function sanitizeRequestShape(s) {
   const nTools = nonNegInt(s.n_tools);
   if (nTools !== undefined) out.n_tools = nTools;
   if (s.has_image === true) out.has_image = true;
+  const blocks = sanitizeBlockCounts(s.blocks);
+  if (blocks) out.blocks = blocks;
+  const betas = betaNames(s.betas);
+  if (betas.names.length > 0) out.betas = betas.names;
+  const betasDropped = betas.dropped + (nonNegInt(s.betas_dropped) ?? 0);
+  if (betasDropped > 0) out.betas_dropped = betasDropped;
   for (const k of ['include_reasoning', 'reasoning_enabled', 'reasoning_exclude', 'stream']) {
     const b = bool(s[k]);
     if (b !== undefined) out[k] = b;
@@ -476,6 +525,70 @@ export function sanitizeRequestShape(s) {
   return out;
 }
 
+/** `{ <block key>: count }`, keys from BLOCK_KEYS only, zero counts left out. */
+function sanitizeBlockCounts(value) {
+  if (!isPlainObject(value)) return undefined;
+  const out = {};
+  for (const key of BLOCK_KEYS) {
+    const n = nonNegInt(value[key]);
+    if (n !== undefined && n > 0) out[key] = Math.min(n, MAX_BLOCK_COUNT);
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** Beta names from a header string or a list: shaped like one, deduplicated, capped. */
+function betaNames(value) {
+  const raw = typeof value === 'string' ? value.split(',') : Array.isArray(value) ? value : [];
+  const names = [];
+  let dropped = Math.max(0, raw.length - MAX_BETA_ENTRIES);
+  for (const item of raw.slice(0, MAX_BETA_ENTRIES)) {
+    const name = typeof item === 'string' ? item.trim() : '';
+    if (name === '') continue;
+    if (!BETA_NAME_RE.test(name) || names.length >= MAX_BETAS) dropped += 1;
+    else if (!names.includes(name)) names.push(name);
+  }
+  return { names, dropped };
+}
+
+function countImageDetail(counts, block) {
+  const source = block?.source;
+  if (source?.type !== 'base64' || typeof source?.data !== 'string') {
+    counts.image_not_base64 = (counts.image_not_base64 ?? 0) + 1;
+    return;
+  }
+  if (!DIRECT_IMAGE_MEDIA.has(source.media_type)) counts.image_media_other = (counts.image_media_other ?? 0) + 1;
+  if (decodedBytes(source.data) > DIRECT_IMAGE_MAX_BYTES) counts.image_over_5mb = (counts.image_over_5mb ?? 0) + 1;
+}
+
+/** Count content blocks by type across every message. Reads `type`, an image's source kind, media type and length; nothing else. */
+function countBlocks(messages) {
+  const counts = {};
+  const add = (key) => {
+    counts[key] = (counts[key] ?? 0) + 1;
+  };
+  for (const m of messages) {
+    if (!Array.isArray(m?.content)) continue;
+    for (const block of m.content) {
+      const type = typeof block?.type === 'string' && BLOCK_TYPE_SET.has(block.type) ? block.type : '_other';
+      add(type);
+      if (type === 'image') countImageDetail(counts, block);
+      if (type === 'tool_result' && Array.isArray(block.content)) {
+        for (const inner of block.content) {
+          const t = inner?.type;
+          if (t === 'text') continue;
+          if (t === 'image') {
+            add('tool_result_image');
+            countImageDetail(counts, inner);
+          } else if (t === 'document') add('tool_result_document');
+          else if (t === 'tool_reference') add('tool_result_tool_reference');
+          else add('tool_result_other');
+        }
+      }
+    }
+  }
+  return counts;
+}
+
 function hasImagePart(messages) {
   for (const m of messages) {
     if (!Array.isArray(m?.content)) continue;
@@ -493,7 +606,7 @@ function hasImagePart(messages) {
  * above for the full list. Never throws: a hostile body yields a partial shape.
  * Everything it returns still passes through sanitizeRequestShape at build().
  */
-export function describeRequestShape(payload) {
+export function describeRequestShape(payload, { betaHeader } = {}) {
   try {
     if (!isPlainObject(payload)) return undefined;
     const model = typeof payload.model === 'string' ? payload.model : payload.model?.id;
@@ -505,6 +618,8 @@ export function describeRequestShape(payload) {
       n_messages: Array.isArray(payload.messages) ? payload.messages.length : undefined,
       n_tools: Array.isArray(payload.tools) ? payload.tools.length : undefined,
       has_image: Array.isArray(payload.messages) ? hasImagePart(payload.messages) : false,
+      blocks: Array.isArray(payload.messages) ? countBlocks(payload.messages) : undefined,
+      betas: typeof betaHeader === 'string' ? betaHeader : undefined,
       stream: payload.stream,
       include_reasoning: payload.include_reasoning,
       reasoning_effort: payload.reasoning_effort ?? reasoning?.effort,

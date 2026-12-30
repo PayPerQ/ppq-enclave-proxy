@@ -307,7 +307,7 @@ test('an issued direct attempt that fails keeps the mark; the next candidate doe
   const settle = await settleFor(id);
   const { trace } = settle;
   assert.equal(env.fw.hits.n, before + 1, 'the direct candidate was actually sent');
-  assert.deepEqual(trace.route.failed, [{ provider: 'fireworks', status: 500, class: 'http_5xx' }]);
+  assert.deepEqual(trace.route.failed, [{ provider: 'fireworks', status: 500, class: 'http_5xx', category: 'unrecognised' }]);
   assert.equal(trace.route.chosen, 'openrouter');
   // Sent at the FIRST attempt: the failed one sits inside the window.
   assert.ok(

@@ -596,7 +596,7 @@ test('every string that leaves satisfies the label shape or its own tighter patt
 
 // ── request shape (hp #997) ──────────────────────────────────────────────────
 
-import { describeRequestShape, sanitizeRequestShape } from '../src/trace.mjs';
+import { BLOCK_KEYS, describeRequestShape, sanitizeRequestShape } from '../src/trace.mjs';
 
 const SECRET = 'my deepest secret prompt';
 
@@ -627,6 +627,7 @@ test('describeRequestShape + build() exports routing shape and NO content', () =
     n_messages: 2,
     n_tools: 1,
     has_image: true,
+    blocks: { text: 1, image_url: 1 },
     stream: true,
     include_reasoning: true,
     response_format: 'json_schema',
@@ -800,4 +801,84 @@ test('route_bail_field drops a caller-chosen member name outside the shape, neve
   assert.equal(routeBailField(null), undefined);
   assert.equal(routeBailField(42), undefined);
   assert.equal(routeBailField({ toString: () => 'verbosity' }), undefined, 'only a string is a string');
+});
+
+test('request shape counts content blocks by type, from a closed list of names', () => {
+  const SECRET_TEXT = 'the launch codes are 0000';
+  const big = 'A'.repeat(7 * 1024 * 1024);
+  const shape = sanitizeRequestShape(
+    describeRequestShape({
+      model: 'claude-opus-5-6',
+      messages: [
+        { role: 'user', content: SECRET_TEXT },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: SECRET_TEXT, signature: 's' },
+            { type: 'text', text: SECRET_TEXT },
+            { type: 'tool_use', id: 't1', name: SECRET_TEXT, input: {} },
+            { type: 'server_tool_use', id: 's1', name: 'advisor', input: {} },
+            { type: 'advisor_tool_result', tool_use_id: 's1', content: SECRET_TEXT },
+          ],
+        },
+        {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 't1', content: [{ type: 'text', text: SECRET_TEXT }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aGk=' } }, { type: 'document' }, { type: SECRET_TEXT }] },
+            { type: 'image', source: { type: 'url', url: SECRET_TEXT } },
+            { type: 'image', source: { type: 'base64', media_type: 'image/gif', data: 'aGk=' } },
+            { type: 'image', source: { type: 'base64', media_type: 'image/png', data: big } },
+            { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'aGk=' } },
+            { type: SECRET_TEXT },
+            { type: 42 },
+            null,
+          ],
+        },
+      ],
+    }),
+  );
+  assert.deepEqual(shape.blocks, {
+    text: 1,
+    image: 3,
+    document: 1,
+    thinking: 1,
+    tool_use: 1,
+    tool_result: 1,
+    server_tool_use: 1,
+    advisor_tool_result: 1,
+    _other: 3,
+    tool_result_image: 1,
+    tool_result_document: 1,
+    tool_result_other: 1,
+    image_not_base64: 1,
+    image_media_other: 1,
+    image_over_5mb: 1,
+  });
+  assert.equal(JSON.stringify(shape).includes(SECRET_TEXT), false);
+  for (const key of Object.keys(shape.blocks)) assert.ok(BLOCK_KEYS.includes(key), key);
+  // Only names from the list survive the boundary, as positive integers.
+  assert.deepEqual(sanitizeRequestShape({ blocks: { text: 2, [SECRET_TEXT]: 1, image: -1, document: 'many', thinking: 0 } }).blocks, { text: 2 });
+  assert.equal('blocks' in sanitizeRequestShape({ blocks: SECRET_TEXT }), false);
+  // The 5 MB line is on decoded bytes: exactly 5 MB is not over, one byte more is.
+  const img = (bytes) => ({ type: 'image', source: { type: 'base64', media_type: 'image/png', data: Buffer.alloc(bytes).toString('base64') } });
+  const at = sanitizeRequestShape(describeRequestShape({ messages: [{ role: 'user', content: [img(5 * 1024 * 1024)] }] }));
+  assert.equal('image_over_5mb' in at.blocks, false);
+  const over = sanitizeRequestShape(describeRequestShape({ messages: [{ role: 'user', content: [img(5 * 1024 * 1024 + 1)] }] }));
+  assert.equal(over.blocks.image_over_5mb, 1);
+  assert.equal('blocks' in sanitizeRequestShape(describeRequestShape({ messages: [{ role: 'user', content: 'hi' }] })), false);
+});
+
+test('request shape lists the beta names in the anthropic-beta header, shaped like beta names only', () => {
+  const shape = sanitizeRequestShape(
+    describeRequestShape({ messages: [] }, { betaHeader: 'claude-code-20250219, advisor-tool-2026-03-01,advisor-tool-2026-03-01, The Launch Codes,<b>x</b>' }),
+  );
+  assert.deepEqual(shape.betas, ['claude-code-20250219', 'advisor-tool-2026-03-01']);
+  assert.equal(shape.betas_dropped, 2);
+  assert.equal('betas' in sanitizeRequestShape(describeRequestShape({ messages: [] })), false);
+  assert.equal('betas' in sanitizeRequestShape(describeRequestShape({ messages: [] }, { betaHeader: ['not', 'a', 'string'] })), false);
+  const many = sanitizeRequestShape({ betas: Array.from({ length: 40 }, (_, i) => `beta-${i}`) });
+  assert.equal(many.betas.length, 24);
+  assert.equal(many.betas_dropped, 16);
+  // Entries past the scan limit are counted, not ignored.
+  assert.equal(sanitizeRequestShape({ betas: Array.from({ length: 300 }, () => 'not a beta') }).betas_dropped, 300);
 });

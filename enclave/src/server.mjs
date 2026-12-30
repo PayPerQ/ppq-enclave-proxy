@@ -86,7 +86,8 @@ import { OutputCounter, OVERFLOW_CHARS_PER_TOKEN } from './outputCount.mjs';
 import { ReasoningMirror, REASONING_MIRROR_PROVIDERS } from './reasoningMirror.mjs';
 import { VeniceCitationTranslator } from './veniceCitations.mjs';
 import { classifyDirectOnlyRefusal, directOnlyRefusalReason, directOnlyFor, directOnlyNamespaceFor, directOnlyProviders } from './directOnly.mjs';
-import { abliterationFailureDetail, readFailureBody, shouldClassifyFailureBody } from './directFailureBody.mjs';
+import { abliterationFailureDetail, failureBodyOptions, readFailureBody, shouldClassifyFailureBody } from './directFailureBody.mjs';
+import { failureHeaderFields } from './upstreamFailureHeaders.mjs';
 import { REASON_BODY_WAIT_MS, reasonFields, reasonReportFields, shouldReadErrorReason, upstreamErrorReason } from './upstreamErrorReason.mjs';
 import { LAB_REFUSAL_STATUS, isLabRefusalCode, labRefusalCode, labRefusalMessage, shouldReadLabRefusal } from './labRefusal.mjs';
 import { parseModerationPolicies, policyForPayload } from './moderation/policy.mjs';
@@ -1479,7 +1480,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
   // Routing shape of the body AS THE CLIENT SENT IT — before resolution, the
   // spend cap, or any transform (trace.mjs describeRequestShape: member names,
   // counts, routing directives; never content). hp #997.
-  traceRec.setRequestShape(describeRequestShape(payload));
+  traceRec.setRequestShape(describeRequestShape(payload, { betaHeader: req.headers['anthropic-beta'] }));
 
   const querySource = req.headers['x-query-source'] === 'ui' ? 'ui' : 'api';
 
@@ -2189,6 +2190,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
             upstream_code: reportedFailure?.code,
             upstream_type: reportedFailure?.type,
             upstream_param: reportedFailure?.param,
+            upstream_category: reportedFailure?.category,
             query_source: querySource,
             trace: traceOf(traceRec),
           }, moderation);
@@ -2208,6 +2210,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
             upstream_code: reportedFailure?.code,
             upstream_type: reportedFailure?.type,
             upstream_param: reportedFailure?.param,
+            upstream_category: reportedFailure?.category,
             query_source: querySource,
             trace: traceOf(traceRec),
           }, moderation);
@@ -2430,7 +2433,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
         // served or billed yet; the resealed request would be the first send
         // the router can read, and nobody is waiting for it. Same posture as
         // the retry pause below: record the refused attempt, send nothing.
-        failedCandidates.push({ provider: cand.provider, status: attempt.statusCode });
+        failedCandidates.push({ provider: cand.provider, status: attempt.statusCode, ...failureHeaderFields(attempt.res?.headers, attempt.statusCode, cand.provider) });
         return abandonBeforeUpstream(cand.provider, attempt.statusCode, skippedCandidates, failedCandidates);
       }
       if (rebuilt.skip) {
@@ -2454,7 +2457,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
       } else {
         log(`upstream openrouter ${attempt.statusCode}: retrying once in ${delay} ms`);
         drain(attempt.res); // discard the first answer's body
-        failedCandidates.push({ provider: cand.provider, status: attempt.statusCode });
+        failedCandidates.push({ provider: cand.provider, status: attempt.statusCode, ...failureHeaderFields(attempt.res?.headers, attempt.statusCode, cand.provider) });
         await new Promise((resolve) => setTimeout(resolve, delay));
         if (clientGone || res.destroyed) {
           // The client hung up during the pause: nothing to answer, and a
@@ -2493,7 +2496,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
     // (Abliteration AI's kind, a lab's policy refusal) use the same text.
     let failureLabels = {};
     if (attempt.res && shouldReadErrorReason(attempt.statusCode, cand.provider)) {
-      const failureText = await readFailureBody(attempt.res);
+      const failureText = await readFailureBody(attempt.res, failureBodyOptions(attempt.statusCode));
       failureLabels = reasonFields(upstreamErrorReason(failureText));
       if (shouldClassifyFailureBody(cand.provider, attempt.statusCode)) {
         const detail = abliterationFailureDetail(attempt.statusCode, failureText);
@@ -2523,6 +2526,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
       ...(attempt.deadline ? { class: FIRST_TOKEN_DEADLINE_CLASS } : {}),
       ...(failureKind ? { kind: failureKind } : {}),
       ...failureLabels,
+      ...failureHeaderFields(attempt.res?.headers, attempt.statusCode, cand.provider),
     });
     if (failureKind === 'content_policy') contentRefused = true;
     if (terminal) {
@@ -5111,7 +5115,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
   // routing values listed there, such as the sampling knobs and effort; never
   // content). Without it a request this relay's direct candidates answered
   // 400 could not be told from any other.
-  traceRec.setRequestShape(describeRequestShape(body));
+  traceRec.setRequestShape(describeRequestShape(body, { betaHeader: req.headers['anthropic-beta'] }));
 
   // `pii_redaction`, by value (pii/pipeline.mjs), as on the chat path: removed
   // here whenever it is present, so OpenRouter never sees it; `false` means no
@@ -5731,7 +5735,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
       // and a drained error body that stalled would hold its socket with
       // nothing left to cancel it (CodeRabbit on #512).
       if (direct.res) direct.res.destroy();
-      failedCandidates.push({ provider: cand.provider, status: direct.statusCode });
+      failedCandidates.push({ provider: cand.provider, status: direct.statusCode, ...failureHeaderFields(direct.res?.headers, direct.statusCode, cand.provider) });
       return abandonBeforeUpstream(cand.provider, direct.statusCode);
     }
     // The chat loop's rule (directFailureBody.mjs): the one provider whose
@@ -5744,7 +5748,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
     let failureKind;
     let failureLabels = {};
     if (direct.res && shouldReadErrorReason(direct.statusCode, cand.provider)) {
-      const failureText = await readFailureBody(direct.res);
+      const failureText = await readFailureBody(direct.res, failureBodyOptions(direct.statusCode));
       failureLabels = reasonFields(upstreamErrorReason(failureText));
       if (shouldClassifyFailureBody(cand.provider, direct.statusCode)) {
         const detail = abliterationFailureDetail(direct.statusCode, failureText);
@@ -5770,6 +5774,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
       ...(direct.deadline ? { class: FIRST_TOKEN_DEADLINE_CLASS } : {}),
       ...(failureKind ? { kind: failureKind } : {}),
       ...failureLabels,
+      ...failureHeaderFields(direct.res?.headers, direct.statusCode, cand.provider),
     });
     if (failureKind === 'content_policy') relayContentRefused = true;
   }
@@ -5848,6 +5853,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
           upstream_code: relayReportedFailure?.code,
           upstream_type: relayReportedFailure?.type,
           upstream_param: relayReportedFailure?.param,
+          upstream_category: relayReportedFailure?.category,
           query_source: querySource,
           trace: traceOf(traceRec),
         }, moderation);
@@ -5867,6 +5873,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
           upstream_code: relayReportedFailure?.code,
           upstream_type: relayReportedFailure?.type,
           upstream_param: relayReportedFailure?.param,
+          upstream_category: relayReportedFailure?.category,
           query_source: querySource,
           trace: traceOf(traceRec),
         }, moderation);
