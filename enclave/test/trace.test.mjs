@@ -859,6 +859,12 @@ test('request shape counts content blocks by type, from a closed list of names',
   // Only names from the list survive the boundary, as positive integers.
   assert.deepEqual(sanitizeRequestShape({ blocks: { text: 2, [SECRET_TEXT]: 1, image: -1, document: 'many', thinking: 0 } }).blocks, { text: 2 });
   assert.equal('blocks' in sanitizeRequestShape({ blocks: SECRET_TEXT }), false);
+  // The 5 MB line is on decoded bytes: exactly 5 MB is not over, one byte more is.
+  const img = (bytes) => ({ type: 'image', source: { type: 'base64', media_type: 'image/png', data: Buffer.alloc(bytes).toString('base64') } });
+  const at = sanitizeRequestShape(describeRequestShape({ messages: [{ role: 'user', content: [img(5 * 1024 * 1024)] }] }));
+  assert.equal('image_over_5mb' in at.blocks, false);
+  const over = sanitizeRequestShape(describeRequestShape({ messages: [{ role: 'user', content: [img(5 * 1024 * 1024 + 1)] }] }));
+  assert.equal(over.blocks.image_over_5mb, 1);
   assert.equal('blocks' in sanitizeRequestShape(describeRequestShape({ messages: [{ role: 'user', content: 'hi' }] })), false);
 });
 

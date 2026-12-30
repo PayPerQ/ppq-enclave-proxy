@@ -350,7 +350,12 @@ const NESTED_BLOCK_KEYS = Object.freeze(['tool_result_image', 'tool_result_docum
 const IMAGE_DETAIL_KEYS = Object.freeze(['image_not_base64', 'image_media_other', 'image_over_5mb']);
 export const BLOCK_KEYS = Object.freeze([...BLOCK_TYPES, '_other', ...NESTED_BLOCK_KEYS, ...IMAGE_DETAIL_KEYS]);
 const DIRECT_IMAGE_MEDIA = new Set(['image/jpeg', 'image/png', 'image/webp']);
-const DIRECT_IMAGE_MAX_BASE64_CHARS = Math.ceil((5 * 1024 * 1024 * 4) / 3) + 4;
+const DIRECT_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
+/** Decoded size of a base64 string from its length and padding, as eligibility.mjs counts it. */
+function decodedBytes(data) {
+  const padding = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0;
+  return (data.length * 3) / 4 - padding;
+}
 const PROVIDER_LISTS = ['order', 'only', 'ignore', 'quantizations'];
 const PROVIDER_BOOLS = ['allow_fallbacks', 'require_parameters', 'zdr'];
 /** Gemini `safety_settings` vocabulary — the same fixed sets eligibility.mjs validates. */
@@ -552,7 +557,7 @@ function countImageDetail(counts, block) {
     return;
   }
   if (!DIRECT_IMAGE_MEDIA.has(source.media_type)) counts.image_media_other = (counts.image_media_other ?? 0) + 1;
-  if (source.data.length > DIRECT_IMAGE_MAX_BASE64_CHARS) counts.image_over_5mb = (counts.image_over_5mb ?? 0) + 1;
+  if (decodedBytes(source.data) > DIRECT_IMAGE_MAX_BYTES) counts.image_over_5mb = (counts.image_over_5mb ?? 0) + 1;
 }
 
 /** Count content blocks by type across every message. Reads `type`, an image's source kind, media type and length; nothing else. */
