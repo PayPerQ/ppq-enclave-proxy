@@ -2189,6 +2189,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
             upstream_code: reportedFailure?.code,
             upstream_type: reportedFailure?.type,
             upstream_param: reportedFailure?.param,
+            upstream_category: reportedFailure?.category,
             query_source: querySource,
             trace: traceOf(traceRec),
           }, moderation);
@@ -2208,6 +2209,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
             upstream_code: reportedFailure?.code,
             upstream_type: reportedFailure?.type,
             upstream_param: reportedFailure?.param,
+            upstream_category: reportedFailure?.category,
             query_source: querySource,
             trace: traceOf(traceRec),
           }, moderation);
@@ -5848,6 +5850,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
           upstream_code: relayReportedFailure?.code,
           upstream_type: relayReportedFailure?.type,
           upstream_param: relayReportedFailure?.param,
+          upstream_category: relayReportedFailure?.category,
           query_source: querySource,
           trace: traceOf(traceRec),
         }, moderation);
@@ -5867,6 +5870,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
           upstream_code: relayReportedFailure?.code,
           upstream_type: relayReportedFailure?.type,
           upstream_param: relayReportedFailure?.param,
+          upstream_category: relayReportedFailure?.category,
           query_source: querySource,
           trace: traceOf(traceRec),
         }, moderation);

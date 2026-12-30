@@ -241,6 +241,7 @@ function failedCandidate(f) {
   if (reason.code) out.code = reason.code;
   if (reason.type) out.type = reason.type;
   if (reason.param) out.param = reason.param;
+  if (reason.category) out.category = reason.category;
   return out;
 }
 

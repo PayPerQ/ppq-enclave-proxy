@@ -730,9 +730,18 @@ a shape (`trace.mjs`, `sanitizeTrace`):
   (`tools[0].function.parameters.properties.ssn` leaves as
   `tools.function.parameters.properties._other`). They ride each `failed`
   candidate in the trace and the error report (`upstream_code`,
-  `upstream_type`, `upstream_param`). The envelope's `message` is never read:
-  it can quote the request. What PayPerQ learns is which kind of error a
-  provider raised and about which field of the request, not any value in it.
+  `upstream_type`, `upstream_param`). The envelope's `message` can quote the
+  request, so it is never copied, logged or forwarded. It is tested against a
+  fixed list of wordings (Anthropic answers every request error with the same
+  `type` and says what was wrong only in prose), and the NAME of the first
+  that matches is kept: `category`, from a closed set (`thinking_signature`,
+  `tool_use_unanswered`, `prompt_too_long`, …; `ERROR_CATEGORIES`), sent as
+  `upstream_category` in the report. The request path in front of the message
+  (`messages.1.content.0: …`) is split off and rebuilt as a `param` by the
+  rule above; each wording is matched only at the start of what remains, so
+  text quoted from the request cannot choose the name. What PayPerQ learns is
+  which kind of error a provider raised and about which field of the request,
+  not any value in it.
   The limit of the `param` rule: every word of it comes from the fixed list,
   but a name the caller chose could still appear if it is itself one of the
   listed field names and sits somewhere the enclave does not know to be
