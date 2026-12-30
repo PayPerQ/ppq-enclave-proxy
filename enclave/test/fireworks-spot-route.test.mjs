@@ -254,7 +254,10 @@ test('Fireworks Spot: served when it has capacity, Standard behind it for a refu
         const settle = await settleOf(id);
         assert.equal(settle.provider, 'fireworks', 'priced against the Standard row');
         assert.equal(settle.upstream_model, STANDARD_ID);
-        assert.deepEqual(settle.trace.route.failed, [{ provider: 'fireworks-spot', status, class: status === 429 ? 'http_4xx' : 'http_5xx' }]);
+        assert.deepEqual(settle.trace.route.failed, [
+          // The stub's 429 carries `retry-after: 60`; the trace keeps the wait.
+          { provider: 'fireworks-spot', status, class: status === 429 ? 'http_4xx' : 'http_5xx', ...(status === 429 ? { retry_after: 60 } : {}) },
+        ]);
         assert.equal(or.seen.length, 0, 'OpenRouter was not needed');
       });
     }
@@ -342,7 +345,7 @@ test('Fireworks Spot: served when it has capacity, Standard behind it for a refu
       assert.deepEqual(fw.seen.map((s) => [s.path, s.body.model]), [['/inference/v1/messages', SPOT_ID], ['/inference/v1/messages', STANDARD_ID]]);
       const settle = await settleOf('req-spot-messages-429');
       assert.equal(settle.provider, 'fireworks');
-      assert.deepEqual(settle.trace.route.failed, [{ provider: 'fireworks-spot', status: 429, class: 'http_4xx' }]);
+      assert.deepEqual(settle.trace.route.failed, [{ provider: 'fireworks-spot', status: 429, class: 'http_4xx', retry_after: 60 }]);
     });
 
     await t.test('/v1/messages: the deadline bounds a Spot request there too', async () => {
