@@ -256,7 +256,10 @@ test('Fireworks Spot: served when it has capacity, Standard behind it for a refu
         assert.equal(settle.upstream_model, STANDARD_ID);
         assert.deepEqual(settle.trace.route.failed, [
           // The stub's 429 carries `retry-after: 60`; the trace keeps the wait.
-          { provider: 'fireworks-spot', status, class: status === 429 ? 'http_4xx' : 'http_5xx', ...(status === 429 ? { retry_after: 60 } : {}) },
+          // A 503's envelope is read as a 4xx's is: its type, and that its message matched no wording.
+          status === 429
+            ? { provider: 'fireworks-spot', status, class: 'http_4xx', retry_after: 60 }
+            : { provider: 'fireworks-spot', status, class: 'http_5xx', type: 'error', category: 'unrecognised' },
         ]);
         assert.equal(or.seen.length, 0, 'OpenRouter was not needed');
       });
@@ -269,8 +272,9 @@ test('Fireworks Spot: served when it has capacity, Standard behind it for a refu
       const settle = await settleOf('req-spot-403');
       assert.equal(settle.provider, 'fireworks');
       // The envelope's `type` rides the trace (upstreamErrorReason.mjs); its
-      // numeric `code` is the status again and its message is never read.
-      assert.deepEqual(settle.trace.route.failed, [{ provider: 'fireworks-spot', status: 403, class: 'http_4xx', type: 'error' }]);
+      // numeric `code` is the status again; its message is tested against the
+      // wordings and named, never copied.
+      assert.deepEqual(settle.trace.route.failed, [{ provider: 'fireworks-spot', status: 403, class: 'http_4xx', type: 'error', category: 'unrecognised' }]);
       assert.equal(JSON.stringify(settle).includes('spot capacity unavailable'), false, 'the error message never leaves');
     });
 

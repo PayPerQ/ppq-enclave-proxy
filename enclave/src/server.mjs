@@ -86,7 +86,7 @@ import { OutputCounter, OVERFLOW_CHARS_PER_TOKEN } from './outputCount.mjs';
 import { ReasoningMirror, REASONING_MIRROR_PROVIDERS } from './reasoningMirror.mjs';
 import { VeniceCitationTranslator } from './veniceCitations.mjs';
 import { classifyDirectOnlyRefusal, directOnlyRefusalReason, directOnlyFor, directOnlyNamespaceFor, directOnlyProviders } from './directOnly.mjs';
-import { abliterationFailureDetail, readFailureBody, shouldClassifyFailureBody } from './directFailureBody.mjs';
+import { abliterationFailureDetail, failureBodyOptions, readFailureBody, shouldClassifyFailureBody } from './directFailureBody.mjs';
 import { failureHeaderFields } from './upstreamFailureHeaders.mjs';
 import { REASON_BODY_WAIT_MS, reasonFields, reasonReportFields, shouldReadErrorReason, upstreamErrorReason } from './upstreamErrorReason.mjs';
 import { LAB_REFUSAL_STATUS, isLabRefusalCode, labRefusalCode, labRefusalMessage, shouldReadLabRefusal } from './labRefusal.mjs';
@@ -2496,7 +2496,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
     // (Abliteration AI's kind, a lab's policy refusal) use the same text.
     let failureLabels = {};
     if (attempt.res && shouldReadErrorReason(attempt.statusCode, cand.provider)) {
-      const failureText = await readFailureBody(attempt.res);
+      const failureText = await readFailureBody(attempt.res, failureBodyOptions(attempt.statusCode));
       failureLabels = reasonFields(upstreamErrorReason(failureText));
       if (shouldClassifyFailureBody(cand.provider, attempt.statusCode)) {
         const detail = abliterationFailureDetail(attempt.statusCode, failureText);
@@ -5748,7 +5748,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
     let failureKind;
     let failureLabels = {};
     if (direct.res && shouldReadErrorReason(direct.statusCode, cand.provider)) {
-      const failureText = await readFailureBody(direct.res);
+      const failureText = await readFailureBody(direct.res, failureBodyOptions(direct.statusCode));
       failureLabels = reasonFields(upstreamErrorReason(failureText));
       if (shouldClassifyFailureBody(cand.provider, direct.statusCode)) {
         const detail = abliterationFailureDetail(direct.statusCode, failureText);

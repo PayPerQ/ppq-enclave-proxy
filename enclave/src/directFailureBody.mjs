@@ -47,6 +47,17 @@ export const BODY_CLASSIFIED_PROVIDER = 'abliteration';
  * @param {{maxBytes?: number, timeoutMs?: number}} [o]
  * @returns {Promise<string|undefined>}
  */
+/**
+ * A 5xx body is read only to name the error's type, and the next provider is
+ * waiting on it: it gets a short wait, not the 4xx one.
+ */
+export const FAILURE_BODY_5XX_TIMEOUT_MS = 250;
+
+/** readFailureBody options for a failed attempt's status. */
+export function failureBodyOptions(status) {
+  return Number.isInteger(status) && status >= 500 ? { timeoutMs: FAILURE_BODY_5XX_TIMEOUT_MS } : undefined;
+}
+
 export function readFailureBody(upRes, { maxBytes = FAILURE_BODY_MAX_BYTES, timeoutMs = FAILURE_BODY_TIMEOUT_MS } = {}) {
   return new Promise((resolve) => {
     const chunks = [];

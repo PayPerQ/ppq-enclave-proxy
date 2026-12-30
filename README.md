@@ -718,7 +718,7 @@ a shape (`trace.mjs`, `sanitizeTrace`):
   carry the upstream's real status, and the error report carries
   `reason: PROVIDER_ACCOUNT`.
 - **What an upstream's 4xx was about** (`upstreamErrorReason.mjs`): when an
-  upstream answers 4xx (other than 401 and 429), three machine fields of its
+  upstream answers 4xx or 5xx (other than 401 and 429), three machine fields of its
   error envelope are read: the provider's own error `code` and `type`
   (`unsupported_parameter`, `invalid_request_error`), kept only when the whole
   value is identifier-shaped (letters, digits, `_ . -`, at most 64 characters,
@@ -732,11 +732,13 @@ a shape (`trace.mjs`, `sanitizeTrace`):
   candidate in the trace and the error report (`upstream_code`,
   `upstream_type`, `upstream_param`). The envelope's `message` can quote the
   request, so it is never copied, logged or forwarded. It is tested against a
-  fixed list of wordings (Anthropic answers every request error with the same
-  `type` and says what was wrong only in prose), and the NAME of the first
-  that matches is kept: `category`, from a closed set (`thinking_signature`,
-  `tool_use_unanswered`, `prompt_too_long`, …; `ERROR_CATEGORIES`), sent as
-  `upstream_category` in the report. The request path in front of the message
+  fixed list of wordings (Anthropic, Fireworks and Gemini answer most request
+  errors with one generic `type` or status and say what was wrong only in
+  prose), and the NAME of the first that matches is kept: `category`, from a
+  closed set (`thinking_signature`, `tool_use_unanswered`, `prompt_too_long`,
+  …; `ERROR_CATEGORIES`), sent as `upstream_category` in the report. A
+  message no wording matches is named `unrecognised`, so the share of errors
+  the list does not cover is visible. The request path in front of the message
   (`messages.1.content.0: …`) is split off and rebuilt as a `param` by the
   rule above; each wording is matched only at the start of what remains, so
   text quoted from the request cannot choose the name. What PayPerQ learns is

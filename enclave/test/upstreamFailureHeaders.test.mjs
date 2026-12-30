@@ -70,3 +70,10 @@ test('the trace boundary keeps the three members only in their bounded shapes', 
   assert.deepEqual(trace.route.failed[0], { provider: 'anthropic', status: 429, class: 'http_4xx', request_id: 'req_011CiYFNg8q1uzMALFERAp1m', retry_after: 30, limit: 'output_tokens' });
   assert.deepEqual(trace.route.failed[1], { provider: 'respan', status: 429, class: 'http_4xx' });
 });
+
+test('a 5xx body gets the short wait, a 4xx the default', async () => {
+  const { failureBodyOptions, FAILURE_BODY_5XX_TIMEOUT_MS } = await import('../src/directFailureBody.mjs');
+  assert.deepEqual(failureBodyOptions(503), { timeoutMs: FAILURE_BODY_5XX_TIMEOUT_MS });
+  assert.equal(FAILURE_BODY_5XX_TIMEOUT_MS <= 250, true);
+  for (const s of [400, 404, 499, undefined, '503']) assert.equal(failureBodyOptions(s), undefined, String(s));
+});
