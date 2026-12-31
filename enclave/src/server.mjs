@@ -1186,6 +1186,8 @@ function serveTranscription(req, socket, head) {
  */
 function handleUpgrade(req, socket, head) {
   if (!socket.viaProxyProtocol) return socket.destroy();
+  // No longer an HTTP connection for the idle limits (connectionPolicy.mjs).
+  connectionPolicy.onUpgrade(req);
   const decision = upgradeDecision(req.method, req.url, TRANSCRIBE_IN_ENCLAVE);
   if (decision === 'serve') return serveTranscription(req, socket, head);
   // Forwarded only on 'proxy'. As requestRouter: a request-target that is not

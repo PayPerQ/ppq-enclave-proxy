@@ -45,8 +45,10 @@ export function createCountMemo({
   const totals = { hits: 0, misses: 0, rotations: 0 };
 
   function rotateIfDue() {
-    if (current.size < maxEntries && now() - rotatedAt < rotateMs) return;
-    previous = current;
+    const age = now() - rotatedAt;
+    if (current.size < maxEntries && age < rotateMs) return;
+    // Two periods without a rotation: nothing here was used in that time.
+    previous = age >= 2 * rotateMs ? new Map() : current;
     current = new Map();
     rotatedAt = now();
     totals.rotations += 1;

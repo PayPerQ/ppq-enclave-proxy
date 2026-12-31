@@ -25,7 +25,10 @@ test('idle time from the init blob is clamped; unusable values mean the default'
 test("a worker's idle limit is its share of the box's", () => {
   assert.equal(idleLimitPerWorker(6), MAX_IDLE_PER_BOX / 6);
   assert.equal(idleLimitPerWorker(1), MAX_IDLE_PER_BOX);
-  assert.equal(idleLimitPerWorker(64), MIN_IDLE_PER_WORKER);
+  assert.equal(idleLimitPerWorker(64), Math.floor(MAX_IDLE_PER_BOX / 64));
+  assert.equal(idleLimitPerWorker(1000), MIN_IDLE_PER_WORKER);
+  // Every realistic worker count stays inside the box's limit.
+  for (const n of [1, 2, 6, 16, 64]) assert.ok(idleLimitPerWorker(n) * n <= MAX_IDLE_PER_BOX, String(n));
   assert.equal(idleLimitPerWorker(0), MAX_IDLE_PER_BOX);
 });
 
@@ -34,6 +37,7 @@ function fakeSocket(clientIp) {
   const s = new EventEmitter();
   s.clientIp = clientIp;
   s.destroyed = false;
+  s.bytesRead = 0;
   s.destroy = () => {
     if (s.destroyed) return;
     s.destroyed = true;
@@ -68,6 +72,30 @@ test('over the worker limit the longest-idle connection is closed, never a busy 
   assert.equal(s.open, 2);
   assert.equal(s.idle, 2);
   assert.equal(s.accepted, 4);
+});
+
+test('a connection that has received bytes since it went idle is sending its next request and is not closed', () => {
+  const policy = createConnectionPolicy({ maxIdle: 1, maxIdlePerAddress: 100 });
+  const sending = fakeSocket();
+  policy.onConnection(sending);
+  sending.bytesRead += 400; // the first bytes of a request, 'request' not fired yet
+  const next = fakeSocket();
+  policy.onConnection(next); // over the limit: the longest-idle is `sending`
+  assert.equal(sending.destroyed, false);
+  assert.equal(next.destroyed, false);
+  assert.equal(policy.snapshot().closed_idle_limit, 0);
+  assert.equal(policy.snapshot().idle, 1);
+  // Its request arrives and completes: it is idle again, and now `next` is the oldest.
+  const res = request(policy, sending);
+  res.emit('close');
+  assert.equal(next.destroyed, true);
+  assert.equal(sending.destroyed, false);
+});
+
+test('attaching adds no upgrade listener, so Node still closes an upgrade nobody handles', () => {
+  const server = http.createServer(() => {});
+  createConnectionPolicy().attach(server);
+  assert.equal(server.listenerCount('upgrade'), 0);
 });
 
 test('one client address is limited on its own, leaving other clients alone', () => {
@@ -141,6 +169,35 @@ test('a closed connection leaves no state behind', () => {
   t.destroy();
   res.emit('close');
   assert.deepEqual([policy.snapshot().open, policy.snapshot().idle], [0, 0]);
+});
+
+test('on a real server: a connection idle for longer than the header timeout still serves its next request', async () => {
+  const policy = createConnectionPolicy({ keepAliveMs: 8000 });
+  const server = http.createServer({ connectionsCheckingInterval: 200 }, (req, res) => {
+    req.resume();
+    req.on('end', () => res.end('ok'));
+  });
+  policy.attach(server);
+  server.headersTimeout = 600;
+  server.requestTimeout = 1200;
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const sock = net.connect(server.address().port, '127.0.0.1');
+  let buf = '';
+  sock.on('data', (d) => { buf += d; });
+  const roundTrip = async () => {
+    buf = '';
+    sock.write('POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nhi');
+    for (let i = 0; i < 200 && !buf.includes('ok'); i++) await new Promise((r) => setTimeout(r, 5));
+    return buf;
+  };
+  try {
+    assert.match(await roundTrip(), /^HTTP\/1\.1 200/);
+    await new Promise((r) => setTimeout(r, 2000));
+    assert.match(await roundTrip(), /^HTTP\/1\.1 200/);
+  } finally {
+    sock.destroy();
+    await new Promise((r) => server.close(r));
+  }
 });
 
 test('on a real server: the idle time is advertised and an aged connection closes after its response', async () => {

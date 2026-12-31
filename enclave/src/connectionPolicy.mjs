@@ -14,7 +14,7 @@
  *     is jittered so connections opened together do not return together;
  *   - idle connections per worker and per client address: over a limit the
  *     longest-idle one is closed. Only a connection with no request in flight
- *     is ever closed here.
+ *     and no byte of a next request received is ever closed here.
  *
  * Everything held is a socket, two timestamps and a count. Nothing of a
  * request is read.
@@ -33,7 +33,7 @@ export const CONNECTION_AGE_JITTER = 0.1;
  *  connection also holds a forwarder process on either side of the vsock, and
  *  the host has room for about 2,500 of them beside its tunnel workers. */
 export const MAX_IDLE_PER_BOX = 1_500;
-export const MIN_IDLE_PER_WORKER = 64;
+export const MIN_IDLE_PER_WORKER = 16;
 /** Idle connections one client address holds on one worker. */
 export const MAX_IDLE_PER_ADDRESS = 64;
 
@@ -67,7 +67,7 @@ export function createConnectionPolicy({
   now = Date.now,
   random = Math.random,
 } = {}) {
-  /** socket -> { retireAt, inflight, upgraded, retired } for every open connection. */
+  /** socket -> { retireAt, inflight, upgraded, retired, idleBytes } for every open connection. */
   const open = new Map();
   /** Idle sockets, longest-idle first (a Set keeps insertion order). */
   const idle = new Set();
@@ -87,29 +87,41 @@ export function createConnectionPolicy({
     }
   }
 
-  function closeIdle(socket, counter) {
-    unmarkIdle(socket);
-    totals[counter] += 1;
-    socket.destroy();
+  /**
+   * Closes the longest-idle sockets of `set` until it holds `limit`. A socket
+   * that has received bytes since it went idle is sending its next request:
+   * it leaves the idle set instead, and is tracked again from 'request'.
+   */
+  function trim(set, limit, counter) {
+    while (set.size > limit) {
+      const socket = set.values().next().value;
+      const entry = open.get(socket);
+      unmarkIdle(socket);
+      if (entry && socket.bytesRead !== entry.idleBytes) continue;
+      totals[counter] += 1;
+      socket.destroy();
+    }
   }
 
   function markIdle(socket) {
+    const entry = open.get(socket);
+    if (entry) entry.idleBytes = socket.bytesRead;
     idle.add(socket);
     const address = addressOf(socket);
     if (address) {
       let mine = idleByAddress.get(address);
       if (!mine) idleByAddress.set(address, (mine = new Set()));
       mine.add(socket);
-      while (mine.size > maxIdlePerAddress) closeIdle(mine.values().next().value, 'closed_address_limit');
+      trim(mine, maxIdlePerAddress, 'closed_address_limit');
     }
-    while (idle.size > maxIdle) closeIdle(idle.values().next().value, 'closed_idle_limit');
+    trim(idle, maxIdle, 'closed_idle_limit');
   }
 
   function onConnection(socket) {
     if (open.has(socket)) return;
     totals.accepted += 1;
     const jitter = 1 - CONNECTION_AGE_JITTER + 2 * CONNECTION_AGE_JITTER * random();
-    open.set(socket, { retireAt: now() + maxAgeMs * jitter, inflight: 0, upgraded: false, retired: false });
+    open.set(socket, { retireAt: now() + maxAgeMs * jitter, inflight: 0, upgraded: false, retired: false, idleBytes: 0 });
     socket.once('close', () => {
       unmarkIdle(socket);
       open.delete(socket);
@@ -136,7 +148,11 @@ export function createConnectionPolicy({
     });
   }
 
-  /** An upgraded socket is no longer an HTTP connection: never idle, never closed here. */
+  /**
+   * An upgraded socket is no longer an HTTP connection: never idle, never
+   * closed here. Called by the server's own upgrade handler: a listener of
+   * this module's would make Node keep upgrade sockets it otherwise closes.
+   */
   function onUpgrade(req) {
     const entry = open.get(req.socket);
     if (!entry) return;
@@ -150,7 +166,6 @@ export function createConnectionPolicy({
       server.keepAliveTimeout = keepAliveMs;
       server.on('secureConnection', onConnection);
       server.prependListener('request', onRequest);
-      server.prependListener('upgrade', onUpgrade);
       return server;
     },
     onConnection,

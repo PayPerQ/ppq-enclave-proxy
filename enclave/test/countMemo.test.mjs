@@ -89,6 +89,19 @@ test('an unused entry is gone after two rotations; a used one survives', () => {
   assert.equal(read(dropped), undefined);
 });
 
+test('after two quiet periods nothing is left, even for the request that ends the quiet', () => {
+  let t = 0;
+  const memo = createCountMemo({ rotateMs: 1000, now: () => t });
+  const text = long('quiet', 1000);
+  const v = memo.forCredential(CRED);
+  v.note(v.keyOf(text), 7);
+  v.commit();
+  t = 2000;
+  const later = memo.forCredential(CRED);
+  assert.equal(later.get(later.keyOf(text)), undefined);
+  assert.equal(memo.snapshot().entries, 0);
+});
+
 test('a full generation rotates early, bounding entries', () => {
   const memo = createCountMemo({ maxEntries: 10 });
   for (let i = 0; i < 100; i++) {
