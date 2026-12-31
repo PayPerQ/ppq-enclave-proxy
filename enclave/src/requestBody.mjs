@@ -6,8 +6,8 @@
  * of the body is read and thrown away (nothing over the limit is kept), so the
  * 413 that follows reaches a client that only reads after it has finished
  * writing. The discard is bounded in bytes and time; past either, reading
- * stops, the 413 is written with `Connection: close`, and the connection is
- * destroyed once it has been (closeAfter).
+ * stops, the 413 is written, and the connection is destroyed shortly after
+ * (closeAfter).
  */
 
 export const CHAT_MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024;
@@ -104,21 +104,33 @@ export function readRequestBody(
 
 /** How long an undelivered answer may take to flush before the connection is destroyed anyway. */
 export const UNDELIVERED_CLOSE_MS = 5_000;
+/**
+ * How long the connection is left open after the answer is flushed. Destroying
+ * it at once resets a client that is still writing, and a reset can discard
+ * the answer it has not read yet.
+ */
+export const UNDELIVERED_LINGER_MS = 2_000;
 
 /**
- * For an over-limit body whose discard gave up: the response about to be
- * written closes the connection, which is destroyed once it is flushed (or
- * after UNDELIVERED_CLOSE_MS). A no-op for every other error.
+ * For an over-limit body whose discard gave up: the connection is destroyed
+ * UNDELIVERED_LINGER_MS after the response about to be written is flushed (or
+ * UNDELIVERED_CLOSE_MS after now, if it never is). No `Connection: close` on
+ * the response: with it Node closes the socket as the response finishes, which
+ * is the reset the linger is there to avoid. A no-op for every other error.
  */
-export function closeAfter(req, res, e, { closeMs = UNDELIVERED_CLOSE_MS } = {}) {
+export function closeAfter(
+  req,
+  res,
+  e,
+  { closeMs = UNDELIVERED_CLOSE_MS, lingerMs = UNDELIVERED_LINGER_MS } = {},
+) {
   if (!isTooLarge(e) || e.delivered) return;
-  if (!res.headersSent) res.setHeader('connection', 'close');
-  const destroy = () => {
-    clearTimeout(timer);
-    req.destroy();
-  };
-  const timer = setTimeout(destroy, closeMs);
+  let timer = setTimeout(() => req.destroy(), closeMs);
   timer.unref?.();
-  res.once('finish', destroy);
+  res.once('finish', () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => req.destroy(), lingerMs);
+    timer.unref?.();
+  });
   res.once('close', () => clearTimeout(timer));
 }

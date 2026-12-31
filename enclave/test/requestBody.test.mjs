@@ -74,23 +74,21 @@ test('the discard bound is the route limit again, capped at 32 MB', () => {
   assert.equal(discardBound(64 * 1024 * 1024), 32 * 1024 * 1024);
 });
 
-test('closeAfter closes the connection once an undelivered answer is flushed, and only then', () => {
+test('closeAfter closes the connection once an undelivered answer is flushed, and only then', async () => {
   const res = new EventEmitter();
-  const headers = {};
-  res.headersSent = false;
-  res.setHeader = (k, v) => {
-    headers[k] = v;
-  };
   const req = fakeReq();
-  closeAfter(req, res, new RequestTooLargeError(10, { delivered: false }));
-  assert.equal(headers.connection, 'close');
+  closeAfter(req, res, new RequestTooLargeError(10, { delivered: false }), { lingerMs: 0 });
   assert.equal(req.destroyed, false);
   res.emit('finish');
+  // Left open for the linger so a client still writing can read the answer.
+  assert.equal(req.destroyed, false);
+  const hold = setTimeout(() => {}, 500);
+  await new Promise((r) => setTimeout(r, 10));
+  clearTimeout(hold);
   assert.equal(req.destroyed, true);
 
   const req2 = fakeReq();
   const res2 = new EventEmitter();
-  res2.setHeader = () => assert.fail('a delivered answer keeps the connection');
   closeAfter(req2, res2, new RequestTooLargeError(10, { delivered: true }));
   closeAfter(req2, res2, new SyntaxError('x'));
   res2.emit('finish');
@@ -160,6 +158,73 @@ test('over a real socket the client reads a 413 after uploading an over-limit bo
     const j = await r.json();
     assert.match(j.error.message, /limit is 64 KB/);
   } finally {
+    server.closeAllConnections?.();
+    await new Promise((r) => server.close(r));
+  }
+});
+
+/** A server answering as the routes do: read, then 413 with closeAfter. */
+function sizeServer(limit, opts) {
+  const server = http.createServer(async (req, res) => {
+    try {
+      await readRequestBody(req, limit, opts);
+      res.writeHead(200).end('ok');
+    } catch (e) {
+      closeAfter(req, res, e, { lingerMs: 100 });
+      res.writeHead(isTooLarge(e) ? 413 : 400, { 'content-type': 'application/json' }).end('{}');
+    }
+  });
+  return new Promise((r) => server.listen(0, '127.0.0.1', () => r(server)));
+}
+
+/** One raw HTTP/1.1 exchange on `socket`: writes `head` + `body`, resolves with the status line. */
+function exchange(socket, bytes) {
+  return new Promise((resolve, reject) => {
+    let got = '';
+    const onData = (d) => {
+      got += d.toString('latin1');
+      if (got.includes('\r\n\r\n')) {
+        socket.off('data', onData);
+        resolve(got.split('\r\n')[0]);
+      }
+    };
+    socket.on('data', onData);
+    // A write can fail once the server has answered and closed; the answer is what is asserted.
+    socket.on('error', () => {});
+    socket.once('close', () => reject(new Error('closed before an answer')));
+    socket.write(`POST / HTTP/1.1\r\nHost: x\r\nContent-Length: ${bytes}\r\n\r\n`);
+    socket.write(Buffer.alloc(bytes, 97));
+  });
+}
+
+test('a discarded body is answered 413 after the client finished writing, and the connection is reusable', async () => {
+  const net = await import('node:net');
+  const server = await sizeServer(64 * 1024, { discardMaxBytes: 64 * 1024 });
+  const socket = net.connect(server.address().port, '127.0.0.1');
+  try {
+    await new Promise((r) => socket.once('connect', r));
+    assert.match(await exchange(socket, 65 * 1024), / 413 /);
+    // Same connection, a body within the limit.
+    assert.match(await exchange(socket, 1024), / 200 /);
+  } finally {
+    socket.destroy();
+    server.closeAllConnections?.();
+    await new Promise((r) => server.close(r));
+  }
+});
+
+test('past the discard bound the 413 is delivered and the server then closes the connection', async () => {
+  const net = await import('node:net');
+  const server = await sizeServer(64 * 1024, { discardMaxBytes: 64 * 1024 });
+  const socket = net.connect(server.address().port, '127.0.0.1');
+  try {
+    await new Promise((r) => socket.once('connect', r));
+    const closed = new Promise((r) => socket.once('close', r));
+    socket.on('error', () => {});
+    assert.match(await exchange(socket, 4 * 1024 * 1024), / 413 /);
+    await closed;
+  } finally {
+    socket.destroy();
     server.closeAllConnections?.();
     await new Promise((r) => server.close(r));
   }
