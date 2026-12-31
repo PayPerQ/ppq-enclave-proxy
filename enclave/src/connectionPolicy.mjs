@@ -30,8 +30,9 @@ export const MAX_KEEP_ALIVE_MS = 240_000;
 export const MAX_CONNECTION_AGE_MS = 240_000;
 export const CONNECTION_AGE_JITTER = 0.1;
 /** Idle connections one box holds, shared out between its workers. Each open
- *  connection also holds a forwarder process on either side of the vsock. */
-export const MAX_IDLE_PER_BOX = 1_800;
+ *  connection also holds a forwarder process on either side of the vsock, and
+ *  the host has room for about 2,500 of them beside its tunnel workers. */
+export const MAX_IDLE_PER_BOX = 1_500;
 export const MIN_IDLE_PER_WORKER = 64;
 /** Idle connections one client address holds on one worker. */
 export const MAX_IDLE_PER_ADDRESS = 64;
