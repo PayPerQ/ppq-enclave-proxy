@@ -165,7 +165,7 @@ rest.
 
 The group is `ppq-enclave-fleet`. `scripts/fleet/configure-autoscaling.sh`
 applies the policy and records why: it scales on TCP connections per healthy
-box across **both** load balancers, target 150. Until 2026-09-24 it scaled on
+box across **both** load balancers, target 400 (150 until 2026-12-31, before boxes kept idle connections for 60 s). Until 2026-09-24 it scaled on
 the `enclave.ppq.ai` balancer's total alone, which was about 5% of the traffic
 and, being a total, never fell as boxes were added, so the fleet could only
 sit at its minimum or ratchet to its maximum.

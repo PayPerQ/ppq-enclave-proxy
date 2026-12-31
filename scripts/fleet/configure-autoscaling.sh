@@ -27,10 +27,12 @@
 # The fix scales on connections PER HEALTHY BOX across BOTH load balancers,
 # which falls as boxes are added, so target tracking converges instead of
 # ratcheting. Over five days that signal ran p50 38, p99 109, max 219 per box,
-# with the busiest box never above 7.5% CPU. The target of 150 sits above
-# routine peaks, so it does not react to noise, and still adds capacity on a
-# genuine surge. Raise it after a load test; nothing measured so far is near
-# the fleet's limit.
+# with the busiest box never above 7.5% CPU. The target was 150 until
+# 2026-12-31. Since v0.118.0 a box keeps idle client connections for 60 s
+# instead of 5, and an idle connection counts as a flow, so the same load
+# reads several times higher. The target is 400: well under the 1,500 idle
+# connections a box keeps, and above routine peaks. Revisit it from measured
+# flows rather than from this note.
 #
 # NOT YET HERE (see README "Autoscaling"): each box's own open-stream count as
 # the signal, a termination hook that waits for streams to finish, scaling
@@ -39,7 +41,7 @@ set -euo pipefail
 
 REGION="${REGION:-us-east-1}"
 ASG="${ASG:-ppq-enclave-fleet}"
-TARGET_FLOWS_PER_BOX="${TARGET_FLOWS_PER_BOX:-150}"
+TARGET_FLOWS_PER_BOX="${TARGET_FLOWS_PER_BOX:-400}"
 DRAIN_SECONDS="${DRAIN_SECONDS:-300}"
 R=(--region "$REGION")
 
