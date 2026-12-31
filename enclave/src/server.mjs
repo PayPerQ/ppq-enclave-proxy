@@ -82,6 +82,8 @@ import {
 } from './acmeStore.mjs';
 import { hasWebSearch } from './webSearchTransforms.mjs';
 import { loadTokenizer, measureInput } from './inputEstimate.mjs';
+import { createCountMemo } from './countMemo.mjs';
+import { createConnectionPolicy, idleLimitPerWorker, keepAliveMsFrom } from './connectionPolicy.mjs';
 import { OutputCounter, OVERFLOW_CHARS_PER_TOKEN } from './outputCount.mjs';
 import { ReasoningMirror, REASONING_MIRROR_PROVIDERS } from './reasoningMirror.mjs';
 import { VeniceCitationTranslator } from './veniceCitations.mjs';
@@ -663,6 +665,15 @@ let hpkeIdentityPersisted = null;
 // In-enclave cluster (#52 scaling, step 5). 1 = one process, the behaviour
 // before this existed. See clusterProto.mjs for what crosses IPC and why.
 const WORKER_COUNT = workerCount(process.env);
+
+// Client connections (horse-power #1771): idle time from the init blob, or the
+// default; this worker's share of the box's idle limit. See connectionPolicy.mjs.
+const connectionPolicy = createConnectionPolicy({
+  keepAliveMs: keepAliveMsFrom(process.env.CLIENT_KEEP_ALIVE_SECONDS),
+  maxIdle: idleLimitPerWorker(WORKER_COUNT),
+});
+// Token counts of messages this worker has measured before (countMemo.mjs).
+const countMemo = createCountMemo();
 
 // Certificate renewal in a fleet (#52 scaling, DNS-01). Behind a load
 // balancer the TLS-ALPN-01 validating handshake lands on a random box, so:
@@ -1548,7 +1559,8 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
   // so we authorize BEFORE transformPayload and apply the resolution below (#2).
   // Counts only — never content. Also echoed on the settle record so hp can
   // calibrate its per-family factors against the billed input_tokens.
-  const inputMeasure = await measureInput(payload);
+  const memo = countMemo.forCredential(presentedCredentialKey(req.headers));
+  const inputMeasure = await measureInput(payload, { memo });
   const auth = await authorizeWithHorsepower(
     req.headers,
     payload.model,
@@ -1576,6 +1588,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
     { settleId, n: payload.n, piiRedaction: piiOn, reasoningEffort: chatReasoningEffort(payload), titleIntent },
   );
   traceRec.mark('authorized');
+  if (auth.ok) memo?.commit();
   if (!auth.ok) {
     // No model: the only value available here is the raw body's, hp has not
     // canonicalized it yet, and hp already knows which model it just refused.
@@ -5192,7 +5205,8 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
   // hp bounds spend on the o200k count of the dialect body projected onto
   // the chat shape, and learns the endpoint from the same object.
   // Counts only — never content.
-  const inputMeasure = await d.measure(body);
+  const memo = countMemo.forCredential(presentedCredentialKey(req.headers));
+  const inputMeasure = await d.measure(body, { memo });
   const auth = await authorizeWithHorsepower(
     req.headers,
     body.model,
@@ -5204,6 +5218,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
     { settleId, piiRedaction: piiDialect != null, reasoningEffort: dialectReasoningEffort(d.name, body) },
   );
   traceRec.mark('authorized');
+  if (auth.ok) memo?.commit();
   if (!auth.ok) {
     const code =
       auth.failure === 'timeout'
@@ -7497,6 +7512,9 @@ function requestRouter(req, res) {
       // Per-WORKER request counters (counters.mjs): enum keys, integers, nothing
       // about any request. Sum across workers for a box-wide view.
       counters: counters.snapshot({ settleQueued: settleQueue.size() }),
+      // Per-WORKER client connections and count-memo use: integers only.
+      connections: connectionPolicy.snapshot(),
+      count_memo: countMemo.snapshot(),
       // PII redaction counters (counts, latency buckets, failure reasons,
       // restoration misses): never a surface, a placeholder or the mapping.
       pii_redaction: counters.piiSnapshot(),
@@ -7845,7 +7863,7 @@ async function start() {
   // same port through the primary, and the pending order (if any) is placed
   // only once every worker can answer the challenge handshake.
   if (fleet.size <= 1) {
-    const server = https.createServer(tlsOptions(), requestRouter);
+    const server = connectionPolicy.attach(https.createServer(tlsOptions(), requestRouter));
     servedIdentity.attach(server);
     // WebSocket and any other Upgrade: `/ws/transcribe` is served in here when
     // that route is on (transcribe.mjs); every other one is horse-power's, and
@@ -8305,7 +8323,7 @@ async function workerMain() {
   });
   if (state.bedrockBlob) await bedrockCreds.applyBlob(state.bedrockBlob);
 
-  const server = https.createServer(tlsOptions(), requestRouter);
+  const server = connectionPolicy.attach(https.createServer(tlsOptions(), requestRouter));
   servedIdentity.attach(server);
   // WebSocket and any other Upgrade: see handleUpgrade.
   if (passthrough) server.on('upgrade', handleUpgrade);

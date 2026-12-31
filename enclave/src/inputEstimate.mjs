@@ -19,9 +19,19 @@
  * Everything returned is a count: no content leaves the enclave.
  */
 
-/** Text beyond this is not tokenized (bigger than any context window). hp
- *  then falls back to the byte bound. Bounds the CPU spent per request. */
+/** Text beyond this is not tokenized in one request. hp then falls back to
+ *  the byte bound. Bounds the CPU spent per request. With a count memo
+ *  (countMemo.mjs) the bound is on the text not already counted, so a longer
+ *  conversation is measured once its earlier messages are known. */
 export const MAX_TOKENIZE_CHARS = 2_000_000;
+
+/** A request whose uncounted text exceeds the bound still counts this much of
+ *  it for the memo, so the conversation is measured a few turns later. */
+export const MAX_WARM_CHARS = 400_000;
+
+/** Above this (twice the largest context window in characters) nothing is
+ *  hashed or counted. */
+export const MAX_MEASURE_CHARS = 8_000_000;
 
 /**
  * BPE cost is QUADRATIC in the length of a run without whitespace: measured, an
@@ -125,8 +135,12 @@ function stripMediaPart(part, media) {
  * just its text — so tool calls, tool results, names, reasoning blocks and any
  * field added later are all included. JSON punctuation over-counts a few
  * tokens per message; hp adds its own per-message overhead on top.
+ *
+ * `memo` (countMemo.mjs `forCredential`) supplies counts of texts measured
+ * before and receives the new ones. A text's count is the sum over its own
+ * slices, so a remembered count equals a fresh one.
  */
-export async function measureInput(payload) {
+export async function measureInput(payload, { memo = null } = {}) {
   const media = { image_parts: 0, file_bytes: 0, audio_bytes: 0, url_parts: 0 };
   const messages = Array.isArray(payload?.messages) ? payload.messages : [];
   const out = { message_count: messages.length, ...media };
@@ -144,26 +158,50 @@ export async function measureInput(payload) {
     Object.assign(out, media);
 
     const totalChars = texts.reduce((n, t) => n + t.length, 0) + texts.length;
-    if (totalChars > MAX_TOKENIZE_CHARS) return out;
-    const countTokens = await loadTokenizer();
-    if (!countTokens) return out;
+    if (totalChars > (memo ? MAX_MEASURE_CHARS : MAX_TOKENIZE_CHARS)) return out;
+    // Texts counted before cost a hash; the rest are tokenized.
+    let tokens = 0;
+    let uncountedChars = 0;
+    const uncounted = [];
+    for (const t of texts) {
+      const key = memo ? memo.keyOf(t) : null;
+      const known = memo ? memo.get(key) : undefined;
+      if (known !== undefined) {
+        tokens += known;
+      } else {
+        uncounted.push(t, key);
+        uncountedChars += t.length + 1;
+      }
+    }
+    // Too much new text for one request: count part of it for the memo and
+    // report no total, as before.
+    const complete = uncountedChars <= MAX_TOKENIZE_CHARS;
+    let budget = complete ? Infinity : MAX_WARM_CHARS;
+    const countTokens = uncounted.length ? await loadTokenizer() : null;
+    if (uncounted.length && !countTokens) return out;
     // User text may contain special-token strings like "<|endoftext|>". The
     // library throws on them by default, which would let any user push their own
     // request off the precise bound; count them as ordinary text instead.
     const opts = { disallowedSpecial: new Set() };
-    let tokens = 0;
     let sinceYield = 0;
-    for (const t of texts) {
+    for (let u = 0; u < uncounted.length; u += 2) {
+      const t = uncounted[u];
+      if (t.length > budget) continue;
+      budget -= t.length;
+      let n = 0;
       for (let i = 0; i < t.length || i === 0; i += TOKENIZE_SLICE_CHARS) {
         const slice = t.slice(i, i + TOKENIZE_SLICE_CHARS);
         if (sinceYield + slice.length > YIELD_EVERY_CHARS) {
           await yieldToEventLoop();
           sinceYield = 0;
         }
-        tokens += countTokens(slice, opts);
+        n += countTokens(slice, opts);
         sinceYield += slice.length;
       }
+      tokens += n;
+      if (memo) memo.note(uncounted[u + 1], n);
     }
+    if (!complete) return out;
     // One separator token per message boundary, as the joined text counted.
     out.input_tokens_o200k = tokens + Math.max(0, texts.length - 1);
   } catch {

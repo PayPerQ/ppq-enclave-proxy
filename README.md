@@ -483,6 +483,8 @@ worth knowing when reading it:
 | `passthrough` | whether the transparent proxy is armed |
 | `tinfoil` | `configured`, `verified`, `verified_at`, `measurement`, `last_error` for the Tinfoil attestation; never the key |
 | `reasoning_titles` | per worker: Claude reasoning paragraphs titled by the model (`model`) and by their own opening words (`fallback`); see [Claude reasoning titles](#claude-reasoning-titles-a-second-model-reads-claudes-reasoning) |
+| `connections` | per-worker client connections: `keep_alive_seconds`, `open`, `idle`, and since start `accepted`, `retired` (answered `Connection: close` for age), `closed_idle_limit`, `closed_address_limit`. Integers only |
+| `count_memo` | per-worker remembered token counts: `entries`, `hits`, `misses`, `rotations`. Integers only |
 | `counters` | per-worker request counters since this worker started: `requests`, `by_outcome` (exactly one per finished request; see [Observability](#observability-what-leaves-the-enclave-about-a-request)), `error_reports`, `by_provider`, `ehbp`, `streaming`, `open_streams`, `settle.queued` / `settle.permanent_failures`. Enum keys and integers only; sum across workers for a box |
 
 ## Attested routing receipts: checking where your request went
@@ -1038,6 +1040,26 @@ which is what stops one looping script from burying real failures.
 `LOCAL_BALANCE_BACKOFF=0` disables the local memory for diagnosis; the header
 relay stays.
 
+### Client connections and remembered token counts
+
+An idle client connection is kept for 60 s (it was Node's 5 s) and the value is
+advertised in `Keep-Alive: timeout=N`, as before. Past about four minutes of
+age (jittered by 10%) a connection's next response carries `Connection: close`,
+so the client reconnects through the load balancer. Each worker caps the idle
+connections it holds, in total and per client address (the api port, where the
+address is known); over a cap the longest-idle one is closed. A connection with
+a request in flight is never closed by any of this. `connectionPolicy.mjs`.
+
+The input measure sent to `/enclave/authorize` tokenizes each serialized
+message. A worker now remembers the count of a message it has measured: a
+16-byte hash keyed by a random per-process salt and the caller's credential,
+and an integer. No text is kept, an entry answers only for the credential that
+produced it, entries are written only once horse-power has authorized the
+request, and one unused for 30 minutes is gone. The count sent is the same
+number a fresh count gives. The 2M-character bound per request now applies to
+text not yet counted, so a longer conversation is measured after a few turns
+instead of never. `countMemo.mjs`.
+
 ## Layout
 
 ```
@@ -1051,7 +1073,7 @@ enclave/
   test/                   node:test suites for the modules below
   src/
     server.mjs            TLS server, cluster primary/worker, request path, /health, /attestation
-    proxyProtocol.mjs, proxyListener.mjs
+    proxyProtocol.mjs, proxyListener.mjs, connectionPolicy.mjs
                           PROXY protocol v1+v2 parser and the second inbound port (api path) that
                           reads the header, then hands the connection to the same TLS server
     passthrough.mjs       the transparent proxy for routes the enclave does not serve
@@ -1075,7 +1097,7 @@ enclave/
                           the Deepgram and Tinfoil realtime dialects, metering to horse-power
     wsFrames.mjs          RFC 6455 framing and handshakes, both roles, with an SPKI pin on the
                           client side (no WebSocket dependency in the image)
-    inputEstimate.mjs, outputCount.mjs
+    inputEstimate.mjs, outputCount.mjs, countMemo.mjs
                           token estimation for the pre-flight credit check, and output counting
     cost.mjs, settleQueue.mjs, receipt.mjs, rebrand.mjs, webSearchTransforms.mjs
     moderation/           lab moderation: which lab's text a moderator may receive

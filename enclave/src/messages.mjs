@@ -246,9 +246,9 @@ export function toChatShapeForMeasure(body) {
  * fallback. `message_count` counts the caller's messages, not the synthetic
  * system message. Never throws.
  */
-export async function measureMessagesInput(body) {
+export async function measureMessagesInput(body, opts) {
   const serialized = JSON.stringify({ system: body?.system, messages: body?.messages, tools: body?.tools });
-  const measured = await measureInput(toChatShapeForMeasure(body));
+  const measured = await measureInput(toChatShapeForMeasure(body), opts);
   return {
     endpoint: MESSAGES_ENDPOINT,
     input_bytes: Buffer.byteLength(serialized),

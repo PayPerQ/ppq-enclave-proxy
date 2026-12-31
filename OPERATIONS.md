@@ -80,6 +80,7 @@ and the build host cannot disagree:
 | `passthrough_host` | `backend.ppq.ai` | arms the transparent proxy in the init blob; same allowlist |
 | `transcribe_in_enclave` | `1` (unset until horse-power's metered session is deployed) | `/ws/transcribe` is served in the enclave instead of proxied; needs `passthrough_host` and the settle secret. Sessions are refused, not proxied, if horse-power does not take the metered session. `/health` reports it as `transcribe.in_enclave` |
 | `acme_domain` | `enclave-direct.ppq.ai,enclave.ppq.ai,api.ppq.ai` | the names on the certificate |
+| `client_keep_alive_seconds` | unset (the enclave's default, 60) | seconds an idle client connection is kept; clamped to 5..240 in the enclave. `/health` reports it as `connections.keep_alive_seconds` |
 
 Both switches empty means the arm is installed but dark, which is how a box
 behaves until a flip is being prepared.

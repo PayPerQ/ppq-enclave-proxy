@@ -188,9 +188,9 @@ export function toChatShapeForMeasure(body) {
  * `message_count` is the number of input items (1 for a string). Never
  * throws.
  */
-export async function measureResponsesInput(body) {
+export async function measureResponsesInput(body, opts) {
   const serialized = JSON.stringify({ instructions: body?.instructions, input: body?.input, tools: body?.tools });
-  const measured = await measureInput(toChatShapeForMeasure(body));
+  const measured = await measureInput(toChatShapeForMeasure(body), opts);
   const input = body?.input;
   return {
     endpoint: RESPONSES_ENDPOINT,
