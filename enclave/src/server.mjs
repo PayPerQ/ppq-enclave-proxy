@@ -18,6 +18,7 @@
  * mouth of the vsock tunnel.
  */
 
+import { CHAT_MAX_REQUEST_BODY_BYTES, isTooLarge, readRequestBody, unreadableReason } from './requestBody.mjs';
 import https from 'node:https';
 import cluster from 'node:cluster';
 import { readFileSync } from 'node:fs';
@@ -743,6 +744,12 @@ const UNREADABLE_BODY_MESSAGE = 'request body is not valid JSON';
 function unreadableBodyMessage(e) {
   return e instanceof SyntaxError ? UNREADABLE_BODY_MESSAGE : e.message;
 }
+/** 413 for a body over the route's limit (requestBody.mjs), else 400. */
+function unreadableBodyStatus(e) {
+  return isTooLarge(e) ? 413 : 400;
+}
+// The Tinfoil relay keeps the limit it has always had.
+const PRIVATE_RELAY_MAX_REQUEST_BODY_BYTES = 25 * 1024 * 1024;
 
 function sendJson(res, status, obj, extraHeaders = {}) {
   const body = JSON.stringify(obj);
@@ -1455,7 +1462,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
   let payload;
   let ehbpCtx = null;
   try {
-    const rawBody = await readRawBody(req);
+    const rawBody = await readRequestBody(req, CHAT_MAX_REQUEST_BODY_BYTES);
     const encapKey = req.headers['ehbp-encapsulated-key'];
     if (encapKey) {
       if (!ehbpRecipient) throw new Error('EHBP not initialised');
@@ -1473,11 +1480,14 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
       request_id: requestId,
       settle_id: settleId,
       terminal: true,
+      reason: unreadableReason(e),
       query_source: req.headers['x-query-source'] === 'ui' ? 'ui' : 'api',
       trace: traceOf(traceRec),
     });
     finalize(ERROR_CODES.REQUEST_UNREADABLE);
-    return sendJson(res, 400, { error: { message: unreadableBodyMessage(e), code: 400 } });
+    return sendJson(res, unreadableBodyStatus(e), {
+      error: { message: unreadableBodyMessage(e), code: unreadableBodyStatus(e) },
+    });
   }
 
   // Two booleans about the envelope, not the contents: whether the body came
@@ -3915,7 +3925,7 @@ async function decisionsRequest(req, res, finalize, ctx = {}) {
   try {
     // Bounded before authorize (decisions.mjs): the limit covers the sealed
     // ciphertext, since readRawBody counts the framed wire body.
-    const rawBody = await readRawBody(req, DECISIONS_MAX_REQUEST_BODY_BYTES);
+    const rawBody = await readRequestBody(req, DECISIONS_MAX_REQUEST_BODY_BYTES);
     const encapKey = req.headers['ehbp-encapsulated-key'];
     if (encapKey) {
       if (!ehbpRecipient) throw new Error('EHBP not initialised');
@@ -3931,11 +3941,14 @@ async function decisionsRequest(req, res, finalize, ctx = {}) {
       request_id: requestId,
       settle_id: settleId,
       terminal: true,
+      reason: unreadableReason(e),
       query_source: querySource,
       trace: traceOf(traceRec),
     });
     finalize(ERROR_CODES.REQUEST_UNREADABLE);
-    return sendJson(res, 400, { error: { message: unreadableBodyMessage(e), code: 400 } });
+    return sendJson(res, unreadableBodyStatus(e), {
+      error: { message: unreadableBodyMessage(e), code: unreadableBodyStatus(e) },
+    });
   }
   traceRec.setEhbp(ehbpCtx !== null);
   if (ehbpCtx !== null) counters.ehbp();
@@ -4342,7 +4355,7 @@ async function speechRequest(req, res, finalize, ctx = {}) {
   let body;
   let ehbpCtx = null;
   try {
-    const rawBody = await readRawBody(req, SPEECH_MAX_REQUEST_BODY_BYTES);
+    const rawBody = await readRequestBody(req, SPEECH_MAX_REQUEST_BODY_BYTES);
     const encapKey = req.headers['ehbp-encapsulated-key'];
     if (encapKey) {
       if (!ehbpRecipient) throw new Error('EHBP not initialised');
@@ -4358,11 +4371,14 @@ async function speechRequest(req, res, finalize, ctx = {}) {
       request_id: requestId,
       settle_id: settleId,
       terminal: true,
+      reason: unreadableReason(e),
       query_source: querySource,
       trace: traceOf(traceRec),
     });
     finalize(ERROR_CODES.REQUEST_UNREADABLE);
-    return sendJson(res, 400, { error: { message: unreadableBodyMessage(e), code: 400 } });
+    return sendJson(res, unreadableBodyStatus(e), {
+      error: { message: unreadableBodyMessage(e), code: unreadableBodyStatus(e) },
+    });
   }
   traceRec.setEhbp(ehbpCtx !== null);
   if (ehbpCtx !== null) counters.ehbp();
@@ -5088,7 +5104,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
   let body;
   let ehbpCtx = null;
   try {
-    const rawBody = await readRawBody(req, d.maxRequestBodyBytes);
+    const rawBody = await readRequestBody(req, d.maxRequestBodyBytes);
     const encapKey = req.headers['ehbp-encapsulated-key'];
     if (encapKey) {
       if (!ehbpRecipient) throw new Error('EHBP not initialised');
@@ -5104,11 +5120,12 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
       request_id: requestId,
       settle_id: settleId,
       terminal: true,
+      reason: unreadableReason(e),
       query_source: querySource,
       trace: traceOf(traceRec),
     });
     finalize(ERROR_CODES.REQUEST_UNREADABLE);
-    return sendDialectError(res, d, 400, unreadableBodyMessage(e));
+    return sendDialectError(res, d, unreadableBodyStatus(e), unreadableBodyMessage(e));
   }
   traceRec.setEhbp(ehbpCtx !== null);
   if (ehbpCtx !== null) counters.ehbp();
@@ -6714,7 +6731,7 @@ async function handleCountTokens(req, res) {
   let body;
   let ehbpCtx = null;
   try {
-    const rawBody = await readRawBody(req, MESSAGES_MAX_REQUEST_BODY_BYTES);
+    const rawBody = await readRequestBody(req, MESSAGES_MAX_REQUEST_BODY_BYTES);
     const encapKey = req.headers['ehbp-encapsulated-key'];
     if (encapKey) {
       if (!ehbpRecipient) throw new Error('EHBP not initialised');
@@ -6726,7 +6743,7 @@ async function handleCountTokens(req, res) {
     }
   } catch (e) {
     finalize(ERROR_CODES.REQUEST_UNREADABLE);
-    return sendDialectError(res, MESSAGES_DIALECT, 400, unreadableBodyMessage(e));
+    return sendDialectError(res, MESSAGES_DIALECT, unreadableBodyStatus(e), unreadableBodyMessage(e));
   }
   if (!body || typeof body !== 'object' || typeof body.model !== 'string' || !body.model) {
     finalize(ERROR_CODES.REQUEST_UNREADABLE);
@@ -7033,7 +7050,7 @@ async function privateRelay(req, res, finalize, ctx = {}) {
   // a content-length, and nothing here parses it.
   let rawBody;
   try {
-    rawBody = await readRawBody(req);
+    rawBody = await readRequestBody(req, PRIVATE_RELAY_MAX_REQUEST_BODY_BYTES);
   } catch (e) {
     log(`private relay body unreadable: ${e.message}`);
     // Reported, as chat and decisions report theirs; it never settles.
@@ -7041,6 +7058,7 @@ async function privateRelay(req, res, finalize, ctx = {}) {
       request_id: requestId,
       settle_id: settleId,
       terminal: true,
+      reason: unreadableReason(e),
       credit_id: billedCreditId,
       api_key_id: billedApiKeyId,
       model: reportableModel,
@@ -7049,7 +7067,7 @@ async function privateRelay(req, res, finalize, ctx = {}) {
       trace: traceOf(traceRec),
     });
     finalize(ERROR_CODES.REQUEST_UNREADABLE);
-    return sendJson(res, 400, { error: { message: e.message, code: 400 } });
+    return sendJson(res, unreadableBodyStatus(e), { error: { message: e.message, code: unreadableBodyStatus(e) } });
   }
 
   traceRec.setRoute({

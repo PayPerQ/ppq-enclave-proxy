@@ -182,6 +182,8 @@ const ENCLAVE_REQUEST_ID_RE = /^enc-\d{10,}-[a-z0-9]{1,12}$/;
 
 /** An errno / Node error code (ECONNRESET, ERR_TLS_CERT_ALTNAME_INVALID) or one of passthrough.mjs's own tokens. */
 const REASON_RE = /^[A-Z][A-Z0-9_]{1,40}$/;
+/** `request_unreadable` reasons this build sends; hp's UNREADABLE_REASONS is the full list. */
+const UNREADABLE_REASONS = new Set(['too_large', 'bad_json', 'not_initialised']);
 /** A request field name: the shape directOnly.mjs echoes in a refusal. */
 const FIELD_RE = /^[A-Za-z0-9_.\-]{1,64}$/;
 
@@ -243,6 +245,8 @@ export function buildErrorReport(code, fields = {}) {
   // the socket was a pooled one, and how many attempts were made. Tokens and
   // small integers only — the message that produced them never leaves.
   if (typeof fields.reason === 'string' && REASON_RE.test(fields.reason)) body.reason = fields.reason;
+  // Why a body could not be read (requestBody.mjs unreadableReason): closed set.
+  if (code === ERROR_CODES.REQUEST_UNREADABLE && UNREADABLE_REASONS.has(fields.reason)) body.reason = fields.reason;
   // The request field a refusal was about (directOnly.mjs
   // refusalReasonForProvider): a NAME, shaped like one, never a value.
   if (typeof fields.field === 'string' && FIELD_RE.test(fields.field)) body.field = fields.field;
