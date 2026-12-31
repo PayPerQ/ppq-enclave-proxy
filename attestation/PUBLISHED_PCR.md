@@ -8,6 +8,26 @@ Rebuild from the tagged commit with `./scripts/build-enclave.sh` and confirm you
 get the identical `PCR0`. If it matches, the running enclave is provably built
 from this source.
 
+## v0.118.0 (2026-12-31) — Idle client connections are kept for 60 s instead of 5, and a worker remembers the token count of a message it has measured (#609)
+
+- **An idle client connection is kept for 60 s** (Node's default of 5 s until now), advertised in `Keep-Alive: timeout=N` as the 5 s was. The value can be set per fleet in the init blob (`client_keep_alive_seconds`, clamped to 5..240).
+- A connection older than about four minutes (jittered by 10%) is retired: its next response carries `Connection: close`. Each worker caps its idle connections in total and per client address; over a cap the longest-idle connection is closed. A connection with a request in flight is never closed by these.
+- **A worker now keeps, for each message it has measured, a 16-byte hash and its token count**, so the next turn of a conversation counts only what is new. The hash is keyed by a random per-process salt and the caller's credential; no text is kept; an entry is written only after the backend authorized the request and is gone within 30 minutes of its last use. Nothing about it leaves the enclave except four counters on `/health` (`entries`, `hits`, `misses`, `rotations`).
+- The count sent to the backend is unchanged for every request that was counted before. A request with more than 2M characters of text, which was not counted, is now counted once its earlier messages are remembered.
+- `/health` gains `connections` and `count_memo`: integers per worker.
+- The release workflow starts the build host's enclave with the fleet's sizing (6 vCPU, 8192 MiB, 6 workers) by default.
+- Built on v0.117.0 (`36dad1a`) with #609 alone. No backend prerequisite.
+
+| | |
+|---|---|
+| PCR0 | `f47b9226af44bedb5e433d7b856715f2fd279680374d5d19447971e91bfb9ca3825e534d186cec122631267d571b7ee2` |
+| PCR1 | `4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493` (unchanged) |
+| PCR2 | `ec51aa13613c4a86d64cfbf97e52abacfee065ef600201bfb59c4fab2b71eee1117189c00fb8d84075eb3188e1dfb813` |
+| Source | `09ae6e4` |
+| Build | run 53017804156 |
+| Cutover | run 53019559014; fleet refresh 53020883604, Successful (19:04Z–19:20Z) |
+| Previous | `7afddf743fa753f4170119add47a29ecfbcfaa3bff8221fce1e485155464bc4724472039bfcef8f16fa03acef3b5564f` (v0.117.0) pruned |
+
 ## v0.117.0 (2026-12-30) — A failed provider attempt records the kind of error, the provider's request id and the rate limit spent, and the request shape counts content blocks by type (#608)
 
 - When a provider answers 4xx or 5xx (other than 401 and 429; a 5xx body was not read before), **its error message is now tested against a fixed list of wordings** (Anthropic's, Fireworks' and Gemini's), and the name of the first that matches is recorded: `category`, one of a closed set such as `thinking_signature`, `tool_use_unanswered`, `prompt_too_long`. Until now the message was not read at all. The message is still never copied, logged or sent anywhere; what leaves is one name from the list, or nothing.
