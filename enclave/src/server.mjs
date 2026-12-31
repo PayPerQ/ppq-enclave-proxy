@@ -18,7 +18,13 @@
  * mouth of the vsock tunnel.
  */
 
-import { CHAT_MAX_REQUEST_BODY_BYTES, isTooLarge, readRequestBody, unreadableReason } from './requestBody.mjs';
+import {
+  CHAT_MAX_REQUEST_BODY_BYTES,
+  closeAfter,
+  isTooLarge,
+  readRequestBody,
+  unreadableReason,
+} from './requestBody.mjs';
 import https from 'node:https';
 import cluster from 'node:cluster';
 import { readFileSync } from 'node:fs';
@@ -1485,6 +1491,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
       trace: traceOf(traceRec),
     });
     finalize(ERROR_CODES.REQUEST_UNREADABLE);
+    closeAfter(req, res, e);
     return sendJson(res, unreadableBodyStatus(e), {
       error: { message: unreadableBodyMessage(e), code: unreadableBodyStatus(e) },
     });
@@ -3946,6 +3953,7 @@ async function decisionsRequest(req, res, finalize, ctx = {}) {
       trace: traceOf(traceRec),
     });
     finalize(ERROR_CODES.REQUEST_UNREADABLE);
+    closeAfter(req, res, e);
     return sendJson(res, unreadableBodyStatus(e), {
       error: { message: unreadableBodyMessage(e), code: unreadableBodyStatus(e) },
     });
@@ -4376,6 +4384,7 @@ async function speechRequest(req, res, finalize, ctx = {}) {
       trace: traceOf(traceRec),
     });
     finalize(ERROR_CODES.REQUEST_UNREADABLE);
+    closeAfter(req, res, e);
     return sendJson(res, unreadableBodyStatus(e), {
       error: { message: unreadableBodyMessage(e), code: unreadableBodyStatus(e) },
     });
@@ -5125,6 +5134,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
       trace: traceOf(traceRec),
     });
     finalize(ERROR_CODES.REQUEST_UNREADABLE);
+    closeAfter(req, res, e);
     return sendDialectError(res, d, unreadableBodyStatus(e), unreadableBodyMessage(e));
   }
   traceRec.setEhbp(ehbpCtx !== null);
@@ -6743,6 +6753,7 @@ async function handleCountTokens(req, res) {
     }
   } catch (e) {
     finalize(ERROR_CODES.REQUEST_UNREADABLE);
+    closeAfter(req, res, e);
     return sendDialectError(res, MESSAGES_DIALECT, unreadableBodyStatus(e), unreadableBodyMessage(e));
   }
   if (!body || typeof body !== 'object' || typeof body.model !== 'string' || !body.model) {
@@ -7067,6 +7078,7 @@ async function privateRelay(req, res, finalize, ctx = {}) {
       trace: traceOf(traceRec),
     });
     finalize(ERROR_CODES.REQUEST_UNREADABLE);
+    closeAfter(req, res, e);
     return sendJson(res, unreadableBodyStatus(e), { error: { message: e.message, code: unreadableBodyStatus(e) } });
   }
 

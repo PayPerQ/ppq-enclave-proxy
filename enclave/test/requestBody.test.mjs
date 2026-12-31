@@ -5,6 +5,8 @@ import { EventEmitter } from 'node:events';
 import {
   CHAT_MAX_REQUEST_BODY_BYTES,
   RequestTooLargeError,
+  closeAfter,
+  discardBound,
   isTooLarge,
   readRequestBody,
   tooLargeMessage,
@@ -52,19 +54,53 @@ test('a body over the limit is read to the end, kept nowhere, and rejected as de
   assert.equal(req.destroyed, false);
 });
 
-test('the discard gives up past its byte bound and destroys the request', async () => {
+test('the discard gives up past its byte bound: reading stops, nothing is destroyed yet', async () => {
   const req = fakeReq();
+  let paused = false;
+  req.pause = () => {
+    paused = true;
+  };
   const p = readRequestBody(req, 10, { discardMaxBytes: 20 });
   req.emit('data', Buffer.alloc(11));
   req.emit('data', Buffer.alloc(30));
   await assert.rejects(p, (e) => isTooLarge(e) && e.delivered === false);
+  assert.equal(paused, true);
+  assert.equal(req.destroyed, false);
+});
+
+test('the discard bound is the route limit again, capped at 32 MB', () => {
+  assert.equal(discardBound(1024 * 1024), 1024 * 1024);
+  assert.equal(discardBound(32 * 1024 * 1024), 32 * 1024 * 1024);
+  assert.equal(discardBound(64 * 1024 * 1024), 32 * 1024 * 1024);
+});
+
+test('closeAfter closes the connection once an undelivered answer is flushed, and only then', () => {
+  const res = new EventEmitter();
+  const headers = {};
+  res.headersSent = false;
+  res.setHeader = (k, v) => {
+    headers[k] = v;
+  };
+  const req = fakeReq();
+  closeAfter(req, res, new RequestTooLargeError(10, { delivered: false }));
+  assert.equal(headers.connection, 'close');
+  assert.equal(req.destroyed, false);
+  res.emit('finish');
   assert.equal(req.destroyed, true);
+
+  const req2 = fakeReq();
+  const res2 = new EventEmitter();
+  res2.setHeader = () => assert.fail('a delivered answer keeps the connection');
+  closeAfter(req2, res2, new RequestTooLargeError(10, { delivered: true }));
+  closeAfter(req2, res2, new SyntaxError('x'));
+  res2.emit('finish');
+  assert.equal(req2.destroyed, false);
 });
 
 test('a declared length past the discard bound is refused without reading', async () => {
   const req = fakeReq({ 'content-length': '1000' });
   await assert.rejects(readRequestBody(req, 10, { discardMaxBytes: 20 }), (e) => isTooLarge(e) && !e.delivered);
-  assert.equal(req.destroyed, true);
+  assert.equal(req.destroyed, false);
 });
 
 test('the discard gives up after its time bound', async () => {
@@ -75,7 +111,7 @@ test('the discard gives up after its time bound', async () => {
   const hold = setTimeout(() => {}, 500);
   await assert.rejects(p, (e) => isTooLarge(e) && e.delivered === false);
   clearTimeout(hold);
-  assert.equal(req.destroyed, true);
+  assert.equal(req.destroyed, false);
 });
 
 test('a stream error rejects with that error', async () => {
