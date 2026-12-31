@@ -102,6 +102,21 @@ test('after two quiet periods nothing is left, even for the request that ends th
   assert.equal(memo.snapshot().entries, 0);
 });
 
+test('an entry is gone within two periods of its last use, whatever other requests arrive', () => {
+  let t = 0;
+  const memo = createCountMemo({ rotateMs: 1000, now: () => t });
+  const text = long('entry A', 1000);
+  const v = memo.forCredential(CRED);
+  v.note(v.keyOf(text), 7);
+  v.commit();
+  // Another credential's request late in the next period must not restart A's clock.
+  t = 1900;
+  memo.forCredential('b'.repeat(64));
+  t = 2000;
+  const later = memo.forCredential(CRED);
+  assert.equal(later.get(later.keyOf(text)), undefined);
+});
+
 test('a full generation rotates early, bounding entries', () => {
   const memo = createCountMemo({ maxEntries: 10 });
   for (let i = 0; i < 100; i++) {

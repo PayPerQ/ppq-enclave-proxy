@@ -12,7 +12,8 @@
  * answers only for the credential that produced it and means nothing outside
  * this process. No text is kept. Entries are written only after horse-power
  * authorized the request (`commit`), so a caller without a valid credential
- * adds none. An entry unused for two rotation periods is gone.
+ * adds none. Generations follow the clock, so an entry is gone within two
+ * rotation periods of its last use whatever other requests arrive.
  */
 
 import { createHash, randomBytes } from 'node:crypto';
@@ -21,7 +22,7 @@ import { createHash, randomBytes } from 'node:crypto';
 export const MEMO_MIN_CHARS = 512;
 /** Entries in one generation; two generations exist at most. */
 export const MEMO_MAX_ENTRIES = 100_000;
-/** A generation's age before it is retired. */
+/** One generation's span of the clock. */
 export const MEMO_ROTATE_MS = 15 * 60_000;
 
 const KEY_BYTES = 16;
@@ -41,17 +42,24 @@ export function createCountMemo({
 } = {}) {
   let current = new Map();
   let previous = new Map();
-  let rotatedAt = now();
+  const periodOf = () => Math.floor(now() / rotateMs);
+  let period = periodOf();
   const totals = { hits: 0, misses: 0, rotations: 0 };
 
   function rotateIfDue() {
-    const age = now() - rotatedAt;
-    if (current.size < maxEntries && age < rotateMs) return;
-    // Two periods without a rotation: nothing here was used in that time.
-    previous = age >= 2 * rotateMs ? new Map() : current;
-    current = new Map();
-    rotatedAt = now();
-    totals.rotations += 1;
+    const p = periodOf();
+    if (p !== period) {
+      // `current` was last written in `period`: it serves one more period,
+      // and nothing older does.
+      previous = p === period + 1 ? current : new Map();
+      current = new Map();
+      period = p;
+      totals.rotations += 1;
+    } else if (current.size >= maxEntries) {
+      previous = current;
+      current = new Map();
+      totals.rotations += 1;
+    }
   }
 
   function get(key) {

@@ -92,6 +92,26 @@ test('a connection that has received bytes since it went idle is sending its nex
   assert.equal(sending.destroyed, false);
 });
 
+test('bytes that arrive between the end of a request and the end of its response count as the next request', () => {
+  const policy = createConnectionPolicy({ maxIdle: 1, maxIdlePerAddress: 100 });
+  const early = fakeSocket();
+  policy.onConnection(early);
+  const req = new EventEmitter();
+  req.socket = early;
+  const res = new EventEmitter();
+  res.headersSent = false;
+  res.setHeader = () => {};
+  early.bytesRead = 1000;
+  policy.onRequest(req, res);
+  early.bytesRead = 1500; // the rest of the body
+  req.emit('end');
+  early.bytesRead = 1900; // the client starts its next request before this response is done
+  res.emit('close');
+  policy.onConnection(fakeSocket()); // over the limit; `early` is the longest-idle
+  assert.equal(early.destroyed, false);
+  assert.equal(policy.snapshot().closed_idle_limit, 0);
+});
+
 test('attaching adds no upgrade listener, so Node still closes an upgrade nobody handles', () => {
   const server = http.createServer(() => {});
   createConnectionPolicy().attach(server);

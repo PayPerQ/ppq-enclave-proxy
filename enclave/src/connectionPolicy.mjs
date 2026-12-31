@@ -67,7 +67,7 @@ export function createConnectionPolicy({
   now = Date.now,
   random = Math.random,
 } = {}) {
-  /** socket -> { retireAt, inflight, upgraded, retired, idleBytes } for every open connection. */
+  /** socket -> { retireAt, inflight, upgraded, retired, idleBytes, requestEndBytes } for every open connection. */
   const open = new Map();
   /** Idle sockets, longest-idle first (a Set keeps insertion order). */
   const idle = new Set();
@@ -105,7 +105,8 @@ export function createConnectionPolicy({
 
   function markIdle(socket) {
     const entry = open.get(socket);
-    if (entry) entry.idleBytes = socket.bytesRead;
+    // Bytes that arrived after the last request ended belong to the next one.
+    if (entry) entry.idleBytes = entry.requestEndBytes ?? socket.bytesRead;
     idle.add(socket);
     const address = addressOf(socket);
     if (address) {
@@ -121,7 +122,7 @@ export function createConnectionPolicy({
     if (open.has(socket)) return;
     totals.accepted += 1;
     const jitter = 1 - CONNECTION_AGE_JITTER + 2 * CONNECTION_AGE_JITTER * random();
-    open.set(socket, { retireAt: now() + maxAgeMs * jitter, inflight: 0, upgraded: false, retired: false, idleBytes: 0 });
+    open.set(socket, { retireAt: now() + maxAgeMs * jitter, inflight: 0, upgraded: false, retired: false, idleBytes: 0, requestEndBytes: undefined });
     socket.once('close', () => {
       unmarkIdle(socket);
       open.delete(socket);
@@ -134,6 +135,8 @@ export function createConnectionPolicy({
     const entry = open.get(socket);
     if (!entry) return;
     entry.inflight += 1;
+    entry.requestEndBytes = undefined;
+    if (typeof req.once === 'function') req.once('end', () => { entry.requestEndBytes = socket.bytesRead; });
     unmarkIdle(socket);
     if (now() >= entry.retireAt && !res.headersSent) {
       if (!entry.retired) {
