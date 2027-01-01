@@ -79,7 +79,7 @@ export function validateResponsesRequest(body) {
  */
 export function openaiErrorBody(status, message) {
   const type =
-    status === 400 ? 'invalid_request_error'
+    status === 400 || status === 413 ? 'invalid_request_error'
       : status === 401 ? 'authentication_error'
         : status === 402 || status === 403 ? 'permission_error'
           : status === 404 ? 'not_found_error'
