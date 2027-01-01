@@ -8,6 +8,23 @@ Rebuild from the tagged commit with `./scripts/build-enclave.sh` and confirm you
 get the identical `PCR0`. If it matches, the running enclave is provably built
 from this source.
 
+## v0.119.0 (2027-01-01) — A request body over the size limit is answered with 413 instead of a dropped connection, and chat completions accepts 32 MB (#611)
+
+- **A request body over the route's limit now gets `413`** with a message naming the limit, on chat completions, Messages, Responses, decisions, speech and the private relay. Until now the connection was destroyed mid-upload, so the client saw a network error. The rest of the body is read and discarded (never kept) so the answer can be delivered; the discard stops after as much again as the route's limit (32 MB at most) or 30 s, and the connection is then closed two seconds after the answer is written.
+- **Chat completions accepts 32 MB**, up from 25 MB, matching Messages and Responses. The private relay stays at 25 MB.
+- The `request_unreadable` report to the backend carries a `reason` where this build knows it: `too_large`, `bad_json` or `not_initialised`.
+- Built on v0.118.0 (`09ae6e4`) with #611 alone. No backend prerequisite.
+
+| | |
+|---|---|
+| PCR0 | `405cdb1a0964e1cd3c4dbaf052e4b53501190348429a394f3934ed4980d597707394c52d33bdc8b98b219d8bb382e098` |
+| PCR1 | `4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493` (unchanged) |
+| PCR2 | `6d84e0946bbdfa92cd7117d42f8833399fe0e9cb8208eee4385e3aa28df7706ad471d999ceb89f60ef53d53d8f2fab94` |
+| Source | `324b9b9` |
+| Build | run 53100669648 |
+| Cutover | run 53101206482; fleet refresh 53102185280, Successful (06:50Z–07:06Z) |
+| Previous | `f47b9226af44bedb5e433d7b856715f2fd279680374d5d19447971e91bfb9ca3825e534d186cec122631267d571b7ee2` (v0.118.0) pruned |
+
 ## v0.118.0 (2026-12-31) — Idle client connections are kept for 60 s instead of 5, and a worker remembers the token count of a message it has measured (#609)
 
 - **An idle client connection is kept for 60 s** (Node's default of 5 s until now), advertised in `Keep-Alive: timeout=N` as the 5 s was. The value can be set per fleet in the init blob (`client_keep_alive_seconds`, clamped to 5..240).
