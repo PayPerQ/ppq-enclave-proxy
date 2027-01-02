@@ -88,6 +88,7 @@ import {
   selfTest, storeCredsFromEnv, storeKeyIdStatus,
 } from './acmeStore.mjs';
 import { hasWebSearch } from './webSearchTransforms.mjs';
+import { stripUnsupportedServerTools } from './serverTools.mjs';
 import { loadTokenizer, measureInput } from './inputEstimate.mjs';
 import { createCountMemo } from './countMemo.mjs';
 import { createConnectionPolicy, idleLimitPerWorker, keepAliveMsFrom } from './connectionPolicy.mjs';
@@ -1884,6 +1885,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
   // reading of the request — the direct builders and the settle's `is_online`
   // (`hasWebSearch(basePayload)`) — sees the one canonical form (#459/#429).
   normalizeWebSearchToolAlias(payload);
+  stripUnsupportedServerTools(payload);
   const basePayload = structuredClone(payload);
 
   // A caller that did not ask for a stream still gets one FROM THE UPSTREAM on
@@ -5486,6 +5488,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
   // recorded as is_free_model. Same order as the chat path: free strip, then
   // the tool-support strip.
   if (isFreeModel) d.applyFreeModelStrip(body);
+  stripUnsupportedServerTools(body);
   if (auth.strip_tools) d.applyToolStrip(body);
 
   // Lab moderation (hp ADR 0005; moderation/), as on the chat path: the

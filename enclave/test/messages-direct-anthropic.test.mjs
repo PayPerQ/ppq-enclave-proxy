@@ -319,6 +319,24 @@ test('/v1/messages: an Anthropic first-party candidate serves the dialect direct
     assert.equal(searchSettle.route_bail_reason, 'web_search_requires_openrouter');
     assert.equal(an.seen.length, before, 'Anthropic never saw the search tool');
 
+    // 6b. Compaction: OpenRouter serves it, the other context edits stay direct.
+    const compacted = await post(inboundPort, '/v1/messages', REQ({ context_management: { edits: [{ type: 'compact_20260112' }] } }), { 'x-request-id': 'req-compact', 'anthropic-beta': 'compact-2026-01-12' });
+    assert.equal(compacted.status, 200, compacted.body);
+    const compactSettle = await waitFor(() => hp.settles.find((s) => s.request_id === 'req-compact'), `the compaction settle\n${logs}`);
+    assert.equal(compactSettle.provider, 'openrouter');
+    assert.equal(compactSettle.route_bail_reason, 'compaction_requires_openrouter');
+    assert.equal(compactSettle.total_cost_usd, 0.00021);
+    assert.equal(an.seen.length, before, 'Anthropic never saw the compaction request');
+    await post(inboundPort, '/v1/messages', REQ({ context_management: { edits: [{ type: 'clear_tool_uses_20250919' }] } }), { 'x-request-id': 'req-clear', 'anthropic-beta': 'context-management-2025-06-27' });
+    assert.equal(an.seen.length, before + 1, 'another context edit is served direct');
+
+    // 6c. The advisor tool is removed; the rest of the request is served direct.
+    const READ = { name: 'read', description: 'r', input_schema: { type: 'object', properties: {} } };
+    const advised = await post(inboundPort, '/v1/messages', REQ({ tools: [READ, { type: 'advisor_20260301', name: 'advisor', model: 'claude-opus-4-8' }] }), { 'x-request-id': 'req-advisor', 'anthropic-beta': 'advisor-tool-2026-03-01' });
+    assert.equal(advised.status, 200, advised.body);
+    assert.equal(an.seen.length, before + 2);
+    assert.deepEqual(an.seen.at(-1).body.tools, [READ]);
+
     // 7. Anthropic `safeguards` with the beta that enables it (what Claude
     // Code sends in auto mode): served direct, the field forwarded as is and
     // Anthropic's verdict returned to the caller untouched.
@@ -340,7 +358,7 @@ test('/v1/messages: an Anthropic first-party candidate serves the dialect direct
     assert.equal('safeguards' in an.seen.at(-1).body, false);
     const nbSettle = await waitFor(() => hp.settles.find((s) => s.request_id === 'req-sg-nobeta'), `the no-beta settle\n${logs}`);
     assert.equal(nbSettle.provider, 'anthropic');
-    assert.equal(or.seen.length, 2, 'OpenRouter served only the 529 fallback and the search');
+    assert.equal(or.seen.length, 3, 'OpenRouter served only the 529 fallback, the search and the compaction');
   } finally {
     child.kill('SIGKILL');
     await Promise.all([hp.server, or.server, an.server].map((s) => new Promise((r) => s.close(r))));

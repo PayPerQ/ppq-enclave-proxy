@@ -172,6 +172,20 @@ for (const [path, build] of [
   }
 }
 
+for (const [path, build, kept] of [
+  ['/v1/chat/completions', messages, { type: 'function', function: { name: 'read', parameters: { type: 'object' } } }],
+  ['/v1/messages', messages, { name: 'read', input_schema: { type: 'object' } }],
+  ['/v1/responses', (id) => ({ input: id, max_tokens: undefined, max_output_tokens: 50 }), { type: 'function', name: 'read', parameters: { type: 'object' } }],
+]) {
+  for (const model of ['vendor/authorized', 'openrouter/free']) {
+    test(`${path}: ${model} goes out without the server tools the enclave does not offer`, { skip: SKIP }, async () => {
+      const tools = [kept, { type: 'openrouter:advisor' }, { type: 'openrouter:subagent' }, { type: 'advisor_20260301', name: 'advisor' }];
+      const { sent } = await relay(path, (id) => ({ ...build(id), model, tools }));
+      assert.deepEqual(sent.tools, [kept]);
+    });
+  }
+}
+
 test('the caller keeps its provider preferences on a paid request', { skip: SKIP }, async () => {
   const provider = { order: ['host-a'], allow_fallbacks: false };
   const { sent } = await relay('/v1/messages', (id) => ({ ...messages(id), provider }));

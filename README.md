@@ -1100,6 +1100,7 @@ enclave/
     inputEstimate.mjs, outputCount.mjs, countMemo.mjs
                           token estimation for the pre-flight credit check, and output counting
     cost.mjs, settleQueue.mjs, receipt.mjs, rebrand.mjs, webSearchTransforms.mjs
+    serverTools.mjs       which provider-run tools a request may carry
     moderation/           lab moderation: which lab's text a moderator may receive
                           (policy.mjs), which parts are read (slices.mjs), the verdict
                           cache, the OpenAI moderator, and the result that may leave (run.mjs)

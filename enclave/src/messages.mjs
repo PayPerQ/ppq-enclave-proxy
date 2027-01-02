@@ -30,6 +30,7 @@ import { buildMessagesChatBody, MESSAGES_CHAT_TRANSLATED_PROVIDERS, VENICE_CLAUD
 import { directResponseRewriter, ModelKeyRewriter } from './rebrand.mjs';
 import { computeSafetyIdentifier, fitThinkingBudget, mayReachOpenAi } from './routing.mjs';
 import { serverToolCallsOf, webSearchRequestsOf } from './cost.mjs';
+import { requestsCompaction } from './serverTools.mjs';
 import { providerName } from './providerName.mjs';
 import { FIREWORKS_SPOT_PROVIDER, echoedModelIds } from './fireworksSpot.mjs';
 
@@ -798,6 +799,7 @@ export const MESSAGES_DIALECT = Object.freeze({
       if (ANTHROPIC_WIRE_PROVIDERS.has(row.provider)) {
         const missing = missingBetaSkip(body, headers?.['anthropic-beta']);
         if (missing) return missing;
+        if (requestsCompaction(body)) return { skip: 'compaction_requires_openrouter', offendingField: 'context_management' };
       }
       // Vertex answers 400 to a beta it does not know, whatever the body.
       if (row.provider === VERTEX_CLAUDE_PROVIDER) {
