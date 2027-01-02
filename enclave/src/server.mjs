@@ -1580,6 +1580,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
   // Counts only — never content. Also echoed on the settle record so hp can
   // calibrate its per-family factors against the billed input_tokens.
   const memo = countMemo.forCredential(presentedCredentialKey(req.headers));
+  stripUnsupportedServerTools(payload);
   const inputMeasure = await measureInput(payload, { memo });
   const auth = await authorizeWithHorsepower(
     req.headers,
@@ -1885,7 +1886,6 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
   // reading of the request — the direct builders and the settle's `is_online`
   // (`hasWebSearch(basePayload)`) — sees the one canonical form (#459/#429).
   normalizeWebSearchToolAlias(payload);
-  stripUnsupportedServerTools(payload);
   const basePayload = structuredClone(payload);
 
   // A caller that did not ask for a stream still gets one FROM THE UPSTREAM on
@@ -5237,6 +5237,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
   // the chat shape, and learns the endpoint from the same object.
   // Counts only — never content.
   const memo = countMemo.forCredential(presentedCredentialKey(req.headers));
+  stripUnsupportedServerTools(body);
   const inputMeasure = await d.measure(body, { memo });
   const auth = await authorizeWithHorsepower(
     req.headers,
@@ -5488,7 +5489,6 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
   // recorded as is_free_model. Same order as the chat path: free strip, then
   // the tool-support strip.
   if (isFreeModel) d.applyFreeModelStrip(body);
-  stripUnsupportedServerTools(body);
   if (auth.strip_tools) d.applyToolStrip(body);
 
   // Lab moderation (hp ADR 0005; moderation/), as on the chat path: the

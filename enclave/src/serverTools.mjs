@@ -33,6 +33,9 @@ function supportedTools(tools, removed) {
   });
 }
 
+/** The tool a `tool_addition` block adds: `tool` itself, or the `definition` it wraps. */
+const addedTool = (block) => (block?.type === 'tool_addition' ? block.tool?.definition ?? block.tool : undefined);
+
 /** A message, or a Responses input item, without the unsupported tools it adds. */
 function supportedItem(item, removed) {
   const before = removed.length;
@@ -42,8 +45,9 @@ function supportedItem(item, removed) {
   }
   if (!Array.isArray(item?.content)) return [item];
   const content = item.content.filter((b) => {
-    const gone = b?.type === 'tool_addition' && isUnsupportedServerTool(b.tool);
-    if (gone) removed.push(b.tool);
+    const tool = addedTool(b);
+    const gone = isUnsupportedServerTool(tool);
+    if (gone) removed.push(tool);
     return !gone;
   });
   if (removed.length === before) return [item];
@@ -65,16 +69,21 @@ function repairToolChoice(body, removed) {
   }
 }
 
+/** Whether the body still offers a tool, up front or from a later message or input item. */
+function offersTools(body) {
+  const items = [body.messages, body.input].flatMap((v) => (Array.isArray(v) ? v : []));
+  return Array.isArray(body.tools) || items.some((m) => Array.isArray(m?.tools) || (Array.isArray(m?.content) && m.content.some(addedTool)));
+}
+
 /** Removes unsupported server tools, in any dialect's body. Returns how many were removed. */
 export function stripUnsupportedServerTools(body) {
   if (!isRecord(body)) return 0;
   const removed = [];
   if (Array.isArray(body.tools)) {
     const tools = supportedTools(body.tools, removed);
-    if (removed.length > 0) body.tools = tools;
-    if (removed.length > 0 && tools.length === 0) {
-      delete body.tools;
-      delete body.tool_choice;
+    if (removed.length > 0) {
+      if (tools.length > 0) body.tools = tools;
+      else delete body.tools;
     }
   }
   for (const key of ['messages', 'input']) {
@@ -83,6 +92,7 @@ export function stripUnsupportedServerTools(body) {
     const items = body[key].flatMap((m) => supportedItem(m, removed));
     if (removed.length > before) body[key] = items;
   }
+  if (removed.length > 0 && !offersTools(body)) delete body.tool_choice;
   repairToolChoice(body, removed);
   return removed.length;
 }

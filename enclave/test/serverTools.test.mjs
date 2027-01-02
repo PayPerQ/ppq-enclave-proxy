@@ -46,6 +46,13 @@ test('a tool added mid-conversation is removed too', () => {
   assert.deepEqual(body.messages, [{ role: 'user', content: 'hi' }, { role: 'user', content: [add(CUSTOM), { type: 'text', text: 'go' }] }]);
 });
 
+test('a wrapped definition is read, and a choice for a tool added later stays', () => {
+  const wrap = (definition) => ({ type: 'tool_addition', tool: { type: 'tool_definition', definition } });
+  const body = { tools: [ADVISOR], tool_choice: { type: 'tool', name: 'read' }, messages: [{ role: 'user', content: 'hi' }, { role: 'system', content: [wrap(ADVISOR), wrap(CUSTOM)] }] };
+  assert.equal(stripUnsupportedServerTools(body), 2);
+  assert.deepEqual(body, { tool_choice: { type: 'tool', name: 'read' }, messages: [{ role: 'user', content: 'hi' }, { role: 'system', content: [wrap(CUSTOM)] }] });
+});
+
 test('tools inside a Responses namespace or input item are checked too', () => {
   const read = { type: 'function', name: 'read' };
   const body = {
