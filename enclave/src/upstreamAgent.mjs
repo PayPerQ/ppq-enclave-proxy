@@ -12,9 +12,10 @@ export const UPSTREAM_IDLE_MS = 45_000;
 /**
  * A connection closed while idle fails the next write within a round trip.
  * A failure later than this is not read as one: the upstream may have taken
- * the request.
+ * the request. The bound cannot prove it did not, so it is kept to a few
+ * round trips.
  */
-export const STALE_SOCKET_WINDOW_MS = 1_000;
+export const STALE_SOCKET_WINDOW_MS = 250;
 
 /** What writing onto a closed connection raises ('socket hang up' is ECONNRESET). */
 const STALE_SOCKET_CODES = new Set(['ECONNRESET', 'EPIPE']);
