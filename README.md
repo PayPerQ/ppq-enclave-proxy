@@ -1112,6 +1112,7 @@ client/
   verify.mjs              reference verifier (Node)
   browser-verify.mjs      attestation verifier for browsers (WebCrypto)
   nitro-secure-fetch.mjs  verify + EHBP-seal, as an encrypting fetch
+                          (`node --test client/nitro-secure-fetch.test.mjs`)
   verify-receipt.mjs      routing-receipt verifier
   ehbp-live-test.mjs      end-to-end EHBP test against the live endpoint
 attestation/

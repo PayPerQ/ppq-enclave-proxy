@@ -14,6 +14,7 @@
  *   node client/ehbp-live-test.mjs --host enclave.ppq.ai --credit-id <id>
  */
 import { Identity } from 'ehbp';
+import { openEnclaveResponse } from './nitro-secure-fetch.mjs';
 
 function arg(n, d) {
   const i = process.argv.indexOf(`--${n}`);
@@ -59,13 +60,14 @@ async function main() {
     body: await encReq.arrayBuffer(),
   });
   console.log(`  ✓ sent EHBP request, status ${sent.status}`);
-  if (sent.status !== 200) {
-    console.log('  response (plaintext error):', (await sent.text()).slice(0, 200));
+  if (sent.status >= 400) {
+    const error = await openEnclaveResponse(identity, sent, context);
+    console.log('  error response:', (await error.text()).slice(0, 200));
     return;
   }
 
   // 4. Decrypt the streamed response.
-  const dec = await identity.decryptResponseWithContext(sent, context);
+  const dec = await openEnclaveResponse(identity, sent, context);
   const text = await dec.text();
   const answer = (text.match(/"content":"([^"]*)"/g) || [])
     .map((m) => m.replace(/"content":"|"$/g, ''))
