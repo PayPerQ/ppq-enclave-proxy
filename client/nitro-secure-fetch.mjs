@@ -16,6 +16,19 @@
 import { verifyAttestation, bytesToHex } from './browser-verify.mjs';
 import { Identity } from 'ehbp';
 
+// Set by the enclave on every response it seals.
+const RESPONSE_NONCE_HEADER = 'Ehbp-Response-Nonce';
+
+/**
+ * Open a response to a sealed request. Only an error (4xx/5xx) may come back
+ * unsealed: auth and balance refusals are issued before the request is opened.
+ * Anything else must be sealed, and throws when it is not.
+ */
+export async function openEnclaveResponse(identity, sent, context) {
+  if (sent.status >= 400 && !sent.headers.get(RESPONSE_NONCE_HEADER)) return sent;
+  return identity.decryptResponseWithContext(sent, context);
+}
+
 /**
  * @param {{baseURL: string, expectedPcr0: string}} opts
  * @returns {Promise<{fetch: typeof fetch, hpkePublicKeyHex: string, pcrs: object}>}
@@ -44,10 +57,9 @@ export async function createNitroSecureFetch({ baseURL, expectedPcr0 }) {
       headers: encReq.headers,
       body,
     });
-    // Auth/balance errors come back as plaintext (no ehbp context) — pass through
-    // so the caller sees the real status/message.
-    if (!context || sent.status !== 200) return sent;
-    return identity.decryptResponseWithContext(sent, context);
+    // A request without a body is not sealed, so neither is its response.
+    if (!context) return sent;
+    return openEnclaveResponse(identity, sent, context);
   };
 
   return { fetch: secureFetch, hpkePublicKeyHex, pcrs };
