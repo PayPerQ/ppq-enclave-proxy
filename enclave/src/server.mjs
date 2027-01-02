@@ -88,6 +88,7 @@ import {
   selfTest, storeCredsFromEnv, storeKeyIdStatus,
 } from './acmeStore.mjs';
 import { hasWebSearch } from './webSearchTransforms.mjs';
+import { stripUnsupportedServerTools } from './serverTools.mjs';
 import { loadTokenizer, measureInput } from './inputEstimate.mjs';
 import { createCountMemo } from './countMemo.mjs';
 import { createConnectionPolicy, idleLimitPerWorker, keepAliveMsFrom } from './connectionPolicy.mjs';
@@ -1545,6 +1546,7 @@ async function chatCompletion(req, res, finalize, ctx = {}) {
   // Counts only — never content. Also echoed on the settle record so hp can
   // calibrate its per-family factors against the billed input_tokens.
   const memo = countMemo.forCredential(presentedCredentialKey(req.headers));
+  stripUnsupportedServerTools(payload);
   const inputMeasure = await measureInput(payload, { memo });
   const auth = await authorizeWithHorsepower(
     req.headers,
@@ -5201,6 +5203,7 @@ async function relayDialectRequest(req, res, finalize, ctx, d) {
   // the chat shape, and learns the endpoint from the same object.
   // Counts only — never content.
   const memo = countMemo.forCredential(presentedCredentialKey(req.headers));
+  stripUnsupportedServerTools(body);
   const inputMeasure = await d.measure(body, { memo });
   const auth = await authorizeWithHorsepower(
     req.headers,
