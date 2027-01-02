@@ -91,6 +91,7 @@ import { hasWebSearch } from './webSearchTransforms.mjs';
 import { loadTokenizer, measureInput } from './inputEstimate.mjs';
 import { createCountMemo } from './countMemo.mjs';
 import { createConnectionPolicy, idleLimitPerWorker, keepAliveMsFrom } from './connectionPolicy.mjs';
+import { createAttemptUpstream, createUpstreamAgent } from './upstreamAgent.mjs';
 import { OutputCounter, OVERFLOW_CHARS_PER_TOKEN } from './outputCount.mjs';
 import { ReasoningMirror, REASONING_MIRROR_PROVIDERS } from './reasoningMirror.mjs';
 import { VeniceCitationTranslator } from './veniceCitations.mjs';
@@ -578,48 +579,13 @@ const piiDetector = (() => {
   });
 })();
 
-/**
- * Fire one upstream request and resolve when the RESPONSE HEADERS arrive —
- * WITHOUT consuming the body — so the caller can inspect the status and either
- * stream it or fall back to the next candidate. Never rejects.
- *
- * `onRequest` receives the ClientRequest as soon as it exists, so a caller can
- * cancel it while the headers are still pending (#411): for a non-streaming
- * upstream that wait is the whole generation, and until then nothing could be
- * cancelled in it. A destroyed request resolves through the 'error' arm.
- *
- * `deadlineMs` (optional) bounds the wait for the status line: past it the
- * request is destroyed and the attempt resolves `{ ok: false, deadline: true }`,
- * a failed candidate like any other, so the next one is tried. Only a
- * candidate hp gave a `first_token_deadline` has one (fireworksSpot.mjs), and
- * never the last candidate: with nothing behind it, waiting is the better
- * answer. The timer is cleared the moment the status line arrives, so a
- * response that has started is never cut by it.
- */
-function attemptUpstream(opts, bodyStr, onRequest, deadlineMs) {
-  return new Promise((resolve) => {
-    let timer = null;
-    let deadlineHit = false;
-    const r = https.request(opts, (res) => {
-      if (timer) clearTimeout(timer);
-      const code = res.statusCode || 0;
-      resolve({ ok: code >= 200 && code < 300, statusCode: code, res });
-    });
-    r.on('error', (e) => {
-      if (timer) clearTimeout(timer);
-      resolve({ ok: false, error: e, ...(deadlineHit ? { deadline: true } : {}) });
-    });
-    if (deadlineMs > 0) {
-      timer = setTimeout(() => {
-        deadlineHit = true;
-        r.destroy(new Error('first-token deadline'));
-      }, deadlineMs);
-    }
-    if (onRequest) onRequest(r);
-    r.write(bodyStr);
-    r.end();
-  });
-}
+// One upstream request, resolved on its response headers (upstreamAgent.mjs).
+// Pooled on a keep-alive agent; a pooled connection found closed is retried
+// once on a fresh one.
+const attemptUpstream = createAttemptUpstream({
+  agent: createUpstreamAgent(),
+  onRetry: (e) => log(`upstream: pooled connection was closed (${e?.code || 'error'}); retried on a fresh one`),
+});
 
 // SHA-256 of this enclave's TLS certificate SubjectPublicKeyInfo (DER). The
 // attestation commits to this in `user_data`, letting a programmatic client that
