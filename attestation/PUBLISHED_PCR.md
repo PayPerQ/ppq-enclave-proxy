@@ -8,6 +8,25 @@ Rebuild from the tagged commit with `./scripts/build-enclave.sh` and confirm you
 get the identical `PCR0`. If it matches, the running enclave is provably built
 from this source.
 
+## v0.120.0 (2027-01-02) — Idle upstream connections are kept for 45 seconds (#613); only listed OpenRouter server tools are forwarded, and compaction is served through OpenRouter (#614)
+
+- Chat completions, Messages, Responses and `count_tokens` requests to upstream providers go on a dedicated keep-alive agent that keeps an idle connection for 45 seconds; Node's default agent kept one for 5. More requests skip the TCP and TLS handshake.
+- A request written onto a pooled connection the upstream had already closed is sent once more on a fresh connection, instead of counting as an upstream failure. Only for a connection reset within 250 ms of sending, when no response had started and the enclave did not cancel the request itself.
+- The private relay still opens its own connection per request; speech, decisions and calls to the settle host are unchanged.
+- **OpenRouter's server tools are an allow-list**: `openrouter:web_search`, `openrouter:web_fetch`, `openrouter:datetime`, `openrouter:tool_search` and `openrouter:apply_patch`. Any other `openrouter:*` tool, and Anthropic's `advisor_*` tool, is dropped before the request leaves, on chat completions, Messages and Responses, with a `tool_choice` that named it. Function and custom tools are unchanged.
+- **A `/v1/messages` request that asks for compaction** (`context_management` with a `compact_*` edit) goes to OpenRouter instead of to Anthropic or Respan directly. OpenRouter is a recipient of those requests. Other context edits are unchanged.
+- Built on v0.119.0 (`324b9b9`) with #613 and #614. No backend prerequisite.
+
+| | |
+|---|---|
+| PCR0 | `3d4823f466c4c4a329f18d2b32a7011ff5b93da65ec6d434c3ddbf9732a0d38e09cd868371ccdd90cfce5b49b095e28a` |
+| PCR1 | `4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493` (unchanged) |
+| PCR2 | `6668e595adb405c9e81a4fd93503ca16a1c61233adff624fe5ccc66c36fdd97708890faa266b8016d44c7e03c8e7704c` |
+| Source | `21c140b` |
+| Build | run 53299195719 |
+| Cutover | run 53299876603; fleet refresh 53300897100, Successful (13:10Z–13:27Z) |
+| Previous | `405cdb1a0964e1cd3c4dbaf052e4b53501190348429a394f3934ed4980d597707394c52d33bdc8b98b219d8bb382e098` (v0.119.0) pruned |
+
 ## v0.119.0 (2027-01-01) — A request body over the size limit is answered with 413 instead of a dropped connection, and chat completions accepts 32 MB (#611)
 
 - **A request body over the route's limit now gets `413`** with a message naming the limit, on chat completions, Messages, Responses, decisions, speech and the private relay. Until now the connection was destroyed mid-upload, so the client saw a network error. The rest of the body is read and discarded (never kept) so the answer can be delivered; the discard stops after as much again as the route's limit (32 MB at most) or 30 s, and the connection is then closed two seconds after the answer is written.
